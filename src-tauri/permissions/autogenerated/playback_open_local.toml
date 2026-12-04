@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-playback-open-local"
+description = "Enables the playback_open_local command without any pre-configured scope."
+commands.allow = ["playback_open_local"]
+
+[[permission]]
+identifier = "deny-playback-open-local"
+description = "Denies the playback_open_local command without any pre-configured scope."
+commands.deny = ["playback_open_local"]

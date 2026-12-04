@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Rex</title>
+    <script>
+      if (window.location.search.indexOf("window=player") !== -1) {
+        document.documentElement.classList.add("window-player");
+      }
+    </script>
+    <style>
+      html.window-player,
+      html.window-player body,
+      html.window-player #root {
+        background: transparent !important;
+        background-color: transparent !important;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

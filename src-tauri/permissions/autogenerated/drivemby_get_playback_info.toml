@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-get-playback-info"
+description = "Enables the drivemby_get_playback_info command without any pre-configured scope."
+commands.allow = ["drivemby_get_playback_info"]
+
+[[permission]]
+identifier = "deny-drivemby-get-playback-info"
+description = "Denies the drivemby_get_playback_info command without any pre-configured scope."
+commands.deny = ["drivemby_get_playback_info"]

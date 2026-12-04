@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-smb-share-upsert"
+description = "Enables the smb_share_upsert command without any pre-configured scope."
+commands.allow = ["smb_share_upsert"]
+
+[[permission]]
+identifier = "deny-smb-share-upsert"
+description = "Denies the smb_share_upsert command without any pre-configured scope."
+commands.deny = ["smb_share_upsert"]

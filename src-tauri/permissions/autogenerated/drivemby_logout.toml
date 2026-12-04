@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-logout"
+description = "Enables the drivemby_logout command without any pre-configured scope."
+commands.allow = ["drivemby_logout"]
+
+[[permission]]
+identifier = "deny-drivemby-logout"
+description = "Denies the drivemby_logout command without any pre-configured scope."
+commands.deny = ["drivemby_logout"]

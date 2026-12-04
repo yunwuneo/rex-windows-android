@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-probe"
+description = "Enables the drivemby_probe command without any pre-configured scope."
+commands.allow = ["drivemby_probe"]
+
+[[permission]]
+identifier = "deny-drivemby-probe"
+description = "Denies the drivemby_probe command without any pre-configured scope."
+commands.deny = ["drivemby_probe"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-set-favorite"
+description = "Enables the drivemby_set_favorite command without any pre-configured scope."
+commands.allow = ["drivemby_set_favorite"]
+
+[[permission]]
+identifier = "deny-drivemby-set-favorite"
+description = "Denies the drivemby_set_favorite command without any pre-configured scope."
+commands.deny = ["drivemby_set_favorite"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-login"
+description = "Enables the drivemby_login command without any pre-configured scope."
+commands.allow = ["drivemby_login"]
+
+[[permission]]
+identifier = "deny-drivemby-login"
+description = "Denies the drivemby_login command without any pre-configured scope."
+commands.deny = ["drivemby_login"]

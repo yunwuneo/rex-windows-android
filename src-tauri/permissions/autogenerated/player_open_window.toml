@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-player-open-window"
+description = "Enables the player_open_window command without any pre-configured scope."
+commands.allow = ["player_open_window"]
+
+[[permission]]
+identifier = "deny-player-open-window"
+description = "Denies the player_open_window command without any pre-configured scope."
+commands.deny = ["player_open_window"]

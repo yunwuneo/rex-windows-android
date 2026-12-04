@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-delete-playback-history"
+description = "Enables the drivemby_delete_playback_history command without any pre-configured scope."
+commands.allow = ["drivemby_delete_playback_history"]
+
+[[permission]]
+identifier = "deny-drivemby-delete-playback-history"
+description = "Denies the drivemby_delete_playback_history command without any pre-configured scope."
+commands.deny = ["drivemby_delete_playback_history"]

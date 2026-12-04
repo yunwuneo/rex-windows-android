@@ -1,0 +1,508 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+
+  /* Rex semantic colors — Light */
+  --page: #f4f3ef;
+  --surface: #ffffff;
+  --group: #ebedf2;
+  --text: #1c2433;
+  --text-muted: #526075;
+  --text-subtle: #66748a;
+  --accent: #2457d5;
+  --accent-soft: rgb(36 87 213 / 0.12);
+  --on-accent: #ffffff;
+  --player-accent: #9ab5ff;
+  --line: rgb(0 0 0 / 0.1);
+  --line-strong: rgb(0 0 0 / 0.16);
+
+  /* Semantic status colors — Light */
+  --success: #1b7f45;
+  --success-soft: rgb(27 127 69 / 0.12);
+  --warning: #a15c00;
+  --warning-soft: rgb(161 92 0 / 0.1);
+  --danger: #c2362f;
+  --danger-soft: rgb(194 54 47 / 0.1);
+
+  /* Overlays, focus & skeletons — Light */
+  --scrim: rgb(12 16 24 / 0.4);
+  --focus-ring: 0 0 0 2px var(--page), 0 0 0 4px var(--accent);
+  --skeleton: var(--group);
+  --skeleton-shine: rgb(255 255 255 / 0.55);
+  --media-scrim: rgb(0 0 0 / 0.55);
+
+  /* Cloud drive monogram tiles — Light */
+  --drive-baidu-bg: #e8eefc;
+  --drive-baidu-fg: #2d5bd8;
+  --drive-guangya-bg: #fdf1dc;
+  --drive-guangya-fg: #9a5b00;
+  --drive-115-bg: #e3f1fb;
+  --drive-115-fg: #1c6fa8;
+
+  /* Glass overlay */
+  --glass-bg: rgb(255 255 255 / 0.86);
+  --glass-highlight: rgb(255 255 255 / 0.7);
+  --glass-shadow: 0 12px 32px rgb(0 0 0 / 0.22);
+
+  /* Typography */
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+
+  /* Radii & layout geometry */
+  --radius-control: 8px;
+  --radius-card: 14px;
+  --radius-panel: 20px;
+
+  --sidebar-expanded: 248px;
+  --sidebar-collapsed: 64px;
+  --topbar-height: 52px;
+  --settings-sidebar: 228px;
+  --player-topbar: 54px;
+  --player-bottombar: 96px;
+  --poster-w-rail: 142px;
+  --thumb-w-progress: 240px;
+
+  /* Motion */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-emphasized: cubic-bezier(0.2, 0.8, 0.2, 1.15);
+  --dur-hover: 140ms;
+  --dur-popover: 180ms;
+  --dur-exit: 140ms;
+  --dur-progress: 400ms;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Rex semantic colors — Dark */
+  --page: #121723;
+  --surface: #1c2434;
+  --group: #242f44;
+  --text: #f2f5fa;
+  --text-muted: #abb7ca;
+  --text-subtle: #8999b0;
+  --accent: #9ab5ff;
+  --accent-soft: rgb(154 181 255 / 0.15);
+  --on-accent: #0e1a3a;
+  --line: rgb(255 255 255 / 0.14);
+  --line-strong: rgb(255 255 255 / 0.22);
+
+  /* Semantic status colors — Dark */
+  --success: #6fd69a;
+  --success-soft: rgb(111 214 154 / 0.16);
+  --warning: #f2b866;
+  --warning-soft: rgb(242 184 102 / 0.14);
+  --danger: #ff8a80;
+  --danger-soft: rgb(255 138 128 / 0.14);
+
+  /* Overlays, focus & skeletons — Dark */
+  --scrim: rgb(4 6 10 / 0.56);
+  --skeleton: var(--group);
+  --skeleton-shine: rgb(255 255 255 / 0.06);
+
+  /* Cloud drive monogram tiles — Dark */
+  --drive-baidu-bg: #24345a;
+  --drive-baidu-fg: #a8c0ff;
+  --drive-guangya-bg: #4a3a1c;
+  --drive-guangya-fg: #f5c979;
+  --drive-115-bg: #1d3a50;
+  --drive-115-fg: #8ccbf5;
+
+  /* Glass overlay */
+  --glass-bg: rgb(28 36 52 / 0.84);
+  --glass-highlight: rgb(255 255 255 / 0.1);
+  --glass-shadow: 0 12px 32px rgb(0 0 0 / 0.42);
+}
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme inline {
+  --color-page: var(--page);
+  --color-surface: var(--surface);
+  --color-group: var(--group);
+  --color-fg: var(--text);
+  --color-fg-muted: var(--text-muted);
+  --color-fg-subtle: var(--text-subtle);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-on-accent: var(--on-accent);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --radius-control: 8px;
+  --radius-card: 14px;
+  --radius-panel: 20px;
+  --font-mono: var(--font-mono);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family:
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    "PingFang SC",
+    "Microsoft YaHei UI",
+    sans-serif;
+  background-color: var(--page);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+/* Transparent overlay mode for the dedicated Player window */
+html.window-player,
+html.window-player body,
+html.window-player #root {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+/* Unified focus ring */
+:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+.rex-main-container {
+  container-type: inline-size;
+  container-name: main;
+}
+
+.rex-page-pad {
+  padding-inline: 28px;
+}
+
+@container main (max-width: 659px) {
+  .rex-page-pad {
+    padding-inline: 20px;
+  }
+}
+
+@container main (min-width: 1220px) {
+  .rex-page-pad {
+    padding-inline: 36px;
+  }
+}
+
+.rex-glass {
+  background-color: var(--glass-bg);
+  backdrop-filter: blur(14px) saturate(120%);
+  -webkit-backdrop-filter: blur(14px) saturate(120%);
+  border: 1px solid var(--line);
+  box-shadow:
+    inset 0 1px 0 0 var(--glass-highlight),
+    var(--glass-shadow);
+}
+
+/* Video overlay panels use tinted semi-transparent surface + 1px inner highlight
+   (CSS backdrop-filter cannot sample the underlying Win32 video host HWND). */
+.rex-player-glass {
+  background-color: rgba(18, 23, 35, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.12),
+    0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.rex-card {
+  background-color: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  transition:
+    border-color var(--dur-hover) var(--ease-standard),
+    background-color var(--dur-hover) var(--ease-standard),
+    transform var(--dur-hover) var(--ease-standard),
+    box-shadow var(--dur-hover) var(--ease-standard);
+}
+
+.rex-card:hover {
+  border-color: var(--line-strong);
+}
+
+/* Poster card hover & collection stack visual */
+.rex-poster-card {
+  transition:
+    transform var(--dur-hover) var(--ease-standard),
+    box-shadow var(--dur-hover) var(--ease-standard),
+    border-color var(--dur-hover) var(--ease-standard);
+}
+
+.rex-poster-card:hover,
+.rex-poster-card:focus-visible {
+  transform: translateY(-3px);
+}
+
+.rex-poster-frame {
+  transition:
+    border-color var(--dur-hover) var(--ease-standard),
+    box-shadow var(--dur-hover) var(--ease-standard);
+}
+
+.rex-poster-card:hover .rex-poster-frame,
+.rex-poster-card:focus-visible .rex-poster-frame {
+  border-color: var(--line-strong);
+  box-shadow: 0 10px 24px -8px rgb(0 0 0 / 0.35);
+}
+
+:root[data-theme="dark"] .rex-poster-card:hover .rex-poster-frame,
+:root[data-theme="dark"] .rex-poster-card:focus-visible .rex-poster-frame {
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.06),
+    0 10px 24px -8px rgb(0 0 0 / 0.5);
+}
+
+.rex-poster-card:hover .rex-poster-img {
+  filter: brightness(1.04);
+}
+
+.rex-boxset-stack {
+  position: relative;
+}
+
+.rex-boxset-stack::before,
+.rex-boxset-stack::after {
+  content: "";
+  position: absolute;
+  height: 100%;
+  border-radius: var(--radius-card);
+  background-color: var(--group);
+  border: 1px solid var(--line);
+  pointer-events: none;
+  z-index: 0;
+  transition: transform var(--dur-hover) var(--ease-standard);
+}
+
+.rex-boxset-stack::before {
+  top: -6px;
+  left: 8px;
+  right: 8px;
+}
+
+.rex-boxset-stack::after {
+  top: -11px;
+  left: 16px;
+  right: 16px;
+  opacity: 0.6;
+}
+
+/* Skeleton shimmer */
+@keyframes rex-skeleton-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.rex-skeleton {
+  background-color: var(--skeleton);
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--skeleton-shine) 50%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: rex-skeleton-shimmer 1200ms linear infinite;
+}
+
+/* Popover / Dialog animations */
+@keyframes rex-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.rex-popover-in {
+  animation: rex-popover-in var(--dur-popover) var(--ease-standard) both;
+}
+
+/* Watchlist ticket animations (180ms enter / 1400ms float / 160ms exit) */
+@keyframes rex-ticket-enter {
+  from {
+    opacity: 0;
+    transform: translateY(24px) scale(0.6) rotate(-6deg);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1) rotate(-2deg);
+  }
+}
+
+@keyframes rex-ticket-float {
+  0%,
+  100% {
+    transform: translateY(0) rotate(-2deg);
+  }
+  50% {
+    transform: translateY(-2px) rotate(-2deg);
+  }
+}
+
+@keyframes rex-ticket-exit {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1) rotate(-2deg);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-16px) scale(0.96) rotate(-2deg);
+  }
+}
+
+.rex-ticket-enter {
+  transform-origin: bottom center;
+  animation: rex-ticket-enter 180ms var(--ease-emphasized) forwards;
+}
+
+.rex-ticket-hold {
+  transform-origin: bottom center;
+  animation: rex-ticket-float 1400ms ease-in-out infinite;
+}
+
+.rex-ticket-exit {
+  transform-origin: bottom center;
+  animation: rex-ticket-exit 160ms var(--ease-standard) forwards;
+}
+
+/* Heart pulse */
+@keyframes rex-heart-pulse {
+  0% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.18);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.rex-heart-pulse {
+  animation: rex-heart-pulse 160ms var(--ease-standard);
+}
+
+/* Warning / Danger border pulse */
+@keyframes rex-warning-pulse {
+  0%,
+  100% {
+    box-shadow: inset 3px 0 0 0 transparent;
+  }
+  50% {
+    box-shadow: inset 3px 0 0 0 var(--warning);
+  }
+}
+
+.rex-warning-pulse {
+  animation: rex-warning-pulse 600ms var(--ease-standard);
+}
+
+/* Now-playing audio bars */
+@keyframes rex-eq-bar {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.rex-eq-bar {
+  transform-origin: bottom;
+  animation: rex-eq-bar 1.2s ease-in-out infinite;
+}
+
+/* Onboarding gentle cloud float */
+@keyframes rex-cloud-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+.rex-cloud-float {
+  animation: rex-cloud-float 6s ease-in-out infinite;
+}
+
+.rex-scroll {
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.rex-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.rex-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--line-strong);
+  border-radius: 999px;
+}
+
+.rex-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.rex-rail-scroll {
+  scrollbar-width: none;
+}
+
+.rex-rail-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 120ms !important;
+  }
+
+  .rex-skeleton,
+  .rex-cloud-float,
+  .rex-eq-bar {
+    animation: none !important;
+  }
+
+  .rex-poster-card:hover,
+  .rex-poster-card:focus-visible {
+    transform: none !important;
+  }
+}

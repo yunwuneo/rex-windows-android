@@ -1,0 +1,2497 @@
+//! Drivemby Emby-compatible HTTP client, single-flight 401 re-login state machine,
+//! backup domain failover, and `rex-img://` token-free image proxy/cache service (B7, B8).
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
+
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, LOCATION, RETRY_AFTER};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Method, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::Mutex;
+use tracing::{debug, info, warn};
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::drivemby::models::{
+    urls_same_origin, AuthResponseWire, HistoryEntryDto, ItemDto, ItemListDto, ItemListWire,
+    ItemWire, ItemsQueryParams, PlaybackHistoryDto, PlaybackHistoryResponseWire,
+    PlaybackInfoResponseWire, PublicServerInfo, ServerDomainsResponse, UserDataDto, UserDataWire,
+    PLAYER_UA,
+};
+use crate::error::{now_unix_ms, AppError, AppResult};
+use crate::storage::db::{map_sqlite_err, CatalogRow, Db};
+use crate::storage::secrets::{SecretError, SecretKind, SecretStore};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const PLAYBACK_INFO_TIMEOUT: Duration = Duration::from_secs(15);
+const RELOGIN_CIRCUIT_BREAKER: Duration = Duration::from_secs(30);
+const MAX_RETRY_AFTER_SECS: u64 = 10;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const UNTAGGED_IMAGE_TTL_MS: i64 = 10 * 60 * 1000;
+
+/// Event emitted to `["main", "settings"]` whenever a catalog's authentication state changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStateEvent {
+    pub catalog_id: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAuthState {
+    LoggedOut,
+    Ready,
+    PasswordInvalid,
+    Offline,
+}
+
+impl SessionAuthState {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ok",
+            Self::PasswordInvalid => "password_invalid",
+            Self::LoggedOut | Self::Offline => "needs_login",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "ok" => Self::Ready,
+            "password_invalid" => Self::PasswordInvalid,
+            _ => Self::LoggedOut,
+        }
+    }
+}
+
+/// Sanitize local computer name for `X-Emby-Authorization` Device field (strips `"`, `,`, controls).
+pub fn sanitized_device_name() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "WindowsPC".to_string());
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '"' | ',') && !c.is_control())
+        .take(64)
+        .collect();
+    if cleaned.trim().is_empty() {
+        "WindowsPC".to_string()
+    } else {
+        cleaned.trim().to_string()
+    }
+}
+
+/// Build the `X-Emby-Authorization` header value.
+pub fn build_emby_auth_header(device_id: &str, token: Option<&str>) -> String {
+    let device = sanitized_device_name();
+    let version = env!("CARGO_PKG_VERSION");
+    match token.filter(|t| !t.is_empty()) {
+        Some(t) => format!(
+            "MediaBrowser Client=\"Rex for Windows\", Device=\"{device}\", DeviceId=\"{device_id}\", Version=\"{version}\", Token=\"{t}\""
+        ),
+        None => format!(
+            "MediaBrowser Client=\"Rex for Windows\", Device=\"{device}\", DeviceId=\"{device_id}\", Version=\"{version}\""
+        ),
+    }
+}
+
+fn is_ipv6_unicast_link_local(ip: std::net::Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_disallowed_redirect_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.is_link_local()
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || is_ipv6_unicast_link_local(ip)
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified() || v4.is_link_local())
+        }
+        Some(url::Host::Domain(d)) => {
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
+            lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost")
+        }
+        None => true,
+    }
+}
+
+/// Validate a redirect target URL for the token-free `anon_client` (M1):
+/// - Only allows `https` (or `http` when `allow_http` is enabled for the catalog);
+/// - Rejects loopback, unspecified, and link-local (`169.254.0.0/16`, `fe80::/10`, and IPv4-mapped IPv6).
+pub(crate) fn is_allowed_anon_redirect_url(url: &Url, allow_http: bool) -> bool {
+    let scheme_ok = url.scheme() == "https" || (allow_http && url.scheme() == "http");
+    if !scheme_ok {
+        return false;
+    }
+    !is_disallowed_redirect_host(url)
+}
+
+/// Validate an Emby/Drivemby URL path segment (`item_id`, `series_id`, `history_id`, `catalog_id`, `user_id`) (M2).
+/// Rejects empty values, `/`, `\`, `..`, `?`, `#`, encoded path separators, and control characters.
+pub fn validate_emby_path_segment<'a>(label: &str, value: &'a str) -> AppResult<&'a str> {
+    if value.is_empty() {
+        return Err(AppError::invalid_arg(format!(
+            "Emby {label} cannot be empty"
+        )));
+    }
+    if value == "."
+        || value == ".."
+        || value.contains("..")
+        || value
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#') || c.is_control())
+    {
+        return Err(AppError::invalid_arg(format!(
+            "Invalid characters in Emby {label}"
+        )));
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return Err(AppError::invalid_arg(format!(
+            "Encoded path separators are not allowed in Emby {label}"
+        )));
+    }
+    Ok(value)
+}
+
+fn build_anon_client(allow_http: bool) -> AppResult<Client> {
+    let redirect_policy = Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if !is_allowed_anon_redirect_url(attempt.url(), allow_http) {
+            return attempt.error("disallowed redirect target");
+        }
+        attempt.follow()
+    });
+    Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| AppError::internal(format!("Failed creating anonymous HTTP client: {e}")))
+}
+
+/// Build the reqwest clients per B7 & M1:
+/// 1) `api_client`: same-origin redirects ONLY (never leaks `X-Emby-Token` / `X-Emby-Authorization` cross-origin).
+/// 2) `anon_https_client`: token-free client for HTTPS-only CDN/image redirects (blocks loopback/link-local/HTTP downgrade).
+/// 3) `anon_http_client`: token-free client for catalogs with `allow_http=true` (blocks loopback/link-local).
+pub fn build_http_clients() -> AppResult<(Client, Client, Client)> {
+    let same_origin_policy = Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if let Some(prev) = attempt.previous().last() {
+            if urls_same_origin(prev, attempt.url()) {
+                return attempt.follow();
+            }
+        }
+        // Stop at cross-origin redirect so sensitive Emby headers are NEVER forwarded.
+        attempt.stop()
+    });
+
+    let api_client = Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .redirect(same_origin_policy)
+        .build()
+        .map_err(|e| AppError::internal(format!("Failed creating API HTTP client: {e}")))?;
+
+    let anon_https_client = build_anon_client(false)?;
+    let anon_http_client = build_anon_client(true)?;
+
+    Ok((api_client, anon_https_client, anon_http_client))
+}
+
+/// Normalize a user-provided server base URL and enforce HTTPS unless `allow_http` is checked.
+pub fn normalize_base_url(raw: &str, allow_http: bool) -> AppResult<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_arg("Server URL cannot be empty"));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| AppError::invalid_arg(format!("Invalid server URL '{trimmed}': {e}")))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if allow_http => {}
+        "http" => {
+            return Err(AppError::non_retryable(
+                "drivemby.httpsRequired",
+                "HTTPS is required by default; enable 'Allow LAN HTTP' explicitly to use plain HTTP",
+            ));
+        }
+        other => {
+            return Err(AppError::invalid_arg(format!(
+                "Unsupported server URL scheme '{other}'"
+            )));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err(AppError::invalid_arg("Server URL must contain a host"));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeResult {
+    pub resolved_base_url: String,
+    pub server_id: Option<String>,
+    pub server_name: Option<String>,
+    pub version: Option<String>,
+}
+
+/// Probe `/System/Info/Public` to determine whether the server expects root path or `/emby` prefix.
+pub async fn probe_server(
+    api_client: &Client,
+    raw_url: &str,
+    allow_http: bool,
+) -> AppResult<ProbeResult> {
+    let base = normalize_base_url(raw_url, allow_http)?;
+    let mut candidates = vec![base.clone()];
+    if !base.to_ascii_lowercase().ends_with("/emby") {
+        candidates.push(format!("{base}/emby"));
+    }
+
+    let mut last_err = None;
+    for candidate in candidates {
+        let probe_url = format!("{candidate}/System/Info/Public");
+        match api_client
+            .get(&probe_url)
+            .header(ACCEPT, "application/json")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(info) = resp.json::<PublicServerInfo>().await {
+                    return Ok(ProbeResult {
+                        resolved_base_url: candidate,
+                        server_id: info.id,
+                        server_name: info.server_name,
+                        version: info.version,
+                    });
+                }
+            }
+            Ok(resp) => {
+                last_err = Some(format!("HTTP {} from {probe_url}", resp.status().as_u16()));
+            }
+            Err(err) => {
+                last_err = Some(err.to_string());
+            }
+        }
+    }
+
+    Err(AppError::retryable(
+        "drivemby.probeFailed",
+        format!(
+            "Unable to reach Emby/Drivemby server at '{base}': {}",
+            last_err.unwrap_or_else(|| "unknown error".into())
+        ),
+    ))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct AuthRequestBody<'a> {
+    username: &'a str,
+    pw: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PlaybackReportPayload {
+    pub item_id: String,
+    pub play_session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_ticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_paused: Option<bool>,
+}
+
+/// Per-catalog Emby/Drivemby session with single-flight 401 re-authentication and backup failover.
+pub struct DrivembySession {
+    catalog_id: String,
+    device_id: String,
+    allow_http: bool,
+    primary_url: String,
+    active_base_url: RwLock<String>,
+    backup_urls: RwLock<Vec<String>>,
+    user_name: RwLock<String>,
+    user_id: RwLock<String>,
+    password_ref: RwLock<Option<String>>,
+    token_ref: RwLock<Option<String>>,
+    token: RwLock<(u64, Zeroizing<String>)>,
+    auth_state: RwLock<SessionAuthState>,
+    relogin_lock: Mutex<()>,
+    last_relogin_failure: RwLock<Option<Instant>>,
+    api_client: Client,
+    anon_client: Client,
+    db: Db,
+    secrets: SecretStore,
+    app_handle: Option<AppHandle>,
+}
+
+impl DrivembySession {
+    pub async fn from_catalog(
+        row: &CatalogRow,
+        api_client: Client,
+        anon_client: Client,
+        db: Db,
+        secrets: SecretStore,
+        app_handle: Option<AppHandle>,
+    ) -> Self {
+        let initial_token = match row.token_ref.as_deref() {
+            Some(tref) => match secrets.get(tref).await {
+                Ok(tok) => tok,
+                Err(SecretError::NotFound) => Zeroizing::new(String::new()),
+                Err(err) => {
+                    warn!(catalog_id = %row.id, error = %err, "Failed loading stored Emby token");
+                    Zeroizing::new(String::new())
+                }
+            },
+            None => Zeroizing::new(String::new()),
+        };
+
+        let mut initial_state = SessionAuthState::from_db_str(&row.auth_state);
+        if initial_state == SessionAuthState::Ready && initial_token.is_empty() {
+            initial_state = SessionAuthState::LoggedOut;
+        }
+
+        Self {
+            catalog_id: row.id.clone(),
+            device_id: row.device_id.clone(),
+            allow_http: row.allow_http,
+            primary_url: row.server_url.clone(),
+            active_base_url: RwLock::new(row.latest_server_url.clone()),
+            backup_urls: RwLock::new(row.backup_urls.clone()),
+            user_name: RwLock::new(row.user_name.clone()),
+            user_id: RwLock::new(row.user_id.clone()),
+            password_ref: RwLock::new(row.password_ref.clone()),
+            token_ref: RwLock::new(row.token_ref.clone()),
+            token: RwLock::new((1, initial_token)),
+            auth_state: RwLock::new(initial_state),
+            relogin_lock: Mutex::new(()),
+            last_relogin_failure: RwLock::new(None),
+            api_client,
+            anon_client,
+            db,
+            secrets,
+            app_handle,
+        }
+    }
+
+    pub fn catalog_id(&self) -> &str {
+        &self.catalog_id
+    }
+
+    pub fn allow_http(&self) -> bool {
+        self.allow_http
+    }
+
+    pub fn auth_state(&self) -> SessionAuthState {
+        *self.auth_state.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn active_base_url(&self) -> String {
+        self.active_base_url
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn user_id(&self) -> String {
+        self.user_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn current_token(&self) -> (u64, Zeroizing<String>) {
+        self.token
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn emit_auth_state(&self, state: SessionAuthState) {
+        if let Some(ref app) = self.app_handle {
+            let payload = AuthStateEvent {
+                catalog_id: self.catalog_id.clone(),
+                state: state.as_db_str().to_string(),
+            };
+            let _ = app.emit_to("main", "drivemby://auth-state", payload.clone());
+            let _ = app.emit_to("settings", "drivemby://auth-state", payload);
+        }
+    }
+
+    fn build_auth_headers(&self, token: Option<&str>) -> AppResult<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+
+        let auth_val = build_emby_auth_header(&self.device_id, token);
+        let mut hv = HeaderValue::from_str(&auth_val)
+            .map_err(|e| AppError::internal(format!("Invalid X-Emby-Authorization header: {e}")))?;
+        hv.set_sensitive(true);
+        headers.insert(HeaderName::from_static("x-emby-authorization"), hv);
+
+        if let Some(t) = token.filter(|s| !s.is_empty()) {
+            let mut tv = HeaderValue::from_str(t)
+                .map_err(|e| AppError::internal(format!("Invalid X-Emby-Token header: {e}")))?;
+            tv.set_sensitive(true);
+            headers.insert(HeaderName::from_static("x-emby-token"), tv);
+        }
+        Ok(headers)
+    }
+
+    /// Authenticate with `email` and `password`, store secrets in CredMan, fetch backup domains, and mark `Ready`.
+    pub async fn authenticate_with_password(
+        &self,
+        email: &str,
+        password: Zeroizing<String>,
+        catalog_name: &str,
+    ) -> AppResult<AuthResponseWire> {
+        let _relogin_guard = self.relogin_lock.lock().await;
+        let auth = self
+            .do_authenticate_request(email, &password)
+            .await?;
+
+        let access_token = auth
+            .access_token
+            .clone()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                AppError::non_retryable(
+                    "drivemby.authFailed",
+                    "Server authentication response did not contain AccessToken",
+                )
+            })?;
+        let user_id = auth
+            .user
+            .as_ref()
+            .map(|u| u.id.clone())
+            .unwrap_or_default();
+        let server_id = auth.server_id.clone().unwrap_or_default();
+
+        // Store secrets BEFORE committing DB updates (§3).
+        let pw_ref = self
+            .secrets
+            .put(
+                SecretKind::DrivembyPassword,
+                &self.catalog_id,
+                password,
+                &format!("Drivemby · {catalog_name}"),
+            )
+            .await?;
+        let tok_ref = self
+            .secrets
+            .put(
+                SecretKind::DrivembyToken,
+                &self.catalog_id,
+                Zeroizing::new(access_token.clone()),
+                &format!("Drivemby Token · {catalog_name}"),
+            )
+            .await?;
+
+        {
+            let mut tok_guard = self.token.write().unwrap_or_else(|p| p.into_inner());
+            tok_guard.0 += 1;
+            tok_guard.1 = Zeroizing::new(access_token);
+        }
+        *self.user_name.write().unwrap_or_else(|p| p.into_inner()) = email.to_string();
+        *self.user_id.write().unwrap_or_else(|p| p.into_inner()) = user_id.clone();
+        *self.password_ref.write().unwrap_or_else(|p| p.into_inner()) = Some(pw_ref.clone());
+        *self.token_ref.write().unwrap_or_else(|p| p.into_inner()) = Some(tok_ref.clone());
+        *self.auth_state.write().unwrap_or_else(|p| p.into_inner()) = SessionAuthState::Ready;
+        *self
+            .last_relogin_failure
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+
+        // Best-effort fetch of backup HTTPS domains.
+        let backup_urls = self.fetch_server_domains_inner().await.unwrap_or_default();
+        if !backup_urls.is_empty() {
+            *self.backup_urls.write().unwrap_or_else(|p| p.into_inner()) = backup_urls.clone();
+        }
+        let latest_url = self.active_base_url();
+
+        self.db
+            .update_catalog_auth_fields(
+                self.catalog_id.clone(),
+                user_id,
+                server_id,
+                latest_url,
+                backup_urls,
+                Some(pw_ref),
+                Some(tok_ref),
+                SessionAuthState::Ready.as_db_str().to_string(),
+            )
+            .await?;
+
+        self.emit_auth_state(SessionAuthState::Ready);
+        Ok(auth)
+    }
+
+    async fn do_authenticate_request(
+        &self,
+        email: &str,
+        password: &Zeroizing<String>,
+    ) -> AppResult<AuthResponseWire> {
+        let base = self.active_base_url();
+        let url = format!("{base}/Users/AuthenticateByName");
+        let headers = self.build_auth_headers(None)?;
+        let body = AuthRequestBody {
+            username: email,
+            pw: password.as_str(),
+        };
+
+        let resp = self
+            .api_client
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                AppError::retryable(
+                    "drivemby.networkError",
+                    format!("Network error during Drivemby login: {e}"),
+                )
+            })?;
+
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(AppError::non_retryable(
+                "drivemby.passwordInvalid",
+                "Invalid Drivemby email or connection password",
+            ));
+        }
+        if !status.is_success() {
+            return Err(AppError::retryable(
+                "drivemby.httpError",
+                format!("Drivemby login failed with HTTP {}", status.as_u16()),
+            ));
+        }
+
+        resp.json::<AuthResponseWire>().await.map_err(|e| {
+            AppError::non_retryable(
+                "drivemby.decodeError",
+                format!("Failed decoding Drivemby login response: {e}"),
+            )
+        })
+    }
+
+    /// Logout: `POST /Sessions/Logout`, delete stored token and password credentials, set `LoggedOut` (`needs_login`) (H1).
+    pub async fn logout(&self) -> AppResult<()> {
+        let (_, tok) = self.current_token();
+        if !tok.is_empty() {
+            let base = self.active_base_url();
+            let url = format!("{base}/Sessions/Logout");
+            if let Ok(headers) = self.build_auth_headers(Some(tok.as_str())) {
+                let _ = self.api_client.post(&url).headers(headers).send().await;
+            }
+        }
+
+        // Acquire relogin_lock so logout cannot race with an in-flight single_flight_relogin (H1).
+        let _relogin_guard = self.relogin_lock.lock().await;
+
+        let old_token_ref = self
+            .token_ref
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let old_password_ref = self
+            .password_ref
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        {
+            let mut tok_guard = self.token.write().unwrap_or_else(|p| p.into_inner());
+            tok_guard.0 += 1;
+            tok_guard.1 = Zeroizing::new(String::new());
+        }
+        *self.auth_state.write().unwrap_or_else(|p| p.into_inner()) = SessionAuthState::LoggedOut;
+        *self
+            .last_relogin_failure
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+
+        self.db
+            .update_catalog_state_only(
+                self.catalog_id.clone(),
+                SessionAuthState::LoggedOut.as_db_str().to_string(),
+                true,
+                true,
+            )
+            .await?;
+        if let Some(tref) = old_token_ref {
+            let _ = self.secrets.delete(&tref).await;
+        }
+        if let Some(pref) = old_password_ref {
+            let _ = self.secrets.delete(&pref).await;
+        }
+        self.emit_auth_state(SessionAuthState::LoggedOut);
+        Ok(())
+    }
+
+    async fn fetch_server_domains_inner(&self) -> AppResult<Vec<String>> {
+        let (_, tok) = self.current_token();
+        if tok.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base = self.active_base_url();
+        let url = format!("{base}/System/Ext/ServerDomains");
+        let headers = self.build_auth_headers(Some(tok.as_str()))?;
+        let resp = self
+            .api_client
+            .get(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| AppError::retryable("drivemby.networkError", e.to_string()))?;
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+        let parsed: ServerDomainsResponse = resp.json().await.unwrap_or_default();
+        // Only accept HTTPS backup URLs per §4.3.
+        let mut urls = Vec::new();
+        for domain in parsed.data {
+            let trimmed = domain.url.trim().trim_end_matches('/');
+            if let Ok(u) = Url::parse(trimmed) {
+                if u.scheme() == "https" && u.host_str().is_some() && !urls.contains(&trimmed.to_string()) {
+                    urls.push(trimmed.to_string());
+                }
+            }
+        }
+        Ok(urls)
+    }
+
+    /// Execute an authenticated API request with:
+    /// - Sticky `PasswordInvalid` short-circuit;
+    /// - Single-flight 401 re-authentication (max 1 retry per request, 30s circuit breaker, `authLoop` guard);
+    /// - Backup HTTPS domain failover ONLY on network/timeout/502/503/504 (NEVER on 4xx);
+    /// - 429 `Retry-After` handling.
+    pub async fn send_authed(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+        json_body: Option<&serde_json::Value>,
+        timeout_override: Option<Duration>,
+    ) -> AppResult<Response> {
+        match self.auth_state() {
+            SessionAuthState::PasswordInvalid => {
+                return Err(AppError::non_retryable(
+                    "drivemby.passwordInvalid",
+                    "Drivemby password is invalid; please update credentials in Settings",
+                ));
+            }
+            SessionAuthState::LoggedOut => {
+                return Err(AppError::non_retryable(
+                    "drivemby.needsLogin",
+                    "Drivemby session is logged out; please sign in again",
+                ));
+            }
+            SessionAuthState::Ready | SessionAuthState::Offline => {}
+        }
+
+        let mut retried_after_401 = false;
+        let mut retried_429 = false;
+
+        loop {
+            let (used_epoch, token) = self.current_token();
+            if token.is_empty() {
+                if !retried_after_401 {
+                    self.single_flight_relogin(used_epoch).await?;
+                    retried_after_401 = true;
+                    continue;
+                }
+                return Err(AppError::non_retryable(
+                    "drivemby.needsLogin",
+                    "Drivemby session is not logged in",
+                ));
+            }
+
+            let resp = self
+                .send_with_failover(
+                    method.clone(),
+                    path,
+                    query,
+                    json_body,
+                    token.as_str(),
+                    timeout_override,
+                )
+                .await?;
+
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED {
+                if retried_after_401 {
+                    return Err(AppError::non_retryable(
+                        "drivemby.authLoop",
+                        "Server returned 401 immediately after re-authentication",
+                    ));
+                }
+                self.single_flight_relogin(used_epoch).await?;
+                retried_after_401 = true;
+                continue;
+            }
+
+            if status == StatusCode::TOO_MANY_REQUESTS && !retried_429 {
+                let wait_secs = resp
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(2)
+                    .min(MAX_RETRY_AFTER_SECS);
+                warn!(
+                    catalog_id = %self.catalog_id,
+                    wait_secs,
+                    "Drivemby rate-limited (429); respecting Retry-After"
+                );
+                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                retried_429 = true;
+                continue;
+            }
+
+            return Ok(resp);
+        }
+    }
+
+    async fn send_with_failover(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+        json_body: Option<&serde_json::Value>,
+        token: &str,
+        timeout_override: Option<Duration>,
+    ) -> AppResult<Response> {
+        let active = self.active_base_url();
+        let backups = self
+            .backup_urls
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let mut candidates = vec![active.clone()];
+        if self.primary_url != active {
+            candidates.push(self.primary_url.clone());
+        }
+        for b in backups {
+            if !candidates.contains(&b) {
+                candidates.push(b);
+            }
+        }
+
+        let headers = self.build_auth_headers(Some(token))?;
+        let mut last_err: Option<AppError> = None;
+
+        for (idx, base) in candidates.iter().enumerate() {
+            let raw_url = format!("{base}{path}");
+            let full_url = if query.is_empty() {
+                raw_url
+            } else {
+                Url::parse_with_params(&raw_url, query)
+                    .map(|u| u.to_string())
+                    .map_err(|e| AppError::invalid_arg(format!("Invalid request URL: {e}")))?
+            };
+            let mut req = self.api_client.request(method.clone(), &full_url).headers(headers.clone());
+            if let Some(body) = json_body {
+                req = req.header(CONTENT_TYPE, "application/json").json(body);
+            }
+            if let Some(t) = timeout_override {
+                req = req.timeout(t);
+            }
+
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let is_gateway_fail = matches!(
+                        status,
+                        StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                    );
+                    if is_gateway_fail && idx + 1 < candidates.len() {
+                        warn!(
+                            catalog_id = %self.catalog_id,
+                            base = %base,
+                            status = status.as_u16(),
+                            "Gateway failure on Drivemby domain; trying backup domain"
+                        );
+                        last_err = Some(AppError::retryable(
+                            "drivemby.gatewayError",
+                            format!("HTTP {} from {base}", status.as_u16()),
+                        ));
+                        continue;
+                    }
+
+                    // Persist failover switch if we succeeded on a different domain.
+                    if idx > 0 && !is_gateway_fail {
+                        *self.active_base_url.write().unwrap_or_else(|p| p.into_inner()) =
+                            base.clone();
+                        let _ = self
+                            .db
+                            .update_catalog_latest_url(self.catalog_id.clone(), base.clone(), None)
+                            .await;
+                        info!(
+                            catalog_id = %self.catalog_id,
+                            new_base = %base,
+                            "Switched Drivemby active domain to backup"
+                        );
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    warn!(
+                        catalog_id = %self.catalog_id,
+                        base = %base,
+                        error = %err,
+                        "Network error on Drivemby domain"
+                    );
+                    last_err = Some(AppError::retryable(
+                        "drivemby.networkError",
+                        format!("Drivemby request failed: {err}"),
+                    ));
+                    // Failover to next backup candidate on connect/timeout error.
+                    continue;
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            AppError::retryable("drivemby.networkError", "All Drivemby endpoints failed")
+        }))
+    }
+
+    async fn single_flight_relogin(&self, failed_epoch: u64) -> AppResult<()> {
+        let _guard = self.relogin_lock.lock().await;
+
+        match self.auth_state() {
+            SessionAuthState::PasswordInvalid => {
+                return Err(AppError::non_retryable(
+                    "drivemby.passwordInvalid",
+                    "Drivemby password is invalid; please update credentials in Settings",
+                ));
+            }
+            SessionAuthState::LoggedOut => {
+                return Err(AppError::non_retryable(
+                    "drivemby.needsLogin",
+                    "Drivemby session is logged out; please sign in again",
+                ));
+            }
+            SessionAuthState::Ready | SessionAuthState::Offline => {}
+        }
+
+        // Another in-flight request already refreshed the token -> reuse it immediately!
+        let (cur_epoch, cur_tok) = self.current_token();
+        if cur_epoch > failed_epoch && !cur_tok.is_empty() {
+            return Ok(());
+        }
+
+        // 30-second failure circuit breaker.
+        if let Some(last_fail) = *self
+            .last_relogin_failure
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            if last_fail.elapsed() < RELOGIN_CIRCUIT_BREAKER {
+                return Err(AppError::retryable(
+                    "drivemby.reloginCooldown",
+                    "Recent Drivemby re-login failed; waiting before retrying",
+                ));
+            }
+        }
+
+        let pw_ref = self
+            .password_ref
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(pw_ref) = pw_ref else {
+            self.mark_password_invalid().await;
+            return Err(AppError::non_retryable(
+                "drivemby.passwordInvalid",
+                "No stored Drivemby connection password available",
+            ));
+        };
+
+        let password = match self.secrets.get(&pw_ref).await {
+            Ok(pw) => pw,
+            Err(SecretError::NotFound) => {
+                *self.auth_state.write().unwrap_or_else(|p| p.into_inner()) =
+                    SessionAuthState::LoggedOut;
+                let _ = self
+                    .db
+                    .update_catalog_state_only(
+                        self.catalog_id.clone(),
+                        SessionAuthState::LoggedOut.as_db_str().to_string(),
+                        false,
+                        false,
+                    )
+                    .await;
+                self.emit_auth_state(SessionAuthState::LoggedOut);
+                return Err(AppError::non_retryable(
+                    "drivemby.needsLogin",
+                    "Stored Drivemby password was removed; please sign in again",
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let email = self
+            .user_name
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        match self.do_authenticate_request(&email, &password).await {
+            Ok(auth) => {
+                let new_token = auth
+                    .access_token
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| {
+                        AppError::non_retryable(
+                            "drivemby.authFailed",
+                            "Re-authentication returned empty AccessToken",
+                        )
+                    })?;
+
+                let tok_ref = self
+                    .secrets
+                    .put(
+                        SecretKind::DrivembyToken,
+                        &self.catalog_id,
+                        Zeroizing::new(new_token.clone()),
+                        "Drivemby Token",
+                    )
+                    .await?;
+
+                {
+                    let mut tok_guard = self.token.write().unwrap_or_else(|p| p.into_inner());
+                    tok_guard.0 += 1;
+                    tok_guard.1 = Zeroizing::new(new_token);
+                }
+                *self.token_ref.write().unwrap_or_else(|p| p.into_inner()) = Some(tok_ref.clone());
+                *self.auth_state.write().unwrap_or_else(|p| p.into_inner()) =
+                    SessionAuthState::Ready;
+                *self
+                    .last_relogin_failure
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner()) = None;
+
+                let uid = auth
+                    .user
+                    .map(|u| u.id)
+                    .unwrap_or_else(|| self.user_id());
+                *self.user_id.write().unwrap_or_else(|p| p.into_inner()) = uid.clone();
+
+                let backups_snapshot = self
+                    .backup_urls
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let _ = self
+                    .db
+                    .update_catalog_auth_fields(
+                        self.catalog_id.clone(),
+                        uid,
+                        auth.server_id.unwrap_or_default(),
+                        self.active_base_url(),
+                        backups_snapshot,
+                        None,
+                        Some(tok_ref),
+                        SessionAuthState::Ready.as_db_str().to_string(),
+                    )
+                    .await;
+                self.emit_auth_state(SessionAuthState::Ready);
+                Ok(())
+            }
+            Err(err) if err.code == "drivemby.passwordInvalid" => {
+                self.mark_password_invalid().await;
+                Err(err)
+            }
+            Err(err) => {
+                *self
+                    .last_relogin_failure
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+                Err(err)
+            }
+        }
+    }
+
+    async fn mark_password_invalid(&self) {
+        *self.auth_state.write().unwrap_or_else(|p| p.into_inner()) =
+            SessionAuthState::PasswordInvalid;
+        let _ = self
+            .db
+            .update_catalog_state_only(
+                self.catalog_id.clone(),
+                SessionAuthState::PasswordInvalid.as_db_str().to_string(),
+                false,
+                false,
+            )
+            .await;
+        self.emit_auth_state(SessionAuthState::PasswordInvalid);
+    }
+
+    fn require_user_id(&self) -> AppResult<String> {
+        let uid = self.user_id();
+        if uid.is_empty() {
+            Err(AppError::non_retryable(
+                "drivemby.needsLogin",
+                "Catalog has no authenticated UserId; please sign in",
+            ))
+        } else {
+            validate_emby_path_segment("user_id", &uid)?;
+            Ok(uid)
+        }
+    }
+
+    async fn parse_json_response<T: serde::de::DeserializeOwned>(
+        resp: Response,
+        context: &str,
+    ) -> AppResult<T> {
+        let status = resp.status();
+        if !status.is_success() {
+            let retryable = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+            return Err(AppError::new(
+                "drivemby.httpError",
+                format!("{context} failed with HTTP {}", status.as_u16()),
+                retryable,
+                Some(serde_json::json!({ "status": status.as_u16() })),
+            ));
+        }
+        resp.json::<T>().await.map_err(|e| {
+            AppError::non_retryable(
+                "drivemby.decodeError",
+                format!("Failed decoding {context} response: {e}"),
+            )
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Emby Library & Playback APIs (§3 & §4.3)
+    // -----------------------------------------------------------------------
+
+    pub async fn get_views(&self) -> AppResult<ItemListDto> {
+        let uid = self.require_user_id()?;
+        let resp = self
+            .send_authed(Method::GET, &format!("/Users/{uid}/Views"), &[], None, None)
+            .await?;
+        let wire: ItemListWire = Self::parse_json_response(resp, "Views").await?;
+        Ok(self.wire_list_to_dto(wire))
+    }
+
+    pub async fn get_items(&self, params: &ItemsQueryParams) -> AppResult<ItemListDto> {
+        let uid = self.require_user_id()?;
+        let mut query = params.to_query_pairs();
+        query.push((
+            "Fields".into(),
+            "Overview,ProductionYear,PremiereDate,DateCreated,ProviderIds,Genres,Studios,People,Chapters,MediaSources,UserData".into(),
+        ));
+        let resp = self
+            .send_authed(Method::GET, &format!("/Users/{uid}/Items"), &query, None, None)
+            .await?;
+        let wire: ItemListWire = Self::parse_json_response(resp, "Items").await?;
+        Ok(self.wire_list_to_dto(wire))
+    }
+
+    pub async fn get_item(&self, item_id: &str) -> AppResult<ItemDto> {
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("item_id", item_id)?;
+        let resp = self
+            .send_authed(
+                Method::GET,
+                &format!("/Users/{uid}/Items/{item_id}"),
+                &[],
+                None,
+                None,
+            )
+            .await?;
+        let wire: ItemWire = Self::parse_json_response(resp, "Item detail").await?;
+        Ok(ItemDto::from_wire(&self.catalog_id, wire))
+    }
+
+    pub async fn get_latest(&self, parent_id: Option<&str>, limit: Option<u32>) -> AppResult<Vec<ItemDto>> {
+        let uid = self.require_user_id()?;
+        let mut query = vec![("Limit".into(), limit.unwrap_or(20).clamp(1, 200).to_string())];
+        if let Some(pid) = parent_id.filter(|s| !s.is_empty()) {
+            query.push(("ParentId".into(), pid.to_string()));
+        }
+        let resp = self
+            .send_authed(
+                Method::GET,
+                &format!("/Users/{uid}/Items/Latest"),
+                &query,
+                None,
+                None,
+            )
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(AppError::new(
+                "drivemby.httpError",
+                format!("Items/Latest failed with HTTP {}", status.as_u16()),
+                status.is_server_error(),
+                Some(serde_json::json!({ "status": status.as_u16() })),
+            ));
+        }
+        let raw_vals: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
+        let mut out = Vec::with_capacity(raw_vals.len());
+        for val in raw_vals {
+            if let Ok(item) = serde_json::from_value::<ItemWire>(val) {
+                out.push(ItemDto::from_wire(&self.catalog_id, item));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn get_seasons(&self, series_id: &str) -> AppResult<ItemListDto> {
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("series_id", series_id)?;
+        let query = vec![("UserId".into(), uid)];
+        let resp = self
+            .send_authed(
+                Method::GET,
+                &format!("/Shows/{series_id}/Seasons"),
+                &query,
+                None,
+                None,
+            )
+            .await?;
+        let wire: ItemListWire = Self::parse_json_response(resp, "Seasons").await?;
+        Ok(self.wire_list_to_dto(wire))
+    }
+
+    pub async fn get_episodes(
+        &self,
+        series_id: &str,
+        params: &ItemsQueryParams,
+    ) -> AppResult<ItemListDto> {
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("series_id", series_id)?;
+        let mut query = params.to_query_pairs();
+        query.push(("UserId".into(), uid));
+        query.push(("Fields".into(), "Overview,MediaSources,UserData,Chapters".into()));
+        let resp = self
+            .send_authed(
+                Method::GET,
+                &format!("/Shows/{series_id}/Episodes"),
+                &query,
+                None,
+                None,
+            )
+            .await?;
+        let wire: ItemListWire = Self::parse_json_response(resp, "Episodes").await?;
+        Ok(self.wire_list_to_dto(wire))
+    }
+
+    pub async fn get_next_up(&self, series_id: Option<&str>, limit: Option<u32>) -> AppResult<ItemListDto> {
+        let uid = self.require_user_id()?;
+        let mut query = vec![
+            ("UserId".into(), uid),
+            ("Limit".into(), limit.unwrap_or(20).clamp(1, 200).to_string()),
+        ];
+        if let Some(sid) = series_id.filter(|s| !s.is_empty()) {
+            query.push(("SeriesId".into(), sid.to_string()));
+        }
+        let resp = self
+            .send_authed(Method::GET, "/Shows/NextUp", &query, None, None)
+            .await?;
+        let wire: ItemListWire = Self::parse_json_response(resp, "NextUp").await?;
+        Ok(self.wire_list_to_dto(wire))
+    }
+
+    pub async fn get_resume(&self, start_index: Option<i64>, limit: Option<u32>) -> AppResult<ItemListDto> {
+        let uid = self.require_user_id()?;
+        let query = vec![
+            ("StartIndex".into(), start_index.unwrap_or(0).max(0).to_string()),
+            ("Limit".into(), limit.unwrap_or(50).clamp(1, 200).to_string()),
+        ];
+        let resp = self
+            .send_authed(
+                Method::GET,
+                &format!("/Users/{uid}/Items/Resume"),
+                &query,
+                None,
+                None,
+            )
+            .await?;
+        let wire: ItemListWire = Self::parse_json_response(resp, "Resume").await?;
+        Ok(self.wire_list_to_dto(wire))
+    }
+
+    pub async fn hide_from_resume(&self, item_id: &str, hide: bool) -> AppResult<UserDataDto> {
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("item_id", item_id)?;
+        let query = vec![("Hide".into(), hide.to_string())];
+        let resp = self
+            .send_authed(
+                Method::POST,
+                &format!("/Users/{uid}/Items/{item_id}/HideFromResume"),
+                &query,
+                Some(&serde_json::json!({})),
+                None,
+            )
+            .await?;
+        let wire: UserDataWire = Self::parse_json_response(resp, "HideFromResume").await?;
+        Ok(UserDataDto::from(wire))
+    }
+
+    pub async fn set_favorite(&self, item_id: &str, favorite: bool) -> AppResult<UserDataDto> {
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("item_id", item_id)?;
+        let method = if favorite { Method::POST } else { Method::DELETE };
+        let body = if favorite {
+            Some(serde_json::json!({}))
+        } else {
+            None
+        };
+        let resp = self
+            .send_authed(
+                method,
+                &format!("/Users/{uid}/FavoriteItems/{item_id}"),
+                &[],
+                body.as_ref(),
+                None,
+            )
+            .await?;
+        let wire: UserDataWire = Self::parse_json_response(resp, "FavoriteItems").await?;
+        Ok(UserDataDto::from(wire))
+    }
+
+    pub async fn set_played(&self, item_id: &str, played: bool) -> AppResult<UserDataDto> {
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("item_id", item_id)?;
+        let method = if played { Method::POST } else { Method::DELETE };
+        let body = if played {
+            Some(serde_json::json!({}))
+        } else {
+            None
+        };
+        let resp = self
+            .send_authed(
+                method,
+                &format!("/Users/{uid}/PlayedItems/{item_id}"),
+                &[],
+                body.as_ref(),
+                None,
+            )
+            .await?;
+        let wire: UserDataWire = Self::parse_json_response(resp, "PlayedItems").await?;
+        Ok(UserDataDto::from(wire))
+    }
+
+    pub async fn set_watchlist(&self, item_id: &str, watchlisted: bool) -> AppResult<UserDataDto> {
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("item_id", item_id)?;
+        let method = if watchlisted {
+            Method::POST
+        } else {
+            Method::DELETE
+        };
+        let body = if watchlisted {
+            Some(serde_json::json!({}))
+        } else {
+            None
+        };
+        let resp = self
+            .send_authed(
+                method,
+                &format!("/Users/{uid}/WatchlistItems/{item_id}"),
+                &[],
+                body.as_ref(),
+                None,
+            )
+            .await?;
+        let wire: UserDataWire = Self::parse_json_response(resp, "WatchlistItems").await?;
+        Ok(UserDataDto::from(wire))
+    }
+
+    pub async fn get_watchlist(&self, params: &ItemsQueryParams) -> AppResult<ItemListDto> {
+        let uid = self.require_user_id()?;
+        let query = params.to_query_pairs();
+        let resp = self
+            .send_authed(
+                Method::GET,
+                &format!("/Users/{uid}/Watchlist"),
+                &query,
+                None,
+                None,
+            )
+            .await?;
+        let wire: ItemListWire = Self::parse_json_response(resp, "Watchlist").await?;
+        Ok(self.wire_list_to_dto(wire))
+    }
+
+    pub async fn get_playback_history(
+        &self,
+        cursor: Option<&str>,
+        start_index: Option<i64>,
+        limit: Option<u32>,
+        search_term: Option<&str>,
+        item_id: Option<&str>,
+    ) -> AppResult<PlaybackHistoryDto> {
+        let uid = self.require_user_id()?;
+        let mut query = Vec::new();
+        if let Some(c) = cursor.filter(|s| !s.is_empty()) {
+            query.push(("Cursor".into(), c.to_string()));
+        } else if let Some(idx) = start_index {
+            query.push(("StartIndex".into(), idx.max(0).to_string()));
+        }
+        query.push(("Limit".into(), limit.unwrap_or(50).clamp(1, 200).to_string()));
+        if let Some(st) = search_term.filter(|s| !s.trim().is_empty()) {
+            query.push(("SearchTerm".into(), st.to_string()));
+        }
+        if let Some(iid) = item_id.filter(|s| !s.is_empty()) {
+            query.push(("ItemId".into(), iid.to_string()));
+        }
+        let resp = self
+            .send_authed(
+                Method::GET,
+                &format!("/Users/{uid}/PlaybackHistory"),
+                &query,
+                None,
+                None,
+            )
+            .await?;
+        let wire: PlaybackHistoryResponseWire =
+            Self::parse_json_response(resp, "PlaybackHistory").await?;
+        let total = wire.total_record_count.unwrap_or(wire.items.len() as i64);
+        Ok(PlaybackHistoryDto {
+            items: wire.items.into_iter().map(HistoryEntryDto::from).collect(),
+            total_record_count: total,
+            next_cursor: wire.next_cursor,
+        })
+    }
+
+    pub async fn delete_playback_history(&self, history_id: &str) -> AppResult<()> {
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("history_id", history_id)?;
+        let resp = self
+            .send_authed(
+                Method::DELETE,
+                &format!("/Users/{uid}/PlaybackHistory/{history_id}"),
+                &[],
+                None,
+                None,
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::new(
+                "drivemby.httpError",
+                format!("Delete playback history failed with HTTP {}", resp.status().as_u16()),
+                resp.status().is_server_error(),
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn clear_playback_history(&self, before: Option<&str>) -> AppResult<()> {
+        let uid = self.require_user_id()?;
+        let body = match before.filter(|s| !s.is_empty()) {
+            Some(b) => serde_json::json!({ "Before": b }),
+            None => serde_json::json!({}),
+        };
+        let resp = self
+            .send_authed(
+                Method::POST,
+                &format!("/Users/{uid}/PlaybackHistory/Clear"),
+                &[],
+                Some(&body),
+                None,
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::new(
+                "drivemby.httpError",
+                format!("Clear playback history failed with HTTP {}", resp.status().as_u16()),
+                resp.status().is_server_error(),
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fetch `POST /Items/{id}/PlaybackInfo` with canonical `PLAYER_UA` (15s timeout).
+    pub async fn get_playback_info(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+    ) -> AppResult<PlaybackInfoResponseWire> {
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("item_id", item_id)?;
+        let mut body = serde_json::json!({
+            "UserId": uid,
+            "PlaybackUserAgent": PLAYER_UA,
+        });
+        if let Some(msid) = media_source_id.filter(|s| !s.is_empty()) {
+            body["MediaSourceId"] = serde_json::Value::String(msid.to_string());
+        }
+        let resp = self
+            .send_authed(
+                Method::POST,
+                &format!("/Items/{item_id}/PlaybackInfo"),
+                &[],
+                Some(&body),
+                Some(PLAYBACK_INFO_TIMEOUT),
+            )
+            .await?;
+        let wire: PlaybackInfoResponseWire =
+            Self::parse_json_response(resp, "PlaybackInfo").await?;
+        if let Some(ref err_code) = wire.error_code {
+            if !err_code.is_empty() {
+                return Err(AppError::new(
+                    format!("drivemby.playback.{err_code}"),
+                    format!("Drivemby PlaybackInfo returned ErrorCode '{err_code}'"),
+                    false,
+                    Some(serde_json::json!({ "errorCode": err_code })),
+                ));
+            }
+        }
+        Ok(wire)
+    }
+
+    pub async fn report_playing(&self, payload: &PlaybackReportPayload) -> AppResult<()> {
+        let body = serde_json::to_value(payload).map_err(|e| AppError::internal(e.to_string()))?;
+        let resp = self
+            .send_authed(Method::POST, "/Sessions/Playing", &[], Some(&body), None)
+            .await?;
+        Self::check_empty_ok(resp, "Sessions/Playing")
+    }
+
+    pub async fn report_progress(&self, payload: &PlaybackReportPayload) -> AppResult<()> {
+        let body = serde_json::to_value(payload).map_err(|e| AppError::internal(e.to_string()))?;
+        let resp = self
+            .send_authed(
+                Method::POST,
+                "/Sessions/Playing/Progress",
+                &[],
+                Some(&body),
+                None,
+            )
+            .await?;
+        Self::check_empty_ok(resp, "Sessions/Playing/Progress")
+    }
+
+    pub async fn report_stopped(
+        &self,
+        payload: &PlaybackReportPayload,
+    ) -> AppResult<Option<UserDataDto>> {
+        let body = serde_json::to_value(payload).map_err(|e| AppError::internal(e.to_string()))?;
+        let resp = self
+            .send_authed(
+                Method::POST,
+                "/Sessions/Playing/Stopped",
+                &[],
+                Some(&body),
+                None,
+            )
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(AppError::new(
+                "drivemby.httpError",
+                format!("Sessions/Playing/Stopped failed with HTTP {}", status.as_u16()),
+                status.is_server_error(),
+                Some(serde_json::json!({ "status": status.as_u16() })),
+            ));
+        }
+        // Some Emby servers return 204 No Content, others return updated UserData JSON.
+        let text = resp.text().await.unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_str::<UserDataWire>(&text)
+            .ok()
+            .map(UserDataDto::from))
+    }
+
+    pub async fn report_ping(&self, play_session_id: &str) -> AppResult<()> {
+        let body = serde_json::json!({ "PlaySessionId": play_session_id });
+        let resp = self
+            .send_authed(
+                Method::POST,
+                "/Sessions/Playing/Ping",
+                &[],
+                Some(&body),
+                None,
+            )
+            .await?;
+        Self::check_empty_ok(resp, "Sessions/Playing/Ping")
+    }
+
+    fn check_empty_ok(resp: Response, context: &str) -> AppResult<()> {
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(AppError::new(
+                "drivemby.httpError",
+                format!("{context} failed with HTTP {}", status.as_u16()),
+                status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
+                Some(serde_json::json!({ "status": status.as_u16() })),
+            ))
+        }
+    }
+
+    fn wire_list_to_dto(&self, wire: ItemListWire) -> ItemListDto {
+        let total = wire.total_record_count.unwrap_or(wire.items.len() as i64);
+        let items = wire
+            .items
+            .into_iter()
+            .map(|item| ItemDto::from_wire(&self.catalog_id, item))
+            .collect();
+        ItemListDto {
+            items,
+            total_record_count: total,
+        }
+    }
+
+    /// Fetch an image via the same-origin API client; if the server returns a cross-origin 3xx
+    /// redirect (e.g. to a CDN), follow `Location` manually using the **token-free** `anon_client` (B7).
+    pub async fn fetch_image_bytes(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        index: u32,
+        tag: Option<&str>,
+    ) -> AppResult<(Vec<u8>, String)> {
+        validate_emby_path_segment("item_id", item_id)?;
+        validate_emby_path_segment("image_type", image_type)?;
+        let mut query = Vec::new();
+        if let Some(t) = tag.filter(|s| !s.is_empty()) {
+            query.push(("tag".into(), t.to_string()));
+        }
+        let path = format!("/Items/{item_id}/Images/{image_type}/{index}");
+        let resp = self
+            .send_authed(Method::GET, &path, &query, None, None)
+            .await?;
+
+        let final_resp = if resp.status().is_redirection() {
+            let location = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    AppError::non_retryable(
+                        "drivemby.imageRedirectMissing",
+                        "Image 3xx response missing Location header",
+                    )
+                })?
+                .to_string();
+            let base = Url::parse(&self.active_base_url())
+                .map_err(|e| AppError::internal(e.to_string()))?;
+            let target = Url::parse(&location)
+                .or_else(|_| base.join(&location))
+                .map_err(|e| AppError::invalid_arg(format!("Invalid redirect URL: {e}")))?;
+
+            let scheme_ok = target.scheme() == "https" || (self.allow_http && target.scheme() == "http");
+            if !scheme_ok {
+                return Err(AppError::non_retryable(
+                    "drivemby.imageRedirectBlocked",
+                    format!("Disallowed image redirect scheme '{}'", target.scheme()),
+                ));
+            }
+
+            // Block SSRF targets (loopback / unspecified / link-local) on hop 1 too (M1).
+            // Only unit tests hosting both mock origin and mock CDN on 127.0.0.1 bypass the loopback check on hop 1.
+            let allow_test_loopback = cfg!(test)
+                && self.allow_http
+                && matches!(base.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+                && matches!(target.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback());
+            if !allow_test_loopback && !is_allowed_anon_redirect_url(&target, self.allow_http) {
+                return Err(AppError::non_retryable(
+                    "drivemby.imageRedirectBlocked",
+                    "Disallowed image redirect target host",
+                ));
+            }
+
+            // Follow cross-origin CDN redirect using the token-free `anon_client`!
+            self.anon_client
+                .get(target)
+                .send()
+                .await
+                .map_err(|e| {
+                    AppError::retryable(
+                        "drivemby.imageNetworkError",
+                        format!("Failed fetching redirected image: {e}"),
+                    )
+                })?
+        } else {
+            resp
+        };
+
+        if !final_resp.status().is_success() {
+            return Err(AppError::new(
+                "drivemby.imageHttpError",
+                format!("Image fetch returned HTTP {}", final_resp.status().as_u16()),
+                final_resp.status().is_server_error(),
+                Some(serde_json::json!({ "status": final_resp.status().as_u16() })),
+            ));
+        }
+
+        let content_type = final_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "image/jpeg".to_string());
+
+        let bytes = final_resp
+            .bytes()
+            .await
+            .map_err(|e| AppError::retryable("drivemby.imageReadError", e.to_string()))?;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(AppError::non_retryable(
+                "drivemby.imageTooLarge",
+                "Image exceeds 16 MiB maximum size",
+            ));
+        }
+
+        Ok((bytes.to_vec(), content_type))
+    }
+}
+
+/// Disk + `cache.db` backed image proxy service for `rex-img://` custom protocol (B8).
+#[derive(Clone)]
+pub struct ImageProxyService {
+    db: Db,
+    cache_dir: PathBuf,
+}
+
+impl ImageProxyService {
+    pub fn new(db: Db) -> Self {
+        let cache_dir = db.data_dir().join("image-cache");
+        let _ = fs::create_dir_all(&cache_dir);
+        Self { db, cache_dir }
+    }
+
+    pub fn compute_cache_key(
+        catalog_id: &str,
+        item_id: &str,
+        image_type: &str,
+        index: u32,
+        tag: Option<&str>,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(catalog_id.as_bytes());
+        hasher.update(b"/");
+        hasher.update(item_id.as_bytes());
+        hasher.update(b"/");
+        hasher.update(image_type.as_bytes());
+        hasher.update(b"/");
+        hasher.update(index.to_string().as_bytes());
+        hasher.update(b"/");
+        hasher.update(tag.unwrap_or("").as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+
+    /// Retrieve an image from cache or fetch via `session`, caching to disk & `cache.db`.
+    pub async fn get_or_fetch(
+        &self,
+        session: &DrivembySession,
+        item_id: &str,
+        image_type: &str,
+        index: u32,
+        tag: Option<&str>,
+    ) -> AppResult<(Vec<u8>, String)> {
+        let key = Self::compute_cache_key(session.catalog_id(), item_id, image_type, index, tag);
+        let now = now_unix_ms();
+
+        // 1. Check cache.db index.
+        let cached: Option<(String, String, Option<i64>)> = self
+            .db
+            .cache_read({
+                let k = key.clone();
+                move |conn| {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT file_path, content_type, expires_at FROM image_cache WHERE cache_key = ?1",
+                        )
+                        .map_err(map_sqlite_err)?;
+                    let mut rows = stmt.query([&k]).map_err(map_sqlite_err)?;
+                    if let Some(r) = rows.next().map_err(map_sqlite_err)? {
+                        Ok(Some((
+                            r.get(0).map_err(map_sqlite_err)?,
+                            r.get(1).map_err(map_sqlite_err)?,
+                            r.get(2).map_err(map_sqlite_err)?,
+                        )))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            })
+            .await?;
+
+        if let Some((rel_path, content_type, expires_at)) = cached {
+            let not_expired = expires_at.is_none_or(|exp| exp > now);
+            let full_path = self.cache_dir.join(&rel_path);
+            if not_expired && full_path.is_file() {
+                if let Ok(bytes) = tokio::fs::read(&full_path).await {
+                    let k = key.clone();
+                    let _ = self
+                        .db
+                        .cache_write(move |tx| {
+                            tx.execute(
+                                "UPDATE image_cache SET last_accessed_at = ?1 WHERE cache_key = ?2",
+                                rusqlite::params![now, k],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            Ok(())
+                        })
+                        .await;
+                    return Ok((bytes, content_type));
+                }
+            }
+        }
+
+        // 2. Fetch remotely (same-origin token + anonymous CDN redirect).
+        let (bytes, content_type) = session
+            .fetch_image_bytes(item_id, image_type, index, tag)
+            .await?;
+
+        // 3. Persist to disk and `cache.db`.
+        let sub_dir = &key[..2];
+        let rel_path = format!("{sub_dir}/{key}");
+        let full_dir = self.cache_dir.join(sub_dir);
+        let full_path = self.cache_dir.join(&rel_path);
+        let _ = tokio::fs::create_dir_all(&full_dir).await;
+        if tokio::fs::write(&full_path, &bytes).await.is_ok() {
+            let expires_at = if tag.is_some_and(|t| !t.is_empty()) {
+                None
+            } else {
+                Some(now + UNTAGGED_IMAGE_TTL_MS)
+            };
+            let cid = session.catalog_id().to_string();
+            let iid = item_id.to_string();
+            let itype = image_type.to_string();
+            let tag_owned = tag.map(ToString::to_string);
+            let ct = content_type.clone();
+            let size = bytes.len() as i64;
+            let _ = self
+                .db
+                .cache_write(move |tx| {
+                    tx.execute(
+                        "INSERT INTO image_cache (
+                            cache_key, catalog_id, item_id, image_type, image_index, tag,
+                            content_type, file_path, size_bytes, fetched_at, expires_at, last_accessed_at
+                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?10)
+                         ON CONFLICT(cache_key) DO UPDATE SET
+                            content_type = excluded.content_type,
+                            file_path = excluded.file_path,
+                            size_bytes = excluded.size_bytes,
+                            fetched_at = excluded.fetched_at,
+                            expires_at = excluded.expires_at,
+                            last_accessed_at = excluded.last_accessed_at",
+                        rusqlite::params![
+                            key,
+                            cid,
+                            iid,
+                            itype,
+                            i64::from(index),
+                            tag_owned,
+                            ct,
+                            rel_path,
+                            size,
+                            now,
+                            expires_at,
+                        ],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    Ok(())
+                })
+                .await;
+        }
+
+        Ok((bytes, content_type))
+    }
+}
+
+/// Parse a `rex-img://` URI into `(catalog_id, item_id, image_type, index, tag)`.
+/// Supports `rex-img://localhost/{catalog}/{item}/{type}/{index}?tag=...`,
+/// `rex-img://{catalog}/{item}/{type}/{index}?tag=...`, and Windows WebView2's
+/// rewritten `http(s)://rex-img.localhost/{catalog}/{item}/{type}/{index}?tag=...`.
+pub fn parse_rex_img_uri(raw: &str) -> AppResult<(String, String, String, u32, Option<String>)> {
+    let url = Url::parse(raw)
+        .map_err(|e| AppError::invalid_arg(format!("Invalid rex-img URI: {e}")))?;
+
+    let is_webview2_rewrite = matches!(url.scheme(), "http" | "https")
+        && url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("rex-img.localhost"));
+    if url.scheme() != "rex-img" && !is_webview2_rewrite {
+        return Err(AppError::invalid_arg("Expected rex-img:// scheme"));
+    }
+
+    let mut segs: Vec<String> = Vec::new();
+    if !is_webview2_rewrite {
+        if let Some(host) = url.host_str() {
+            if !host.eq_ignore_ascii_case("localhost") && !host.is_empty() {
+                segs.push(host.to_string());
+            }
+        }
+    }
+    if let Some(path_segs) = url.path_segments() {
+        for s in path_segs {
+            if !s.is_empty() {
+                segs.push(s.to_string());
+            }
+        }
+    }
+
+    if segs.len() < 3 || segs.len() > 4 {
+        return Err(AppError::invalid_arg(
+            "rex-img URI must have format rex-img://localhost/{catalog}/{item}/{type}[/{index}]",
+        ));
+    }
+
+    let catalog_id = segs[0].clone();
+    let item_id = segs[1].clone();
+    let image_type = segs[2].clone();
+    validate_emby_path_segment("catalog_id", &catalog_id)?;
+    validate_emby_path_segment("item_id", &item_id)?;
+    if !matches!(
+        image_type.as_str(),
+        "Primary" | "Backdrop" | "Logo" | "Thumb" | "Banner"
+    ) {
+        return Err(AppError::invalid_arg("Unsupported image type"));
+    }
+    let index = if segs.len() == 4 {
+        segs[3]
+            .parse::<u32>()
+            .map_err(|_| AppError::invalid_arg("Invalid image index"))?
+    } else {
+        0
+    };
+
+    let tag = url
+        .query_pairs()
+        .find(|(k, _)| k == "tag")
+        .map(|(_, v)| v.into_owned())
+        .filter(|s| !s.is_empty());
+
+    debug!(catalog_id, item_id, image_type, index, "Parsed rex-img request");
+    Ok((catalog_id, item_id, image_type, index, tag))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            static CTR: AtomicUsize = AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "rex-drivemby-test-{}-{}",
+                std::process::id(),
+                CTR.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn start_mock_http<F, Fut>(handler: F) -> (u16, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(http::Request<Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = http::Response<Full<bytes::Bytes>>> + Send + 'static,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req| {
+                        let h = h.clone();
+                        async move { Ok::<_, Infallible>(h(req).await) }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn fifty_concurrent_401_requests_trigger_exactly_one_relogin() {
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let login_calls_srv = login_calls.clone();
+
+        let (port, srv) = start_mock_http(move |req| {
+            let login_calls = login_calls_srv.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/emby/Users/AuthenticateByName" {
+                    let count = login_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Small delay so all 50 concurrent tasks queue behind the single-flight lock.
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let body = serde_json::json!({
+                        "User": { "Id": "u1", "Name": "alice@example.com" },
+                        "AccessToken": format!("fresh-token-{count}"),
+                        "ServerId": "srv-1"
+                    })
+                    .to_string();
+                    return http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Full::new(bytes::Bytes::from(body)))
+                        .unwrap();
+                }
+
+                let tok = req
+                    .headers()
+                    .get("x-emby-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if tok != "fresh-token-1" {
+                    return http::Response::builder()
+                        .status(401)
+                        .body(Full::new(bytes::Bytes::new()))
+                        .unwrap();
+                }
+
+                let body = r#"{"Items":[],"TotalRecordCount":0}"#;
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Full::new(bytes::Bytes::from_static(body.as_bytes())))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let test_prefix = format!("RexWindowsTest-401-{}/v1/", uuid::Uuid::new_v4().simple());
+        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+
+        let cat_id = uuid::Uuid::new_v4().to_string();
+        let pw_ref = secrets
+            .put(
+                SecretKind::DrivembyPassword,
+                &cat_id,
+                Zeroizing::new("valid-pass".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+        let tok_ref = secrets
+            .put(
+                SecretKind::DrivembyToken,
+                &cat_id,
+                Zeroizing::new("expired-token".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+
+        let base = format!("http://127.0.0.1:{port}/emby");
+        let row = CatalogRow {
+            id: cat_id.clone(),
+            kind: "drivemby".into(),
+            name: "Test".into(),
+            server_url: base.clone(),
+            latest_server_url: base,
+            backup_urls: Vec::new(),
+            allow_http: true,
+            user_name: "alice@example.com".into(),
+            user_id: "u1".into(),
+            server_id: "srv-1".into(),
+            device_id: "dev-1".into(),
+            password_ref: Some(pw_ref.clone()),
+            token_ref: Some(tok_ref.clone()),
+            auth_state: "ok".into(),
+            prefer_original_strm: false,
+            rev: 1,
+            created_at: now_unix_ms(),
+            modified_at: now_unix_ms(),
+            deleted_at: None,
+        };
+        db.insert_catalog(row.clone()).await.unwrap();
+
+        let (api_client, _anon_https, anon_http) = build_http_clients().unwrap();
+        let session = Arc::new(
+            DrivembySession::from_catalog(&row, api_client, anon_http, db.clone(), secrets.clone(), None)
+                .await,
+        );
+
+        let mut handles = Vec::new();
+        for _ in 0..50 {
+            let s = session.clone();
+            handles.push(tokio::spawn(async move { s.get_views().await }));
+        }
+        for h in handles {
+            let res = h.await.unwrap();
+            assert!(res.is_ok(), "Request failed: {res:?}");
+        }
+
+        assert_eq!(
+            login_calls.load(Ordering::SeqCst),
+            1,
+            "50 concurrent 401 requests must trigger exactly 1 AuthenticateByName"
+        );
+
+        // Cleanup test credentials
+        let _ = secrets.delete(&pw_ref).await;
+        let _ = secrets.delete(&tok_ref).await;
+        srv.abort();
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn cross_origin_image_redirect_never_leaks_emby_token() {
+        let leaked_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let leaked_srv = leaked_token.clone();
+        let cdn_requests = Arc::new(AtomicUsize::new(0));
+        let hits = cdn_requests.clone();
+
+        // Second origin: CDN server that fails the test if X-Emby-Token or X-Emby-Authorization arrives.
+        let (cdn_port, cdn_srv) = start_mock_http(move |req| {
+            let leaked = leaked_srv.clone();
+            hits.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if req.headers().contains_key("x-emby-token")
+                    || req.headers().contains_key("x-emby-authorization")
+                {
+                    leaked.store(true, Ordering::SeqCst);
+                }
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "image/png")
+                    .body(Full::new(bytes::Bytes::from_static(b"\x89PNG\r\n\x1a\n")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        // First origin: Emby server returning 302 to CDN origin.
+        let (api_port, api_srv) = start_mock_http(move |_req| async move {
+            let loc = format!("http://127.0.0.1:{cdn_port}/poster.png");
+            http::Response::builder()
+                .status(302)
+                .header("location", loc)
+                .body(Full::new(bytes::Bytes::new()))
+                .unwrap()
+        })
+        .await;
+
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let test_prefix = format!("RexWindowsTest-Cdn-{}/v1/", uuid::Uuid::new_v4().simple());
+        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+
+        let cat_id = uuid::Uuid::new_v4().to_string();
+        let tok_ref = secrets
+            .put(
+                SecretKind::DrivembyToken,
+                &cat_id,
+                Zeroizing::new("super-secret-token".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+
+        let base = format!("http://127.0.0.1:{api_port}/emby");
+        let row = CatalogRow {
+            id: cat_id.clone(),
+            kind: "drivemby".into(),
+            name: "CDN Test".into(),
+            server_url: base.clone(),
+            latest_server_url: base,
+            backup_urls: Vec::new(),
+            allow_http: true,
+            user_name: "u@test.com".into(),
+            user_id: "u1".into(),
+            server_id: "srv-1".into(),
+            device_id: "dev-1".into(),
+            password_ref: None,
+            token_ref: Some(tok_ref.clone()),
+            auth_state: "ok".into(),
+            prefer_original_strm: false,
+            rev: 1,
+            created_at: now_unix_ms(),
+            modified_at: now_unix_ms(),
+            deleted_at: None,
+        };
+        db.insert_catalog(row.clone()).await.unwrap();
+
+        let (api_client, _anon_https, anon_http) = build_http_clients().unwrap();
+        let session = DrivembySession::from_catalog(&row, api_client, anon_http, db.clone(), secrets.clone(), None).await;
+
+        let proxy = ImageProxyService::new(db.clone());
+        let (catalog, item, image_type, index, tag) = parse_rex_img_uri(
+            &format!("http://rex-img.localhost/{cat_id}/item-1/Primary/0?tag=tag1"),
+        ).unwrap();
+        assert_eq!(catalog, cat_id);
+        let (bytes, ct) = proxy
+            .get_or_fetch(&session, &item, &image_type, index, tag.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(ct, "image/png");
+        assert!(bytes.starts_with(b"\x89PNG"));
+        assert!(
+            !leaked_token.load(Ordering::SeqCst),
+            "X-Emby-Token / X-Emby-Authorization leaked across origins on 302 redirect!"
+        );
+        assert_eq!(cdn_requests.load(Ordering::SeqCst), 1);
+        cdn_srv.abort();
+        api_srv.abort();
+        let cached = proxy.get_or_fetch(&session, &item, &image_type, index, tag.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(cached, (bytes, ct));
+        assert_eq!(cdn_requests.load(Ordering::SeqCst), 1);
+
+        let _ = secrets.delete(&tok_ref).await;
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn sticky_password_invalid_blocks_subsequent_calls_without_retrying() {
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let lc_srv = login_calls.clone();
+
+        let (port, srv) = start_mock_http(move |req| {
+            let lc = lc_srv.clone();
+            async move {
+                if req.uri().path() == "/emby/Users/AuthenticateByName" {
+                    lc.fetch_add(1, Ordering::SeqCst);
+                    return http::Response::builder()
+                        .status(401)
+                        .body(Full::new(bytes::Bytes::new()))
+                        .unwrap();
+                }
+                http::Response::builder()
+                    .status(401)
+                    .body(Full::new(bytes::Bytes::new()))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let test_prefix = format!("RexWindowsTest-Sticky-{}/v1/", uuid::Uuid::new_v4().simple());
+        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+
+        let cat_id = uuid::Uuid::new_v4().to_string();
+        let pw_ref = secrets
+            .put(
+                SecretKind::DrivembyPassword,
+                &cat_id,
+                Zeroizing::new("wrong-pass".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+        let tok_ref = secrets
+            .put(
+                SecretKind::DrivembyToken,
+                &cat_id,
+                Zeroizing::new("old-tok".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+
+        let base = format!("http://127.0.0.1:{port}/emby");
+        let row = CatalogRow {
+            id: cat_id.clone(),
+            kind: "drivemby".into(),
+            name: "Sticky".into(),
+            server_url: base.clone(),
+            latest_server_url: base,
+            backup_urls: Vec::new(),
+            allow_http: true,
+            user_name: "u@test.com".into(),
+            user_id: "u1".into(),
+            server_id: "srv-1".into(),
+            device_id: "dev-1".into(),
+            password_ref: Some(pw_ref.clone()),
+            token_ref: Some(tok_ref.clone()),
+            auth_state: "ok".into(),
+            prefer_original_strm: false,
+            rev: 1,
+            created_at: now_unix_ms(),
+            modified_at: now_unix_ms(),
+            deleted_at: None,
+        };
+        db.insert_catalog(row.clone()).await.unwrap();
+
+        let (api_client, _anon_https, anon_http) = build_http_clients().unwrap();
+        let session = DrivembySession::from_catalog(&row, api_client, anon_http, db.clone(), secrets.clone(), None).await;
+
+        let err1 = session.get_views().await.unwrap_err();
+        assert_eq!(err1.code, "drivemby.passwordInvalid");
+        assert_eq!(session.auth_state(), SessionAuthState::PasswordInvalid);
+
+        // Second call must short-circuit immediately without hitting AuthenticateByName again.
+        let err2 = session.get_views().await.unwrap_err();
+        assert_eq!(err2.code, "drivemby.passwordInvalid");
+        assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+
+        let _ = secrets.delete(&pw_ref).await;
+        let _ = secrets.delete(&tok_ref).await;
+        srv.abort();
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn logout_clears_credentials_and_blocks_silent_relogin() {
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let lc_srv = login_calls.clone();
+
+        let (port, srv) = start_mock_http(move |req| {
+            let lc = lc_srv.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/emby/Users/AuthenticateByName" {
+                    lc.fetch_add(1, Ordering::SeqCst);
+                    let body = serde_json::json!({
+                        "User": { "Id": "u1", "Name": "u@test.com" },
+                        "AccessToken": "should-never-relogin",
+                        "ServerId": "srv-1"
+                    })
+                    .to_string();
+                    return http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Full::new(bytes::Bytes::from(body)))
+                        .unwrap();
+                }
+                http::Response::builder()
+                    .status(204)
+                    .body(Full::new(bytes::Bytes::new()))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let test_prefix = format!("RexWindowsTest-Logout-{}/v1/", uuid::Uuid::new_v4().simple());
+        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+
+        let cat_id = uuid::Uuid::new_v4().to_string();
+        let pw_ref = secrets
+            .put(
+                SecretKind::DrivembyPassword,
+                &cat_id,
+                Zeroizing::new("valid-pass".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+        let tok_ref = secrets
+            .put(
+                SecretKind::DrivembyToken,
+                &cat_id,
+                Zeroizing::new("active-token".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+
+        let base = format!("http://127.0.0.1:{port}/emby");
+        let row = CatalogRow {
+            id: cat_id.clone(),
+            kind: "drivemby".into(),
+            name: "LogoutTest".into(),
+            server_url: base.clone(),
+            latest_server_url: base,
+            backup_urls: Vec::new(),
+            allow_http: true,
+            user_name: "u@test.com".into(),
+            user_id: "u1".into(),
+            server_id: "srv-1".into(),
+            device_id: "dev-1".into(),
+            password_ref: Some(pw_ref.clone()),
+            token_ref: Some(tok_ref.clone()),
+            auth_state: "ok".into(),
+            prefer_original_strm: false,
+            rev: 1,
+            created_at: now_unix_ms(),
+            modified_at: now_unix_ms(),
+            deleted_at: None,
+        };
+        db.insert_catalog(row.clone()).await.unwrap();
+
+        let (api_client, _anon_https, anon_http) = build_http_clients().unwrap();
+        let session =
+            DrivembySession::from_catalog(&row, api_client, anon_http, db.clone(), secrets.clone(), None)
+                .await;
+
+        session.logout().await.unwrap();
+        assert_eq!(session.auth_state(), SessionAuthState::LoggedOut);
+
+        let db_row = db.get_catalog(&cat_id).await.unwrap().unwrap();
+        assert_eq!(db_row.auth_state, "needs_login");
+        assert!(db_row.token_ref.is_none(), "logout must clear DB token_ref");
+        assert!(db_row.password_ref.is_none(), "logout must clear DB password_ref");
+        assert!(
+            matches!(secrets.get(&tok_ref).await, Err(SecretError::NotFound)),
+            "logout must delete stored token secret"
+        );
+        assert!(
+            matches!(secrets.get(&pw_ref).await, Err(SecretError::NotFound)),
+            "logout must delete stored password secret"
+        );
+
+        let err = session.get_views().await.unwrap_err();
+        assert_eq!(err.code, "drivemby.needsLogin");
+        assert_eq!(
+            login_calls.load(Ordering::SeqCst),
+            0,
+            "send_authed after logout must NEVER trigger AuthenticateByName"
+        );
+        assert_eq!(session.auth_state(), SessionAuthState::LoggedOut);
+
+        srv.abort();
+        db.close().await;
+    }
+
+    #[test]
+    fn anon_redirect_policy_blocks_http_downgrade_and_ssrf_hosts() {
+        assert!(is_allowed_anon_redirect_url(
+            &Url::parse("https://cdn.example.com/poster.jpg").unwrap(),
+            false
+        ));
+        assert!(!is_allowed_anon_redirect_url(
+            &Url::parse("http://cdn.example.com/poster.jpg").unwrap(),
+            false
+        ));
+        assert!(is_allowed_anon_redirect_url(
+            &Url::parse("http://cdn.example.com/poster.jpg").unwrap(),
+            true
+        ));
+        for blocked in [
+            "https://127.0.0.1/a.jpg",
+            "http://127.0.0.1:8080/a.jpg",
+            "https://localhost/a.jpg",
+            "https://sub.localhost/a.jpg",
+            "https://0.0.0.0/a.jpg",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://[::1]/a.jpg",
+            "https://[::]/a.jpg",
+            "https://[fe80::1]/a.jpg",
+            "https://[::ffff:127.0.0.1]/a.jpg",
+            "https://[::ffff:169.254.169.254]/a.jpg",
+            "https://[::ffff:0.0.0.0]/a.jpg",
+            "ftp://cdn.example.com/a.jpg",
+        ] {
+            let u = Url::parse(blocked).unwrap();
+            assert!(
+                !is_allowed_anon_redirect_url(&u, true),
+                "Expected redirect target to be blocked: {blocked}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn anon_client_blocks_second_hop_redirect_to_loopback() {
+        let hit_target = Arc::new(AtomicUsize::new(0));
+        let hit_srv = hit_target.clone();
+        let (target_port, target_srv) = start_mock_http(move |_req| {
+            hit_srv.fetch_add(1, Ordering::SeqCst);
+            async move {
+                http::Response::builder()
+                    .status(200)
+                    .body(Full::new(bytes::Bytes::from_static(b"secret")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let (hop_port, hop_srv) = start_mock_http(move |_req| async move {
+            let loc = format!("http://127.0.0.1:{target_port}/internal");
+            http::Response::builder()
+                .status(302)
+                .header("location", loc)
+                .body(Full::new(bytes::Bytes::new()))
+                .unwrap()
+        })
+        .await;
+
+        let (_, _, anon_http) = build_http_clients().unwrap();
+        let res = anon_http
+            .get(format!("http://127.0.0.1:{hop_port}/start"))
+            .send()
+            .await;
+        assert!(res.is_err(), "anon_client must block redirect hop to loopback");
+        assert_eq!(hit_target.load(Ordering::SeqCst), 0);
+
+        hop_srv.abort();
+        target_srv.abort();
+    }
+
+    #[test]
+    fn emby_path_segment_validation_rejects_traversal_and_injections() {
+        assert!(validate_emby_path_segment("item_id", "abc123-_.").is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../admin",
+            "a/b",
+            r"a\b",
+            "item?foo=bar",
+            "item#frag",
+            "item\nheader",
+            "item%2fother",
+            "item%5Cother",
+        ] {
+            assert!(
+                validate_emby_path_segment("item_id", bad).is_err(),
+                "Expected invalid Emby path segment to be rejected: {bad:?}"
+            );
+        }
+
+        assert!(parse_rex_img_uri("rex-img://localhost/cat-1/item-1/Primary/0?tag=t1").is_ok());
+        assert!(parse_rex_img_uri("rex-img://localhost/cat-1/item..1/Primary/0").is_err());
+        assert!(parse_rex_img_uri("rex-img://localhost/cat-1/item%2f1/Primary/0").is_err());
+    }
+}

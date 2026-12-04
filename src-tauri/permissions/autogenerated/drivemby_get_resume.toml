@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-get-resume"
+description = "Enables the drivemby_get_resume command without any pre-configured scope."
+commands.allow = ["drivemby_get_resume"]
+
+[[permission]]
+identifier = "deny-drivemby-get-resume"
+description = "Denies the drivemby_get_resume command without any pre-configured scope."
+commands.deny = ["drivemby_get_resume"]

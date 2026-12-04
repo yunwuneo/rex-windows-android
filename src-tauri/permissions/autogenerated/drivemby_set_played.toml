@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-set-played"
+description = "Enables the drivemby_set_played command without any pre-configured scope."
+commands.allow = ["drivemby_set_played"]
+
+[[permission]]
+identifier = "deny-drivemby-set-played"
+description = "Denies the drivemby_set_played command without any pre-configured scope."
+commands.deny = ["drivemby_set_played"]

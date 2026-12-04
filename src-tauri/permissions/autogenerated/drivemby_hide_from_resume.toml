@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-hide-from-resume"
+description = "Enables the drivemby_hide_from_resume command without any pre-configured scope."
+commands.allow = ["drivemby_hide_from_resume"]
+
+[[permission]]
+identifier = "deny-drivemby-hide-from-resume"
+description = "Denies the drivemby_hide_from_resume command without any pre-configured scope."
+commands.deny = ["drivemby_hide_from_resume"]

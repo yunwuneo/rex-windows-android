@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-catalog-list"
+description = "Enables the drivemby_catalog_list command without any pre-configured scope."
+commands.allow = ["drivemby_catalog_list"]
+
+[[permission]]
+identifier = "deny-drivemby-catalog-list"
+description = "Denies the drivemby_catalog_list command without any pre-configured scope."
+commands.deny = ["drivemby_catalog_list"]

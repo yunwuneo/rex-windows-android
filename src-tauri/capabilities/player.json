@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "player",
+  "description": "Restricted permissions for the transparent player overlay window; strictly playback controls and read-only settings",
+  "windows": ["player"],
+  "permissions": [
+    "core:default",
+    "allow-focus-main-window",
+    "allow-open-settings-window",
+    "allow-player-attach",
+    "allow-player-overlay-ready",
+    "allow-player-close-window",
+    "allow-player-toggle-pause",
+    "allow-player-seek",
+    "allow-player-set-volume",
+    "allow-player-set-rate",
+    "allow-player-toggle-fullscreen",
+    "allow-player-set-topmost",
+    "allow-player-get-status",
+    "allow-settings-get",
+    "allow-settings-get-all"
+  ]
+}

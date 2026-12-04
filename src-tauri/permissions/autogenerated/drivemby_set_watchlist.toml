@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-set-watchlist"
+description = "Enables the drivemby_set_watchlist command without any pre-configured scope."
+commands.allow = ["drivemby_set_watchlist"]
+
+[[permission]]
+identifier = "deny-drivemby-set-watchlist"
+description = "Denies the drivemby_set_watchlist command without any pre-configured scope."
+commands.deny = ["drivemby_set_watchlist"]

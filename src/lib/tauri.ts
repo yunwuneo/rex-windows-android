@@ -1,0 +1,499 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type {
+  AllowedSettingKey,
+  AuthStateEvent,
+  CatalogView,
+  DrivembyHistoryQuery,
+  DrivembyLoginInput,
+  DrivembyProbeInput,
+  DrivembyUpdateCatalogMetaInput,
+  DrivembyUpdatePasswordInput,
+  ItemDto,
+  ItemListDto,
+  ItemsQueryParams,
+  OpenLocalRequest,
+  PlaybackHistoryDto,
+  PlaybackInfoDto,
+  ProbeResult,
+  SessionEndedEvent,
+  SetSettingRequest,
+  SettingChangedEvent,
+  SettingRecord,
+  SmbShareUpsertInput,
+  SmbShareView,
+  SmbTestResult,
+  StartItemRequest,
+  StartPlaybackResponse,
+  UserDataChangedEvent,
+  UserDataDto,
+} from "@/types/phase1";
+import type {
+  PlayerEvent,
+  PlayerSnapshot,
+  WindowStatePayload,
+} from "@/types/player";
+
+export type WindowKind = "main" | "settings" | "player";
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
+
+export function resolveWindowKind(): WindowKind {
+  const params = new URLSearchParams(window.location.search);
+  const queryWindow = params.get("window");
+  if (
+    queryWindow === "main" ||
+    queryWindow === "settings" ||
+    queryWindow === "player"
+  ) {
+    return queryWindow;
+  }
+
+  if (isTauriRuntime()) {
+    try {
+      const label = getCurrentWindow().label;
+      if (label === "settings" || label === "player" || label === "main") {
+        return label;
+      }
+    } catch {
+      // Fallback to main
+    }
+  }
+
+  return "main";
+}
+
+// ---------------------------------------------------------------------------
+// Window Management
+// ---------------------------------------------------------------------------
+
+export async function openSettingsWindow(): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(`${window.location.origin}/?window=settings`, "_blank");
+    return;
+  }
+  await invoke("open_settings_window");
+}
+
+export async function focusMainWindow(): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(`${window.location.origin}/?window=main`, "_blank");
+    return;
+  }
+  await invoke("focus_main_window");
+}
+
+// ---------------------------------------------------------------------------
+// Phase 0 + Phase 1 Player Commands
+// ---------------------------------------------------------------------------
+
+export async function playerAttach(
+  onEvent: Channel<PlayerEvent>,
+): Promise<PlayerSnapshot> {
+  return invoke<PlayerSnapshot>("player_attach", { onEvent });
+}
+
+export async function playerOverlayReady(): Promise<void> {
+  await invoke("player_overlay_ready");
+}
+
+export async function playerOpenWindow(): Promise<PlayerSnapshot | null> {
+  if (!isTauriRuntime()) {
+    window.open(`${window.location.origin}/?window=player`, "_blank");
+    return null;
+  }
+  return invoke<PlayerSnapshot>("player_open_window");
+}
+
+export async function playerCloseWindow(): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.close();
+    return;
+  }
+  await invoke("player_close_window");
+}
+
+export async function playerGetStatus(): Promise<PlayerSnapshot> {
+  return invoke<PlayerSnapshot>("player_get_status");
+}
+
+export async function playerTogglePause(gen?: number): Promise<PlayerSnapshot> {
+  return invoke<PlayerSnapshot>("player_toggle_pause", {
+    gen: gen ?? null,
+  });
+}
+
+export async function playerSeek(
+  position: number,
+  gen?: number,
+): Promise<PlayerSnapshot> {
+  return invoke<PlayerSnapshot>("player_seek", {
+    position,
+    gen: gen ?? null,
+  });
+}
+
+export async function playerSetVolume(
+  volume: number,
+  gen?: number,
+): Promise<PlayerSnapshot> {
+  return invoke<PlayerSnapshot>("player_set_volume", {
+    volume,
+    gen: gen ?? null,
+  });
+}
+
+export async function playerSetRate(
+  rate: number,
+  gen?: number,
+): Promise<PlayerSnapshot> {
+  return invoke<PlayerSnapshot>("player_set_rate", {
+    rate,
+    gen: gen ?? null,
+  });
+}
+
+export async function playerToggleFullscreen(
+  fullscreen?: boolean,
+): Promise<PlayerSnapshot> {
+  return invoke<PlayerSnapshot>("player_toggle_fullscreen", {
+    fullscreen: fullscreen ?? null,
+  });
+}
+
+export async function playerSetTopmost(
+  topmost: boolean,
+): Promise<WindowStatePayload> {
+  return invoke<WindowStatePayload>("player_set_topmost", { topmost });
+}
+
+/** Phase 1 Rust-orchestrated Drivemby item playback (B1). */
+export async function playbackStartItem(
+  request: StartItemRequest,
+): Promise<StartPlaybackResponse> {
+  return invoke<StartPlaybackResponse>("playback_start_item", { request });
+}
+
+/** Phase 1 local file / manual URL playback (`MediaOrigin::UserProvided`). */
+export async function playbackOpenLocal(
+  request: OpenLocalRequest,
+): Promise<StartPlaybackResponse> {
+  return invoke<StartPlaybackResponse>("playback_open_local", { request });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 Settings Commands (§2.3)
+// ---------------------------------------------------------------------------
+
+export async function settingsGet(
+  key: AllowedSettingKey,
+): Promise<SettingRecord> {
+  return invoke<SettingRecord>("settings_get", { key });
+}
+
+export async function settingsGetAll(): Promise<SettingRecord[]> {
+  return invoke<SettingRecord[]>("settings_get_all");
+}
+
+export async function settingsSet(
+  request: SetSettingRequest,
+): Promise<SettingRecord> {
+  return invoke<SettingRecord>("settings_set", { request });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 SMB Share Commands (§6)
+// ---------------------------------------------------------------------------
+
+export async function smbShareList(): Promise<SmbShareView[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SmbShareView[]>("smb_share_list");
+}
+
+export async function smbShareUpsert(
+  input: SmbShareUpsertInput,
+): Promise<SmbShareView> {
+  return invoke<SmbShareView>("smb_share_upsert", { input });
+}
+
+export async function smbShareDelete(shareId: string): Promise<void> {
+  await invoke("smb_share_delete", { shareId });
+}
+
+export async function smbShareTest(shareId: string): Promise<SmbTestResult> {
+  return invoke<SmbTestResult>("smb_share_test", { shareId });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 Drivemby Emby-Compatible Commands (§4)
+// ---------------------------------------------------------------------------
+
+export async function drivembyProbe(
+  input: DrivembyProbeInput,
+): Promise<ProbeResult> {
+  return invoke<ProbeResult>("drivemby_probe", { input });
+}
+
+export async function drivembyCatalogList(): Promise<CatalogView[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CatalogView[]>("drivemby_catalog_list");
+}
+
+export async function drivembyLogin(
+  input: DrivembyLoginInput,
+): Promise<CatalogView> {
+  return invoke<CatalogView>("drivemby_login", { input });
+}
+
+export async function drivembyUpdatePassword(
+  input: DrivembyUpdatePasswordInput,
+): Promise<CatalogView> {
+  return invoke<CatalogView>("drivemby_update_password", { input });
+}
+
+export async function drivembyUpdateCatalogMeta(
+  input: DrivembyUpdateCatalogMetaInput,
+): Promise<CatalogView> {
+  return invoke<CatalogView>("drivemby_update_catalog_meta", { input });
+}
+
+export async function drivembyLogout(catalogId: string): Promise<void> {
+  await invoke("drivemby_logout", { catalogId });
+}
+
+export async function drivembyCatalogDelete(catalogId: string): Promise<void> {
+  await invoke("drivemby_catalog_delete", { catalogId });
+}
+
+export async function drivembyGetViews(
+  catalogId: string,
+): Promise<ItemListDto> {
+  return invoke<ItemListDto>("drivemby_get_views", { catalogId });
+}
+
+export async function drivembyGetItems(
+  catalogId: string,
+  params?: ItemsQueryParams,
+): Promise<ItemListDto> {
+  return invoke<ItemListDto>("drivemby_get_items", {
+    catalogId,
+    params: params ?? null,
+  });
+}
+
+export async function drivembyGetItem(
+  catalogId: string,
+  itemId: string,
+): Promise<ItemDto> {
+  return invoke<ItemDto>("drivemby_get_item", { catalogId, itemId });
+}
+
+export async function drivembyGetLatest(
+  catalogId: string,
+  parentId?: string,
+  limit?: number,
+): Promise<ItemDto[]> {
+  return invoke<ItemDto[]>("drivemby_get_latest", {
+    catalogId,
+    parentId: parentId ?? null,
+    limit: limit ?? null,
+  });
+}
+
+export async function drivembyGetSeasons(
+  catalogId: string,
+  seriesId: string,
+): Promise<ItemListDto> {
+  return invoke<ItemListDto>("drivemby_get_seasons", { catalogId, seriesId });
+}
+
+export async function drivembyGetEpisodes(
+  catalogId: string,
+  seriesId: string,
+  params?: ItemsQueryParams,
+): Promise<ItemListDto> {
+  return invoke<ItemListDto>("drivemby_get_episodes", {
+    catalogId,
+    seriesId,
+    params: params ?? null,
+  });
+}
+
+export async function drivembyGetNextUp(
+  catalogId: string,
+  seriesId?: string,
+  limit?: number,
+): Promise<ItemListDto> {
+  return invoke<ItemListDto>("drivemby_get_next_up", {
+    catalogId,
+    seriesId: seriesId ?? null,
+    limit: limit ?? null,
+  });
+}
+
+export async function drivembyGetResume(
+  catalogId: string,
+  startIndex?: number,
+  limit?: number,
+): Promise<ItemListDto> {
+  return invoke<ItemListDto>("drivemby_get_resume", {
+    catalogId,
+    startIndex: startIndex ?? null,
+    limit: limit ?? null,
+  });
+}
+
+export async function drivembyHideFromResume(
+  catalogId: string,
+  itemId: string,
+  hide: boolean,
+): Promise<UserDataDto> {
+  return invoke<UserDataDto>("drivemby_hide_from_resume", {
+    catalogId,
+    itemId,
+    hide,
+  });
+}
+
+export async function drivembySetFavorite(
+  catalogId: string,
+  itemId: string,
+  favorite: boolean,
+): Promise<UserDataDto> {
+  return invoke<UserDataDto>("drivemby_set_favorite", {
+    catalogId,
+    itemId,
+    favorite,
+  });
+}
+
+export async function drivembySetPlayed(
+  catalogId: string,
+  itemId: string,
+  played: boolean,
+): Promise<UserDataDto> {
+  return invoke<UserDataDto>("drivemby_set_played", {
+    catalogId,
+    itemId,
+    played,
+  });
+}
+
+export async function drivembySetWatchlist(
+  catalogId: string,
+  itemId: string,
+  watchlisted: boolean,
+): Promise<UserDataDto> {
+  return invoke<UserDataDto>("drivemby_set_watchlist", {
+    catalogId,
+    itemId,
+    watchlisted,
+  });
+}
+
+export async function drivembyGetWatchlist(
+  catalogId: string,
+  params?: ItemsQueryParams,
+): Promise<ItemListDto> {
+  return invoke<ItemListDto>("drivemby_get_watchlist", {
+    catalogId,
+    params: params ?? null,
+  });
+}
+
+export async function drivembyGetPlaybackHistory(
+  query: DrivembyHistoryQuery,
+): Promise<PlaybackHistoryDto> {
+  return invoke<PlaybackHistoryDto>("drivemby_get_playback_history", { query });
+}
+
+export async function drivembyDeletePlaybackHistory(
+  catalogId: string,
+  historyId: string,
+): Promise<void> {
+  await invoke("drivemby_delete_playback_history", { catalogId, historyId });
+}
+
+export async function drivembyClearPlaybackHistory(
+  catalogId: string,
+  before?: string,
+): Promise<void> {
+  await invoke("drivemby_clear_playback_history", {
+    catalogId,
+    before: before ?? null,
+  });
+}
+
+export async function drivembyGetPlaybackInfo(
+  catalogId: string,
+  itemId: string,
+  mediaSourceId?: string,
+): Promise<PlaybackInfoDto> {
+  return invoke<PlaybackInfoDto>("drivemby_get_playback_info", {
+    catalogId,
+    itemId,
+    mediaSourceId: mediaSourceId ?? null,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 Tauri Event Listeners
+// ---------------------------------------------------------------------------
+
+export async function listenSettingsChanged(
+  handler: (event: SettingChangedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SettingChangedEvent>("settings://changed", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+export async function listenDrivembyAuthState(
+  handler: (event: AuthStateEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<AuthStateEvent>("drivemby://auth-state", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+export async function listenPlaybackSessionEnded(
+  handler: (event: SessionEndedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SessionEndedEvent>("playback://session-ended", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+export async function listenLibraryUserDataChanged(
+  handler: (event: UserDataChangedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<UserDataChangedEvent>("library://user-data-changed", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+export async function emitPlayerRetryRequested(
+  generation: number,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await emitTo("main", "player://retry-requested", { generation });
+}
+
+export async function listenPlayerRetryRequested(
+  handler: (payload: { generation: number }) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<{ generation: number }>("player://retry-requested", (ev) =>
+    handler(ev.payload),
+  );
+}

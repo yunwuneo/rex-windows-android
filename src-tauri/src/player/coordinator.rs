@@ -1,0 +1,1613 @@
+//! Rust-side `PlaybackCoordinator` (B1, B2, B9):
+//! - Resolves Drivemby `PlaybackInfo`, selects media source, authorizes SMB video + sibling subtitles,
+//!   mints `127.0.0.1` loopback proxy leases (or diagnostic UNC fallback), and dispatches `loadfile`
+//!   with Rust-only `MediaOrigin` and file-local `start=` / `sub-files-append`.
+//! - Consumes the in-process `PlayerLifecycle` channel on a single serialized async task so that:
+//!   - Episode switches ALWAYS enqueue old `Stopped` BEFORE new `Playing`.
+//!   - `Ended` ALWAYS commits `user_media_state` + `playback_events` + `sync_outbox(stopped)` in one
+//!     SQLite transaction BEFORE emitting `playback://session-ended` to `main`.
+//!   - Sessions that never reached `FileLoaded` NEVER overwrite existing progress with 0.
+//!   - Signed CDN link failures retry `PlaybackInfo` at most ONCE with the same `PlaySessionId`.
+//! - Orchestrates B9 shutdown preparation (stop -> persist -> flush Stopped <= 1.5s -> close proxy & SMB).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tracing::{debug, info, warn};
+use url::Url;
+use uuid::Uuid;
+
+use crate::drivemby::models::{classify_media_source, ClassifiedMediaSource, PLAYER_UA};
+use crate::drivemby::sync::{enqueue_outbox_in_tx, OutboxPlaybackPayload, SyncOutboxWorker};
+use crate::drivemby::DrivembyRegistry;
+use crate::error::{now_unix_ms, require_window_label, AppError, AppResult, Ticks};
+use crate::player::actor::{validate_media_target, EndReason, MediaOrigin, PlayerLifecycle};
+use crate::player::{PlayerSnapshot, PlayerState};
+use crate::sources::proxy::LoopbackProxy;
+use crate::sources::smb::{SmbResolver, SmbSessionManager};
+use crate::storage::db::{map_sqlite_err, Db};
+use crate::storage::is_smb_direct_unc_fallback_enabled;
+use crate::storage::secrets::SecretStore;
+
+const SERVER_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+const LOCAL_PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
+const PAUSE_PING_INTERVAL: Duration = Duration::from_secs(60);
+const SEEK_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(600);
+const SHUTDOWN_STOPPED_FLUSH_BUDGET: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEndedEvent {
+    pub catalog_id: Option<String>,
+    pub item_id: Option<String>,
+    pub session_uuid: String,
+    pub position_ticks: Ticks,
+    pub completed: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartItemRequest {
+    pub catalog_id: String,
+    pub item_id: String,
+    pub media_source_id: Option<String>,
+    pub start_ticks: Option<Ticks>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenLocalRequest {
+    pub path: String,
+    pub title: Option<String>,
+    pub start_ticks: Option<Ticks>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartPlaybackResponse {
+    pub session_uuid: String,
+    pub generation: u64,
+    pub play_session_id: Option<String>,
+    pub media_source_id: Option<String>,
+    pub transport: String,
+    pub snapshot: PlayerSnapshot,
+}
+
+#[derive(Debug, Clone)]
+struct ActivePlaybackSession {
+    session_uuid: String,
+    catalog_id: Option<String>,
+    item_id: Option<String>,
+    media_source_id: Option<String>,
+    play_session_id: Option<String>,
+    title: Option<String>,
+    is_drivemby_http: bool,
+    retried_signed_url: bool,
+    started_at: i64,
+    start_ticks: i64,
+    last_pos_ticks: i64,
+    runtime_ticks: i64,
+    reached_file_loaded: bool,
+    playback_restarted: bool,
+    paused: bool,
+    last_server_progress: Instant,
+    last_local_persist: Instant,
+    last_pause_ping: Instant,
+    pending_seek_since: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub struct PlaybackCoordinator {
+    inner: Arc<CoordinatorInner>,
+}
+
+struct CoordinatorInner {
+    db: Db,
+    secrets: SecretStore,
+    registry: DrivembyRegistry,
+    smb_sessions: SmbSessionManager,
+    proxy: LoopbackProxy,
+    sync_worker: SyncOutboxWorker,
+    app_handle: Option<AppHandle>,
+    sessions_by_gen: Mutex<HashMap<u64, ActivePlaybackSession>>,
+    shutdown_ended_waiter: Mutex<Option<oneshot::Sender<()>>>,
+    #[cfg(test)]
+    session_ended_hook: Mutex<Option<mpsc::UnboundedSender<SessionEndedEvent>>>,
+}
+
+impl PlaybackCoordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        app_handle: AppHandle,
+        db: Db,
+        secrets: SecretStore,
+        registry: DrivembyRegistry,
+        smb_sessions: SmbSessionManager,
+        proxy: LoopbackProxy,
+        sync_worker: SyncOutboxWorker,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<PlayerLifecycle>(256);
+        let player_state = app_handle.state::<PlayerState>();
+        player_state.set_lifecycle_sender(tx);
+
+        let coord = Self {
+            inner: Arc::new(CoordinatorInner {
+                db,
+                secrets,
+                registry,
+                smb_sessions,
+                proxy,
+                sync_worker,
+                app_handle: Some(app_handle),
+                sessions_by_gen: Mutex::new(HashMap::new()),
+                shutdown_ended_waiter: Mutex::new(None),
+                #[cfg(test)]
+                session_ended_hook: Mutex::new(None),
+            }),
+        };
+
+        let loop_coord = coord.clone();
+        tauri::async_runtime::spawn(async move {
+            loop_coord.run_lifecycle_loop(rx).await;
+        });
+
+        coord
+    }
+
+    /// Start playback of a Drivemby item entirely orchestrated in Rust (B1).
+    pub async fn start_item(&self, req: StartItemRequest) -> AppResult<StartPlaybackResponse> {
+        self.start_item_internal(req, false, None).await
+    }
+
+    async fn start_item_internal(
+        &self,
+        req: StartItemRequest,
+        is_signed_retry: bool,
+        reuse_play_session_id: Option<String>,
+    ) -> AppResult<StartPlaybackResponse> {
+        let session = self.inner.registry.require_session(&req.catalog_id).await?;
+        let playback_info = session
+            .get_playback_info(&req.item_id, req.media_source_id.as_deref())
+            .await?;
+
+        let selected_source = if let Some(ref wanted_id) = req.media_source_id {
+            playback_info
+                .media_sources
+                .iter()
+                .find(|s| s.id == *wanted_id)
+                .or_else(|| playback_info.media_sources.first())
+        } else {
+            playback_info.media_sources.first()
+        }
+        .ok_or_else(|| {
+            AppError::non_retryable(
+                "playback.noMediaSources",
+                "Drivemby PlaybackInfo returned no playable MediaSources",
+            )
+        })?;
+
+        let trusted_base = Url::parse(&session.active_base_url())
+            .map_err(|e| AppError::internal(format!("Invalid active catalog base URL: {e}")))?;
+        let (_, token) = session.current_token();
+        let classified = classify_media_source(
+            selected_source,
+            &trusted_base,
+            session.allow_http(),
+            if token.is_empty() {
+                None
+            } else {
+                Some(token.as_str())
+            },
+        );
+
+        let session_uuid = Uuid::new_v4().to_string();
+        let play_session_id = reuse_play_session_id
+            .or(playback_info.play_session_id)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let (
+            target_url,
+            origin,
+            headers,
+            user_agent,
+            sub_files,
+            media_source_id,
+            runtime_ticks,
+            transport,
+            is_drivemby_http,
+        ) = match classified {
+            ClassifiedMediaSource::Http {
+                source_id,
+                url,
+                headers,
+                external_subtitles,
+                runtime_ticks,
+                ..
+            } => {
+                let origin = MediaOrigin::DrivembyRemote {
+                    catalog_id: req.catalog_id.clone(),
+                    allow_http: session.allow_http(),
+                };
+                let subs = external_subtitles
+                    .into_iter()
+                    .map(|u| (u, origin.clone()))
+                    .collect();
+                (
+                    url,
+                    origin,
+                    headers,
+                    Some(PLAYER_UA.to_string()),
+                    subs,
+                    source_id,
+                    runtime_ticks.unwrap_or(0),
+                    "http".to_string(),
+                    true,
+                )
+            }
+            ClassifiedMediaSource::Smb {
+                source_id,
+                smb_url,
+                external_subtitles,
+                runtime_ticks,
+                ..
+            } => {
+                let shares = self.inner.db.list_smb_shares().await?;
+                let matched = SmbResolver::match_share(&smb_url, &shares)?;
+                self.inner
+                    .smb_sessions
+                    .ensure_connected(&matched.share, &self.inner.secrets)
+                    .await?;
+
+                let smb_url_clone = smb_url.clone();
+                let matched_clone = matched.clone();
+                let auth_video = tokio::task::spawn_blocking(move || {
+                    SmbResolver::authorize_video(&smb_url_clone, &matched_clone)
+                })
+                .await
+                .map_err(|e| AppError::internal(format!("SMB authorize task panicked: {e}")))??;
+
+                // Authorize eligible sibling subtitles on the same SMB share.
+                let mut auth_subs = Vec::new();
+                for sub_url in external_subtitles {
+                    let v_clone = auth_video.clone();
+                    let aliases = matched.share.aliases.clone();
+                    let sub_res = tokio::task::spawn_blocking(move || {
+                        SmbResolver::authorize_sibling_subtitle(&v_clone, &sub_url, &aliases)
+                    })
+                    .await;
+                    match sub_res {
+                        Ok(Ok(auth_sub)) => auth_subs.push(auth_sub),
+                        Ok(Err(err)) => {
+                            warn!(error = %err, "Skipped unauthorized external SMB subtitle");
+                        }
+                        Err(_) => {}
+                    }
+                }
+
+                let direct_unc = is_smb_direct_unc_fallback_enabled(&self.inner.db).await;
+                if direct_unc {
+                    let origin = MediaOrigin::SmbMatched {
+                        share_id: matched.share.id.clone(),
+                        host_norm: matched.share.host_norm.clone(),
+                        share_norm: matched.share.share_norm.clone(),
+                    };
+                    let subs = auth_subs
+                        .into_iter()
+                        .map(|s| (s.unc_path().to_string_lossy().into_owned(), origin.clone()))
+                        .collect();
+                    (
+                        auth_video.unc_path().to_string_lossy().into_owned(),
+                        origin,
+                        Vec::new(),
+                        None,
+                        subs,
+                        source_id,
+                        runtime_ticks.unwrap_or(0),
+                        "smb-direct-unc".to_string(),
+                        false,
+                    )
+                } else {
+                    // Default architecture decision #2: 127.0.0.1 loopback HTTP Range proxy.
+                    let (_, video_proxy_url) = self
+                        .inner
+                        .proxy
+                        .create_lease(auth_video, session_uuid.clone())
+                        .await?;
+                    let port = self
+                        .inner
+                        .proxy
+                        .port()
+                        .ok_or_else(|| AppError::internal("Loopback proxy port missing"))?;
+                    let origin = MediaOrigin::LocalProxy { port };
+
+                    let mut subs = Vec::with_capacity(auth_subs.len());
+                    for auth_sub in auth_subs {
+                        if let Ok((_, sub_url)) = self
+                            .inner
+                            .proxy
+                            .create_lease(auth_sub, session_uuid.clone())
+                            .await
+                        {
+                            subs.push((sub_url, origin.clone()));
+                        }
+                    }
+
+                    (
+                        video_proxy_url,
+                        origin,
+                        Vec::new(),
+                        None,
+                        subs,
+                        source_id,
+                        runtime_ticks.unwrap_or(0),
+                        "smb-proxy".to_string(),
+                        false,
+                    )
+                }
+            }
+            ClassifiedMediaSource::Unsupported { reason, .. } => {
+                return Err(AppError::non_retryable(
+                    "playback.unsupportedSource",
+                    format!("MediaSource cannot be played: {reason}"),
+                ));
+            }
+        };
+
+        // Determine starting ticks (explicit arg or local resume projection).
+        let start_ticks = match req.start_ticks {
+            Some(t) => t.raw().max(0),
+            None => self
+                .inner
+                .db
+                .get_user_media_state(&req.catalog_id, &req.item_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s.position_ticks.max(0))
+                .unwrap_or(0),
+        };
+        let start_secs = if start_ticks > 0 {
+            Some(Ticks(start_ticks).as_secs_f64())
+        } else {
+            None
+        };
+
+        let resolved_title = req
+            .title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| selected_source.name.clone());
+
+        // The actor can emit FileLoaded or Ended before its load reply is
+        // handled here. Keep lifecycle handling behind session registration.
+        let app_handle = self
+            .inner
+            .app_handle
+            .as_ref()
+            .ok_or_else(|| AppError::internal("AppHandle unavailable in PlaybackCoordinator"))?;
+        let mut sessions = self.inner.sessions_by_gen.lock().await;
+        let player_state = app_handle.state::<PlayerState>();
+        let load_res = player_state
+            .load_coordinated(
+                app_handle,
+                target_url,
+                origin,
+                resolved_title.clone(),
+                user_agent,
+                None,
+                headers,
+                start_secs,
+                sub_files,
+            )
+            .await;
+
+        let snapshot = match load_res {
+            Ok(snap) => snap,
+            Err(err) => {
+                // §5.3: Load failed -> revoke ONLY the newly minted lease and keep any existing session intact!
+                self.inner.proxy.revoke_session(&session_uuid);
+                return Err(AppError::non_retryable(
+                    "playback.loadFailed",
+                    format!("Failed loading media into player: {err}"),
+                ));
+            }
+        };
+
+        let gen = snapshot.generation;
+        self.inner.proxy.bind_generation(&session_uuid, gen);
+
+        let now_inst = Instant::now();
+        let active = ActivePlaybackSession {
+            session_uuid: session_uuid.clone(),
+            catalog_id: Some(req.catalog_id),
+            item_id: Some(req.item_id),
+            media_source_id: Some(media_source_id.clone()),
+            play_session_id: Some(play_session_id.clone()),
+            title: resolved_title,
+            is_drivemby_http,
+            retried_signed_url: is_signed_retry,
+            started_at: now_unix_ms(),
+            start_ticks,
+            last_pos_ticks: start_ticks,
+            runtime_ticks,
+            reached_file_loaded: false,
+            playback_restarted: false,
+            paused: false,
+            last_server_progress: now_inst,
+            last_local_persist: now_inst,
+            last_pause_ping: now_inst,
+            pending_seek_since: None,
+        };
+        sessions.insert(gen, active);
+
+        Ok(StartPlaybackResponse {
+            session_uuid,
+            generation: gen,
+            play_session_id: Some(play_session_id),
+            media_source_id: Some(media_source_id),
+            transport,
+            snapshot,
+        })
+    }
+
+    /// Open a user-selected local disk file (and in `debug_assertions` builds, optional remote HTTP(S) test URL) (H2).
+    pub async fn open_local(&self, req: OpenLocalRequest) -> AppResult<StartPlaybackResponse> {
+        let validated_path = validate_open_local_target(&req.path, cfg!(debug_assertions))?;
+        let start_ticks = req.start_ticks.map(|t| t.raw().max(0)).unwrap_or(0);
+        let start_secs = if start_ticks > 0 {
+            Some(Ticks(start_ticks).as_secs_f64())
+        } else {
+            None
+        };
+        let session_uuid = Uuid::new_v4().to_string();
+
+        let app_handle = self
+            .inner
+            .app_handle
+            .as_ref()
+            .ok_or_else(|| AppError::internal("AppHandle unavailable in PlaybackCoordinator"))?;
+        let mut sessions = self.inner.sessions_by_gen.lock().await;
+        let player_state = app_handle.state::<PlayerState>();
+        let snapshot = player_state
+            .load_coordinated(
+                app_handle,
+                validated_path,
+                MediaOrigin::UserProvided,
+                req.title.clone(),
+                None,
+                None,
+                Vec::new(),
+                start_secs,
+                Vec::new(),
+            )
+            .await
+            .map_err(|e| AppError::non_retryable("playback.loadFailed", e))?;
+
+        let gen = snapshot.generation;
+        let now_inst = Instant::now();
+        let active = ActivePlaybackSession {
+            session_uuid: session_uuid.clone(),
+            catalog_id: None,
+            item_id: None,
+            media_source_id: None,
+            play_session_id: None,
+            title: req.title,
+            is_drivemby_http: false,
+            retried_signed_url: false,
+            started_at: now_unix_ms(),
+            start_ticks,
+            last_pos_ticks: start_ticks,
+            runtime_ticks: 0,
+            reached_file_loaded: false,
+            playback_restarted: false,
+            paused: false,
+            last_server_progress: now_inst,
+            last_local_persist: now_inst,
+            last_pause_ping: now_inst,
+            pending_seek_since: None,
+        };
+        sessions.insert(gen, active);
+
+        Ok(StartPlaybackResponse {
+            session_uuid,
+            generation: gen,
+            play_session_id: None,
+            media_source_id: None,
+            transport: "local".to_string(),
+            snapshot,
+        })
+    }
+
+    /// Immediately revoke all generation-bound proxy leases without acquiring `sessions_by_gen`.
+    /// Prevents a stalled SMB stream from blocking `mpv stop` during `hide_and_stop` while
+    /// avoiding AB-BA lock inversion with `PlayerState::init_lock` and preserving in-flight loads.
+    pub fn revoke_active_proxy_leases(&self) -> usize {
+        self.inner.proxy.revoke_bound_leases()
+    }
+
+    /// B9 pre-teardown step:
+    /// 1. Stop active playback and wait briefly for `Ended` to persist to SQLite.
+    /// 2. Best-effort flush `Stopped` to Drivemby (<= 1.5s).
+    /// 3. Stop outbox worker, shut down loopback proxy, and disconnect Rex-owned SMB sessions.
+    pub async fn prepare_for_shutdown(&self) {
+        let has_active = !self.inner.sessions_by_gen.lock().await.is_empty();
+        if has_active {
+            if let Some(ref app_handle) = self.inner.app_handle {
+                let (tx, rx) = oneshot::channel();
+                *self.inner.shutdown_ended_waiter.lock().await = Some(tx);
+                let player_state = app_handle.state::<PlayerState>();
+                player_state.stop_playback_only().await;
+                let _ = tokio::time::timeout(Duration::from_millis(800), rx).await;
+            }
+        }
+
+        // Cancel background delivery before the bounded drain so a stalled
+        // request cannot keep the shutdown flush waiting for the dispatch lock.
+        self.inner.sync_worker.stop();
+        self.inner
+            .sync_worker
+            .flush_stopped_best_effort(SHUTDOWN_STOPPED_FLUSH_BUDGET)
+            .await;
+
+        self.inner.proxy.shutdown();
+        self.inner.smb_sessions.disconnect_all_owned().await;
+        info!("PlaybackCoordinator completed B9 shutdown preparation");
+    }
+
+    /// Single serialized lifecycle event loop guaranteeing strict ordering (B2, §4.4):
+    /// Old generation `Ended` + `Stopped` outbox enqueue ALWAYS precedes new generation `Playing`.
+    async fn run_lifecycle_loop(self, mut rx: mpsc::Receiver<PlayerLifecycle>) {
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                maybe_ev = rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        break;
+                    };
+                    self.handle_lifecycle_event(ev).await;
+                }
+                _ = tick.tick() => {
+                    self.handle_periodic_timers().await;
+                }
+            }
+        }
+    }
+
+    async fn handle_lifecycle_event(&self, event: PlayerLifecycle) {
+        match event {
+            PlayerLifecycle::Started { gen } => {
+                debug!(gen, "Coordinator observed Started");
+            }
+            PlayerLifecycle::FileLoaded { gen, duration } => {
+                let dur_ticks = Ticks::from_secs_f64(duration).raw();
+                let snapshot_sess = {
+                    let mut guard = self.inner.sessions_by_gen.lock().await;
+                    let Some(sess) = guard.get_mut(&gen) else {
+                        return;
+                    };
+                    sess.reached_file_loaded = true;
+                    if dur_ticks > 0 {
+                        sess.runtime_ticks = dur_ticks;
+                    }
+                    sess.clone()
+                };
+
+                // Persist the initial event and Playing together. The outbox
+                // sends an older episode's Stopped before this Playing.
+                let ev_id = Uuid::new_v4().to_string();
+                let write_res = self
+                    .inner
+                    .db
+                    .write(move |tx| {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO playback_events (
+                                id, session_uuid, catalog_id, item_id, media_source_id, play_session_id,
+                                started_at, ended_at, start_ticks, end_ticks, runtime_ticks, end_reason, completed
+                             ) VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,?8,?9,NULL,0)",
+                            rusqlite::params![
+                                ev_id,
+                                snapshot_sess.session_uuid,
+                                snapshot_sess.catalog_id,
+                                snapshot_sess.item_id,
+                                snapshot_sess.media_source_id,
+                                snapshot_sess.play_session_id,
+                                snapshot_sess.started_at,
+                                snapshot_sess.start_ticks,
+                                snapshot_sess.runtime_ticks,
+                            ],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        if let (Some(cid), Some(iid), Some(psid)) = (
+                            snapshot_sess.catalog_id.as_deref(),
+                            snapshot_sess.item_id.as_deref(),
+                            snapshot_sess.play_session_id,
+                        ) {
+                            let payload = OutboxPlaybackPayload {
+                                play_session_id: psid,
+                                media_source_id: snapshot_sess.media_source_id,
+                                position_ticks: snapshot_sess.start_ticks,
+                                is_paused: false,
+                            };
+                            let payload_json = serde_json::to_string(&payload)
+                                .map_err(|e| AppError::internal(e.to_string()))?;
+                            enqueue_outbox_in_tx(
+                                tx,
+                                &format!("playing:{}", snapshot_sess.session_uuid),
+                                cid,
+                                "playing",
+                                iid,
+                                &payload_json,
+                            )?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+
+                if let Err(err) = write_res {
+                    warn!(error = %err, "Failed persisting FileLoaded playback session to SQLite");
+                } else {
+                    self.inner.sync_worker.wake();
+                }
+            }
+            PlayerLifecycle::Progress {
+                gen,
+                pos,
+                paused,
+                playback_restarted,
+            } => {
+                let pos_ticks = Ticks::from_secs_f64(pos).raw();
+                let mut persist_local = false;
+                let mut report_progress = false;
+                let sess_copy = {
+                    let mut guard = self.inner.sessions_by_gen.lock().await;
+                    let Some(sess) = guard.get_mut(&gen) else {
+                        return;
+                    };
+                    if !sess.reached_file_loaded {
+                        return;
+                    }
+                    let pause_toggled = sess.paused != paused;
+                    sess.paused = paused;
+                    if playback_restarted {
+                        sess.playback_restarted = true;
+                    }
+                    if sess.playback_restarted {
+                        sess.last_pos_ticks = pos_ticks;
+                    }
+
+                    let now = Instant::now();
+                    if pause_toggled {
+                        persist_local = true;
+                        report_progress = true;
+                        sess.last_local_persist = now;
+                        sess.last_server_progress = now;
+                    } else if !paused {
+                        if now.duration_since(sess.last_local_persist) >= LOCAL_PROGRESS_INTERVAL {
+                            persist_local = true;
+                            sess.last_local_persist = now;
+                        }
+                        if now.duration_since(sess.last_server_progress) >= SERVER_PROGRESS_INTERVAL {
+                            report_progress = true;
+                            sess.last_server_progress = now;
+                        }
+                    }
+                    sess.clone()
+                };
+
+                if persist_local {
+                    self.persist_local_position(&sess_copy).await;
+                }
+                if report_progress {
+                    self.enqueue_server_progress(&sess_copy).await;
+                }
+            }
+            PlayerLifecycle::Seeked { gen, pos } => {
+                let pos_ticks = Ticks::from_secs_f64(pos).raw();
+                let mut guard = self.inner.sessions_by_gen.lock().await;
+                if let Some(sess) = guard.get_mut(&gen) {
+                    if sess.reached_file_loaded {
+                        sess.last_pos_ticks = pos_ticks;
+                        sess.playback_restarted = true;
+                        sess.pending_seek_since = Some(Instant::now());
+                    }
+                }
+            }
+            PlayerLifecycle::Ended {
+                gen,
+                reason,
+                last_pos,
+                duration,
+                reached_file_loaded,
+                playback_restarted,
+                error,
+            } => {
+                let sess = self.inner.sessions_by_gen.lock().await.remove(&gen);
+                let Some(mut sess) = sess else {
+                    return;
+                };
+
+                // Immediately revoke proxy leases for this session_uuid.
+                self.inner.proxy.revoke_session(&sess.session_uuid);
+
+                let actually_loaded = reached_file_loaded || sess.reached_file_loaded;
+                let actually_restarted = playback_restarted || sess.playback_restarted;
+
+                // §4.3: Signed CDN URL expiry retry ONCE with same PlaySessionId before giving up.
+                if reason == EndReason::Error
+                    && !actually_loaded
+                    && sess.is_drivemby_http
+                    && !sess.retried_signed_url
+                {
+                    if let (Some(cid), Some(iid)) = (sess.catalog_id.clone(), sess.item_id.clone())
+                    {
+                        warn!(
+                            gen,
+                            catalog_id = %cid,
+                            item_id = %iid,
+                            error = ?error,
+                            "Drivemby HTTP stream failed before FileLoaded; refreshing PlaybackInfo once"
+                        );
+                        let retry_req = StartItemRequest {
+                            catalog_id: cid,
+                            item_id: iid,
+                            media_source_id: sess.media_source_id.clone(),
+                            start_ticks: Some(Ticks(sess.start_ticks)),
+                            title: sess.title.clone(),
+                        };
+                        let retry_psid = sess.play_session_id.clone();
+                        let coord_retry = self.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = coord_retry
+                                .start_item_internal(retry_req, true, retry_psid)
+                                .await
+                            {
+                                warn!(error = %err, "Signed URL retry failed");
+                            }
+                        });
+                        return;
+                    }
+                }
+
+                // §4.4: NEVER overwrite existing progress with 0 if playback never reached FileLoaded!
+                if !actually_loaded {
+                    debug!(
+                        gen,
+                        reason = reason.as_str(),
+                        "Skipping progress persistence and Stopped report because session never reached FileLoaded"
+                    );
+                    self.notify_shutdown_ended_waiter().await;
+                    return;
+                }
+
+                let final_ticks = if actually_restarted {
+                    Ticks::from_secs_f64(last_pos).raw()
+                } else {
+                    sess.start_ticks
+                };
+                if duration > 0.0 {
+                    sess.runtime_ticks = Ticks::from_secs_f64(duration).raw();
+                }
+                let completed = reason == EndReason::Eof
+                    || (sess.runtime_ticks > 0
+                        && i128::from(final_ticks) * 10 >= i128::from(sess.runtime_ticks) * 9);
+                let ended_at = now_unix_ms();
+
+                // 1. Atomic SQLite write transaction: update `user_media_state`, `playback_events`,
+                //    and enqueue `sync_outbox(stopped)` BEFORE emitting `playback://session-ended`!
+                let sess_db = sess.clone();
+                let reason_str = reason.as_str().to_string();
+                let write_res = self
+                    .inner
+                    .db
+                    .write(move |tx| {
+                        tx.execute(
+                            "UPDATE playback_events
+                             SET ended_at = ?1, end_ticks = ?2, runtime_ticks = ?3, end_reason = ?4, completed = ?5
+                             WHERE session_uuid = ?6",
+                            rusqlite::params![
+                                ended_at,
+                                final_ticks,
+                                sess_db.runtime_ticks,
+                                &reason_str,
+                                i32::from(completed),
+                                &sess_db.session_uuid,
+                            ],
+                        )
+                        .map_err(map_sqlite_err)?;
+
+                        if let (Some(ref cid), Some(ref iid)) =
+                            (&sess_db.catalog_id, &sess_db.item_id)
+                        {
+                            let resume_pos = if completed { 0 } else { final_ticks };
+                            tx.execute(
+                                "INSERT INTO user_media_state (
+                                    catalog_id, item_id, is_favorite, is_watchlisted, played, play_count,
+                                    position_ticks, last_played_at, hidden_from_resume, server_synced_at, dirty_mask
+                                 ) VALUES (?1, ?2, 0, 0, ?3, ?3, ?4, ?5, 0, NULL, 1)
+                                 ON CONFLICT(catalog_id, item_id) DO UPDATE SET
+                                    played = CASE WHEN excluded.played = 1 THEN 1 ELSE user_media_state.played END,
+                                    play_count = user_media_state.play_count + excluded.played,
+                                    position_ticks = excluded.position_ticks,
+                                    last_played_at = excluded.last_played_at,
+                                    hidden_from_resume = 0,
+                                    dirty_mask = user_media_state.dirty_mask | 1",
+                                rusqlite::params![
+                                    cid,
+                                    iid,
+                                    i32::from(completed),
+                                    resume_pos,
+                                    ended_at,
+                                ],
+                            )
+                            .map_err(map_sqlite_err)?;
+
+                            if let Some(ref psid) = sess_db.play_session_id {
+                                let payload = OutboxPlaybackPayload {
+                                    play_session_id: psid.clone(),
+                                    media_source_id: sess_db.media_source_id.clone(),
+                                    position_ticks: final_ticks,
+                                    is_paused: true,
+                                };
+                                let payload_json = serde_json::to_string(&payload)
+                                    .map_err(|e| AppError::internal(e.to_string()))?;
+                                let dedupe_key = format!("stopped:{}", sess_db.session_uuid);
+                                enqueue_outbox_in_tx(
+                                    tx,
+                                    &dedupe_key,
+                                    cid,
+                                    "stopped",
+                                    iid,
+                                    &payload_json,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await;
+
+                if let Err(err) = write_res {
+                    warn!(error = %err, "Failed persisting Ended playback session to SQLite");
+                    self.notify_shutdown_ended_waiter().await;
+                    return;
+                }
+
+                // 2. Emit `playback://session-ended` to `main` ONLY AFTER SQLite commit (§4.4).
+                let ended_ev = SessionEndedEvent {
+                    catalog_id: sess.catalog_id.clone(),
+                    item_id: sess.item_id.clone(),
+                    session_uuid: sess.session_uuid.clone(),
+                    position_ticks: Ticks(final_ticks),
+                    completed,
+                    reason: reason.as_str().to_string(),
+                };
+                if let Some(ref app_handle) = self.inner.app_handle {
+                    let _ = app_handle.emit_to("main", "playback://session-ended", ended_ev.clone());
+                }
+                #[cfg(test)]
+                if let Some(ref hook) = *self.inner.session_ended_hook.lock().await {
+                    let _ = hook.send(ended_ev);
+                }
+
+                // 3. Wake outbox worker to send `Stopped` (which will emit `library://user-data-changed`).
+                self.inner.sync_worker.wake();
+                self.notify_shutdown_ended_waiter().await;
+            }
+            PlayerLifecycle::ActorExited { .. } => {
+                self.inner.sessions_by_gen.lock().await.clear();
+                self.inner.proxy.revoke_all();
+                self.notify_shutdown_ended_waiter().await;
+            }
+        }
+    }
+
+    async fn handle_periodic_timers(&self) {
+        let now = Instant::now();
+        let mut seek_flushes = Vec::new();
+        let mut pause_pings = Vec::new();
+
+        {
+            let mut guard = self.inner.sessions_by_gen.lock().await;
+            for sess in guard.values_mut() {
+                if !sess.reached_file_loaded {
+                    continue;
+                }
+                if let Some(since) = sess.pending_seek_since {
+                    if now.duration_since(since) >= SEEK_DEBOUNCE_INTERVAL {
+                        sess.pending_seek_since = None;
+                        sess.last_local_persist = now;
+                        sess.last_server_progress = now;
+                        seek_flushes.push(sess.clone());
+                    }
+                }
+                if sess.paused && now.duration_since(sess.last_pause_ping) >= PAUSE_PING_INTERVAL {
+                    sess.last_pause_ping = now;
+                    if let (Some(cid), Some(psid)) =
+                        (sess.catalog_id.clone(), sess.play_session_id.clone())
+                    {
+                        pause_pings.push((cid, psid));
+                    }
+                }
+            }
+        }
+
+        for sess in seek_flushes {
+            self.persist_local_position(&sess).await;
+            self.enqueue_server_progress(&sess).await;
+        }
+        for (cid, psid) in pause_pings {
+            if let Ok(Some(dm)) = self.inner.registry.get_or_load_session(&cid).await {
+                let _ = dm.report_ping(&psid).await;
+            }
+        }
+    }
+
+    async fn persist_local_position(&self, sess: &ActivePlaybackSession) {
+        let (Some(cid), Some(iid)) = (sess.catalog_id.clone(), sess.item_id.clone()) else {
+            return;
+        };
+        let pos_ticks = sess.last_pos_ticks;
+        let now = now_unix_ms();
+        let _ = self
+            .inner
+            .db
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO user_media_state (
+                        catalog_id, item_id, is_favorite, is_watchlisted, played, play_count,
+                        position_ticks, last_played_at, hidden_from_resume, server_synced_at, dirty_mask
+                     ) VALUES (?1, ?2, 0, 0, 0, 0, ?3, ?4, 0, NULL, 1)
+                     ON CONFLICT(catalog_id, item_id) DO UPDATE SET
+                        position_ticks = excluded.position_ticks,
+                        last_played_at = excluded.last_played_at,
+                        dirty_mask = user_media_state.dirty_mask | 1",
+                    rusqlite::params![cid, iid, pos_ticks, now],
+                )
+                .map_err(map_sqlite_err)?;
+                Ok(())
+            })
+            .await;
+    }
+
+    async fn enqueue_server_progress(&self, sess: &ActivePlaybackSession) {
+        let (Some(cid), Some(iid), Some(psid)) = (
+            sess.catalog_id.clone(),
+            sess.item_id.clone(),
+            sess.play_session_id.clone(),
+        ) else {
+            return;
+        };
+        let _ = self
+            .inner
+            .sync_worker
+            .enqueue_progress(
+                cid,
+                iid,
+                sess.session_uuid.clone(),
+                OutboxPlaybackPayload {
+                    play_session_id: psid,
+                    media_source_id: sess.media_source_id.clone(),
+                    position_ticks: sess.last_pos_ticks,
+                    is_paused: sess.paused,
+                },
+            )
+            .await;
+    }
+
+    async fn notify_shutdown_ended_waiter(&self) {
+        if let Some(tx) = self.inner.shutdown_ended_waiter.lock().await.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Validate `playback_open_local` target paths (H2):
+/// - Release builds (`allow_debug_http == false`): strictly local Windows disk paths (`Prefix::Disk` / `Prefix::VerbatimDisk`),
+///   rejecting remote UNC shares (`\\server\share`) and HTTP(S) URLs.
+/// - Debug builds (`allow_debug_http == true`): additionally allows non-loopback HTTP(S) test URLs.
+pub fn validate_open_local_target(raw: &str, allow_debug_http: bool) -> AppResult<String> {
+    use std::path::{Component, Path, Prefix};
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_arg("Media path cannot be empty"));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if !allow_debug_http {
+            return Err(AppError::non_retryable(
+                "playback.localPathOnly",
+                "Only local disk file paths are permitted in release builds",
+            ));
+        }
+        let validated = validate_media_target(trimmed, &MediaOrigin::UserProvided)
+            .map_err(AppError::invalid_arg)?;
+        return Ok(validated.as_str().to_string());
+    }
+
+    let mut comps = Path::new(trimmed).components();
+    let Some(Component::Prefix(prefix_comp)) = comps.next() else {
+        return Err(AppError::non_retryable(
+            "playback.localPathOnly",
+            "Only absolute local disk paths (e.g. C:\\...) are permitted",
+        ));
+    };
+    if !matches!(
+        prefix_comp.kind(),
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_)
+    ) {
+        return Err(AppError::non_retryable(
+            "playback.localPathOnly",
+            "Remote UNC and device namespace paths are disallowed in playback_open_local",
+        ));
+    }
+    if !matches!(comps.next(), Some(Component::RootDir)) {
+        return Err(AppError::invalid_arg(
+            "Drive-relative paths are disallowed",
+        ));
+    }
+
+    let validated = validate_media_target(trimmed, &MediaOrigin::UserProvided)
+        .map_err(AppError::invalid_arg)?;
+    Ok(validated.as_str().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tauri Commands (B1)
+// ---------------------------------------------------------------------------
+
+/// Start playback of a Drivemby library item (fetches `PlaybackInfo`, selects source,
+/// authorizes SMB + sibling subtitles, mints loopback proxy leases, and loads into mpv).
+#[tauri::command]
+pub async fn playback_start_item(
+    window: WebviewWindow,
+    coordinator: State<'_, PlaybackCoordinator>,
+    request: StartItemRequest,
+) -> AppResult<StartPlaybackResponse> {
+    require_window_label(&window, &["main", "settings"], "playback_start_item")?;
+    coordinator.start_item(request).await
+}
+
+/// Open a user-selected local disk file (debug builds also allow test HTTP(S) URLs) (H2).
+#[tauri::command]
+pub async fn playback_open_local(
+    window: WebviewWindow,
+    coordinator: State<'_, PlaybackCoordinator>,
+    request: OpenLocalRequest,
+) -> AppResult<StartPlaybackResponse> {
+    require_window_label(&window, &["main", "settings"], "playback_open_local")?;
+    coordinator.open_local(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::convert::Infallible;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+    use zeroize::Zeroizing;
+
+    use crate::storage::db::CatalogRow;
+    use crate::storage::secrets::SecretKind;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            static CTR: AtomicUsize = AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "rex-coord-test-{}-{}",
+                std::process::id(),
+                CTR.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn start_mock_http<F, Fut>(handler: F) -> (u16, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(http::Request<Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = http::Response<Full<bytes::Bytes>>> + Send + 'static,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req| {
+                        let h = h.clone();
+                        async move { Ok::<_, Infallible>(h(req).await) }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    fn build_test_coordinator(
+        db: Db,
+        secrets: SecretStore,
+        registry: DrivembyRegistry,
+        sync_worker: SyncOutboxWorker,
+    ) -> (PlaybackCoordinator, mpsc::UnboundedReceiver<SessionEndedEvent>) {
+        let (ended_tx, ended_rx) = mpsc::unbounded_channel();
+        let coord = PlaybackCoordinator {
+            inner: Arc::new(CoordinatorInner {
+                db,
+                secrets,
+                registry,
+                smb_sessions: SmbSessionManager::new(),
+                proxy: LoopbackProxy::new(),
+                sync_worker,
+                app_handle: None,
+                sessions_by_gen: Mutex::new(HashMap::new()),
+                shutdown_ended_waiter: Mutex::new(None),
+                session_ended_hook: Mutex::new(Some(ended_tx)),
+            }),
+        };
+        (coord, ended_rx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn register_session(
+        coord: &PlaybackCoordinator,
+        gen: u64,
+        catalog_id: &str,
+        item_id: &str,
+        session_uuid: &str,
+        play_session_id: &str,
+        start_ticks: i64,
+        runtime_ticks: i64,
+    ) {
+        let now = Instant::now();
+        coord.inner.sessions_by_gen.lock().await.insert(
+            gen,
+            ActivePlaybackSession {
+                session_uuid: session_uuid.to_string(),
+                catalog_id: Some(catalog_id.to_string()),
+                item_id: Some(item_id.to_string()),
+                media_source_id: Some(format!("ms-{item_id}")),
+                play_session_id: Some(play_session_id.to_string()),
+                title: Some(format!("Title {item_id}")),
+                is_drivemby_http: false,
+                retried_signed_url: false,
+                started_at: now_unix_ms(),
+                start_ticks,
+                last_pos_ticks: start_ticks,
+                runtime_ticks,
+                reached_file_loaded: false,
+                playback_restarted: false,
+                paused: false,
+                last_server_progress: now,
+                last_local_persist: now,
+                last_pause_ping: now,
+                pending_seek_since: None,
+            },
+        );
+    }
+
+    async fn seed_test_catalog(db: &Db, secrets: &SecretStore, port: u16) -> (String, String) {
+        let cat_id = Uuid::new_v4().to_string();
+        let tok_ref = secrets
+            .put(
+                SecretKind::DrivembyToken,
+                &cat_id,
+                Zeroizing::new("coord-token".into()),
+                "coord test",
+            )
+            .await
+            .unwrap();
+        let base = format!("http://127.0.0.1:{port}/emby");
+        let now = now_unix_ms();
+        db.insert_catalog(CatalogRow {
+            id: cat_id.clone(),
+            kind: "drivemby".into(),
+            name: "CoordTest".into(),
+            server_url: base.clone(),
+            latest_server_url: base,
+            backup_urls: Vec::new(),
+            allow_http: true,
+            user_name: "u@test.com".into(),
+            user_id: "u1".into(),
+            server_id: "srv-1".into(),
+            device_id: "dev-1".into(),
+            password_ref: None,
+            token_ref: Some(tok_ref.clone()),
+            auth_state: "ok".into(),
+            prefer_original_strm: false,
+            rev: 1,
+            created_at: now,
+            modified_at: now,
+            deleted_at: None,
+        })
+        .await
+        .unwrap();
+        (cat_id, tok_ref)
+    }
+
+    #[tokio::test]
+    async fn episode_switch_enqueues_old_stopped_strictly_before_new_playing_and_persists_before_event() {
+        let server_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let calls_srv = server_calls.clone();
+
+        let (port, srv) = start_mock_http(move |req| {
+            let calls = calls_srv.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                let body = req
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|c| c.to_bytes())
+                    .unwrap_or_default();
+                let json: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                calls.lock().unwrap().push((path, json));
+                http::Response::builder()
+                    .status(204)
+                    .body(Full::new(bytes::Bytes::new()))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let test_prefix = format!("RexWindowsTest-{}/v1/", Uuid::new_v4().simple());
+        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+        let (cat_id, tok_ref) = seed_test_catalog(&db, &secrets, port).await;
+
+        let registry = DrivembyRegistry::new(db.clone(), secrets.clone(), None).unwrap();
+        let sync_worker = SyncOutboxWorker::new(db.clone(), registry.clone(), None);
+        let (coord, mut ended_rx) =
+            build_test_coordinator(db.clone(), secrets.clone(), registry, sync_worker.clone());
+
+        // Gen 1 (Episode 1) starts and reaches FileLoaded + PlaybackRestarted
+        register_session(&coord, 1, &cat_id, "ep-1", "sess-1", "ps-1", 0, 1_000_000_000).await;
+        coord
+            .handle_lifecycle_event(PlayerLifecycle::FileLoaded {
+                gen: 1,
+                duration: 100.0,
+            })
+            .await;
+        coord
+            .handle_lifecycle_event(PlayerLifecycle::Progress {
+                gen: 1,
+                pos: 42.0,
+                paused: false,
+                playback_restarted: true,
+            })
+            .await;
+
+        // Episode switch to Gen 2 (Episode 2):
+        // Actor emits Ended(gen=1, Replaced) BEFORE Started/FileLoaded(gen=2).
+        register_session(&coord, 2, &cat_id, "ep-2", "sess-2", "ps-2", 0, 1_000_000_000).await;
+        coord
+            .handle_lifecycle_event(PlayerLifecycle::Ended {
+                gen: 1,
+                reason: EndReason::Replaced,
+                last_pos: 42.5,
+                duration: 100.0,
+                reached_file_loaded: true,
+                playback_restarted: true,
+                error: None,
+            })
+            .await;
+
+        // Immediately upon receiving `playback://session-ended`, SQLite must ALREADY be committed!
+        let ended_ev = ended_rx.try_recv().expect("session-ended must be emitted");
+        assert_eq!(ended_ev.catalog_id.as_deref(), Some(cat_id.as_str()));
+        assert_eq!(ended_ev.item_id.as_deref(), Some("ep-1"));
+        assert_eq!(ended_ev.position_ticks, Ticks(425_000_000));
+        assert!(!ended_ev.completed);
+        let persisted = db
+            .get_user_media_state(&cat_id, "ep-1")
+            .await
+            .unwrap()
+            .expect("user_media_state must be committed before session-ended event");
+        assert_eq!(persisted.position_ticks, 425_000_000);
+
+        // Now Gen 2 reaches FileLoaded -> enqueues Playing(ep-2) AFTER Stopped(ep-1).
+        coord
+            .handle_lifecycle_event(PlayerLifecycle::FileLoaded {
+                gen: 2,
+                duration: 100.0,
+            })
+            .await;
+
+        let outbox_order: Vec<(String, String)> = db
+            .read(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT kind, item_id FROM sync_outbox ORDER BY rowid")
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(map_sqlite_err)?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(map_sqlite_err)?);
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            outbox_order,
+            vec![
+                ("playing".to_string(), "ep-1".to_string()),
+                ("stopped".to_string(), "ep-1".to_string()),
+                ("playing".to_string(), "ep-2".to_string()),
+            ],
+            "Old generation Stopped MUST be enqueued strictly before new generation Playing"
+        );
+
+        // Drain via SyncOutboxWorker and verify HTTP delivery order matches strictly.
+        let delivered = sync_worker.process_due(false).await.unwrap();
+        assert_eq!(delivered, 3);
+        let calls = server_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "/emby/Sessions/Playing");
+        assert_eq!(calls[0].1["ItemId"], "ep-1");
+        assert_eq!(calls[1].0, "/emby/Sessions/Playing/Stopped");
+        assert_eq!(calls[1].1["ItemId"], "ep-1");
+        assert_eq!(calls[1].1["PositionTicks"], 425_000_000);
+        assert_eq!(calls[2].0, "/emby/Sessions/Playing");
+        assert_eq!(calls[2].1["ItemId"], "ep-2");
+
+        let _ = secrets.delete(&tok_ref).await;
+        srv.abort();
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn failure_before_file_loaded_never_overwrites_existing_progress_with_zero() {
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let test_prefix = format!("RexWindowsTest-{}/v1/", Uuid::new_v4().simple());
+        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+        let (cat_id, tok_ref) = seed_test_catalog(&db, &secrets, 1).await;
+
+        // Pre-seed an existing resume position of 123 seconds (1_230_000_000 ticks).
+        let cid_seed = cat_id.clone();
+        db.write(move |tx| {
+            tx.execute(
+                "INSERT INTO user_media_state (
+                    catalog_id, item_id, is_favorite, is_watchlisted, played, play_count,
+                    position_ticks, last_played_at, hidden_from_resume, server_synced_at, dirty_mask
+                 ) VALUES (?1, 'movie-1', 0, 0, 0, 0, 1230000000, 1000, 0, 1000, 0)",
+                [&cid_seed],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let registry = DrivembyRegistry::new(db.clone(), secrets.clone(), None).unwrap();
+        let sync_worker = SyncOutboxWorker::new(db.clone(), registry.clone(), None);
+        let (coord, mut ended_rx) =
+            build_test_coordinator(db.clone(), secrets.clone(), registry, sync_worker);
+
+        // Case A: Session fails BEFORE reaching FileLoaded with last_pos = 0.0
+        register_session(
+            &coord,
+            1,
+            &cat_id,
+            "movie-1",
+            "sess-fail",
+            "ps-fail",
+            1_230_000_000,
+            7_200_000_000,
+        )
+        .await;
+        coord
+            .handle_lifecycle_event(PlayerLifecycle::Ended {
+                gen: 1,
+                reason: EndReason::Error,
+                last_pos: 0.0,
+                duration: 0.0,
+                reached_file_loaded: false,
+                playback_restarted: false,
+                error: Some("network failure".into()),
+            })
+            .await;
+
+        let state_after_fail = db.get_user_media_state(&cat_id, "movie-1").await.unwrap().unwrap();
+        assert_eq!(
+            state_after_fail.position_ticks, 1_230_000_000,
+            "Failure before FileLoaded must NEVER overwrite existing progress with 0"
+        );
+        assert!(
+            !db.has_pending_outbox_for_item(&cat_id, "movie-1").await.unwrap(),
+            "Failure before FileLoaded must NOT enqueue a Stopped report"
+        );
+        assert!(
+            ended_rx.try_recv().is_err(),
+            "Failure before FileLoaded must NOT emit session-ended"
+        );
+
+        // Case B: Reached FileLoaded, stopped BEFORE PlaybackRestarted with last_pos = 0.0 ->
+        // must preserve `start_ticks` (1_230_000_000), NOT overwrite with 0!
+        register_session(
+            &coord,
+            2,
+            &cat_id,
+            "movie-1",
+            "sess-early-stop",
+            "ps-early-stop",
+            1_230_000_000,
+            7_200_000_000,
+        )
+        .await;
+        coord
+            .handle_lifecycle_event(PlayerLifecycle::FileLoaded {
+                gen: 2,
+                duration: 720.0,
+            })
+            .await;
+        coord
+            .handle_lifecycle_event(PlayerLifecycle::Ended {
+                gen: 2,
+                reason: EndReason::Stop,
+                last_pos: 0.0,
+                duration: 720.0,
+                reached_file_loaded: true,
+                playback_restarted: false,
+                error: None,
+            })
+            .await;
+
+        let ended_ev = ended_rx.try_recv().expect("session-ended must fire after FileLoaded");
+        assert_eq!(
+            ended_ev.position_ticks,
+            Ticks(1_230_000_000),
+            "Stopping before playback_restarted must preserve start_ticks instead of 0"
+        );
+        let state_after_early_stop = db.get_user_media_state(&cat_id, "movie-1").await.unwrap().unwrap();
+        assert_eq!(state_after_early_stop.position_ticks, 1_230_000_000);
+
+        let _ = secrets.delete(&tok_ref).await;
+        db.close().await;
+    }
+
+    #[test]
+    fn open_local_target_enforces_local_disk_only_in_release_and_allows_remote_http_in_debug() {
+        // Local disk paths accepted in both release & debug
+        assert!(validate_open_local_target(r"C:\Videos\movie.mkv", false).is_ok());
+        assert!(validate_open_local_target(r"\\?\D:\Media\clip.mp4", false).is_ok());
+        assert!(validate_open_local_target(r"C:\Videos\movie.mkv", true).is_ok());
+
+        // Remote UNC paths rejected in BOTH release & debug
+        assert_eq!(
+            validate_open_local_target(r"\\attacker\share\evil.mkv", false)
+                .unwrap_err()
+                .code,
+            "playback.localPathOnly"
+        );
+        assert_eq!(
+            validate_open_local_target(r"\\attacker\share\evil.mkv", true)
+                .unwrap_err()
+                .code,
+            "playback.localPathOnly"
+        );
+        assert!(validate_open_local_target(r"\\?\UNC\nas\share\a.mkv", false).is_err());
+        assert!(validate_open_local_target(r"\\?\UNC\nas\share\a.mkv", true).is_err());
+
+        // HTTP(S) URLs rejected in release, allowed (non-loopback) in debug
+        assert_eq!(
+            validate_open_local_target("https://example.com/sample.mp4", false)
+                .unwrap_err()
+                .code,
+            "playback.localPathOnly"
+        );
+        assert!(validate_open_local_target("https://example.com/sample.mp4", true).is_ok());
+        // Loopback HTTP still rejected even in debug
+        assert!(validate_open_local_target("http://127.0.0.1:8080/x.mp4", true).is_err());
+        assert!(validate_open_local_target("http://[::ffff:127.0.0.1]:8080/x.mp4", true).is_err());
+        // Verbatim traversal rejected
+        assert!(validate_open_local_target(r"\\?\C:\Videos\..\secret.mkv", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn actor_exited_clears_remaining_sessions_by_gen() {
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let test_prefix = format!("RexWindowsTest-CoordExit-{}/v1/", Uuid::new_v4().simple());
+        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+        let registry = DrivembyRegistry::new(db.clone(), secrets.clone(), None).unwrap();
+        let sync_worker = SyncOutboxWorker::new(db.clone(), registry.clone(), None);
+        let (coord, _ended_rx) = build_test_coordinator(db.clone(), secrets, registry, sync_worker);
+
+        register_session(&coord, 7, "cat-1", "item-1", "sess-7", "ps-7", 0, 1000).await;
+        assert!(!coord.inner.sessions_by_gen.lock().await.is_empty());
+
+        coord
+            .handle_lifecycle_event(PlayerLifecycle::ActorExited { last_gen: 7 })
+            .await;
+        assert!(
+            coord.inner.sessions_by_gen.lock().await.is_empty(),
+            "ActorExited must clear sessions_by_gen so shutdown does not stall waiting on dead sessions"
+        );
+
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn revoke_active_proxy_leases_never_deadlocks_while_sessions_by_gen_is_held() {
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let test_prefix = format!("RexWindowsTest-RevokeBound-{}/v1/", Uuid::new_v4().simple());
+        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+        let registry = DrivembyRegistry::new(db.clone(), secrets.clone(), None).unwrap();
+        let sync_worker = SyncOutboxWorker::new(db.clone(), registry.clone(), None);
+        let (coord, _ended_rx) = build_test_coordinator(db.clone(), secrets, registry, sync_worker);
+
+        let f1 = dir.0.join("bound.mp4");
+        let f2 = dir.0.join("inflight.mp4");
+        std::fs::write(&f1, b"bound-video-bytes").unwrap();
+        std::fs::write(&f2, b"inflight-video-bytes").unwrap();
+
+        let (_bound_tok, bound_url) = coord
+            .inner
+            .proxy
+            .create_lease(
+                crate::sources::smb::AuthorizedFile::for_test_local_file(f1, "video/mp4"),
+                "sess-bound".to_string(),
+            )
+            .await
+            .unwrap();
+        coord.inner.proxy.bind_generation("sess-bound", 42);
+
+        let (_inflight_tok, inflight_url) = coord
+            .inner
+            .proxy
+            .create_lease(
+                crate::sources::smb::AuthorizedFile::for_test_local_file(f2, "video/mp4"),
+                "sess-inflight".to_string(),
+            )
+            .await
+            .unwrap();
+
+        // Hold `sessions_by_gen` to simulate concurrent `start_item_internal` / `open_local`,
+        // then call `revoke_active_proxy_leases()` (as `hide_and_stop` does while holding `init_lock`).
+        let _sessions_guard = coord.inner.sessions_by_gen.lock().await;
+        let revoked = coord.revoke_active_proxy_leases();
+        drop(_sessions_guard);
+
+        assert_eq!(revoked, 1, "Only generation-bound lease should be revoked");
+
+        let client = reqwest::Client::new();
+        let r_bound = client.get(&bound_url).send().await.unwrap();
+        assert_eq!(r_bound.status(), reqwest::StatusCode::NOT_FOUND);
+        let r_inflight = client.get(&inflight_url).send().await.unwrap();
+        assert_eq!(r_inflight.status(), reqwest::StatusCode::OK);
+
+        coord.inner.proxy.shutdown();
+        db.close().await;
+    }
+}
