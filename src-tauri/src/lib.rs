@@ -17,6 +17,7 @@ use crate::drivemby::{parse_rex_img_uri, DrivembyImageProxy, DrivembyRegistry};
 use crate::error::{require_window_label, AppError, AppResult};
 use crate::player::coordinator::PlaybackCoordinator;
 use crate::player::PlayerState;
+use crate::rexscript::manager::ScriptEngineHub;
 use crate::sources::proxy::LoopbackProxy;
 use crate::sources::smb::SmbSessionManager;
 use crate::storage::db::Db;
@@ -372,6 +373,17 @@ pub fn run() {
                 sync_worker.clone(),
             );
 
+            let rexscript_hub = match ScriptEngineHub::new(db.clone(), secrets.clone()) {
+                Ok(h) => h,
+                Err(err) => {
+                    show_fatal_startup_dialog(
+                        "Rex for Windows - RexScript Engine Initialization Failed",
+                        &err.message,
+                    );
+                    return Err(err.message.into());
+                }
+            };
+
             app.manage(db.clone());
             app.manage(secrets.clone());
             app.manage(registry);
@@ -380,9 +392,13 @@ pub fn run() {
             app.manage(loopback_proxy);
             app.manage(sync_worker);
             app.manage(coordinator);
+            app.manage(rexscript_hub.clone());
 
-            // Finish orphan collection before commands can write new credentials.
+            // Finish orphan collection & RexScript recovery before commands can run.
             tauri::async_runtime::block_on(async {
+                if let Err(err) = rexscript_hub.startup_hydrate_and_recover().await {
+                    warn!(error = %err, "RexScript startup recovery warning");
+                }
                 match db.collect_referenced_secret_refs().await {
                     Ok(live_refs) => {
                         if let Err(err) = secrets.cleanup_orphans(&live_refs).await {
@@ -467,6 +483,34 @@ pub fn run() {
             drivemby::drivemby_delete_playback_history,
             drivemby::drivemby_clear_playback_history,
             drivemby::drivemby_get_playback_info,
+            // Phase 3 RexScript v0.0.6 commands (B9)
+            rexscript::rexscript_list_modules,
+            rexscript::rexscript_list_sources,
+            rexscript::rexscript_import_local,
+            rexscript::rexscript_import_url,
+            rexscript::rexscript_import_source,
+            rexscript::rexscript_refresh_source,
+            rexscript::rexscript_remove_source,
+            rexscript::rexscript_update_module,
+            rexscript::rexscript_rollback_module,
+            rexscript::rexscript_set_module_enabled,
+            rexscript::rexscript_uninstall_module,
+            rexscript::rexscript_get_module_params,
+            rexscript::rexscript_set_module_params,
+            rexscript::rexscript_clear_caches,
+            rexscript::rexscript_get_tmdb_config,
+            rexscript::rexscript_set_tmdb_config,
+            rexscript::rexscript_test_invoke,
+            rexscript::rexscript_list,
+            rexscript::rexscript_search,
+            rexscript::rexscript_detail,
+            rexscript::rexscript_resolve_stream,
+            rexscript::playback_start_module,
+            rexscript::rexscript_search_danmu,
+            rexscript::rexscript_get_danmu_detail,
+            rexscript::rexscript_get_danmu_comments,
+            rexscript::rexscript_list_subtitles,
+            rexscript::rexscript_apply_subtitle,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Rex for Windows");

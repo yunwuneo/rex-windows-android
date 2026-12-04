@@ -543,6 +543,34 @@ impl PlayerState {
         actor::MpvActorClient::await_reply(reply).await?
     }
 
+    /// Attach a validated external subtitle to the active `expected_gen` playback session via `sub-add`.
+    pub async fn add_subtitle_coordinated(
+        &self,
+        expected_gen: u64,
+        path: String,
+        origin: MediaOrigin,
+        title: Option<String>,
+        lang: Option<String>,
+    ) -> Result<(), String> {
+        let guard = self.init_lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("Application is shutting down".into());
+        }
+        let rt = self
+            .get_runtime()
+            .ok_or_else(|| "Player runtime is not active".to_string())?;
+        let reply = rt.actor.client.enqueue(|reply| ActorCommand::AddSubtitle {
+            expected_gen,
+            path,
+            origin,
+            title,
+            lang,
+            reply,
+        })?;
+        drop(guard);
+        actor::MpvActorClient::await_reply(reply).await?
+    }
+
     async fn show_window(&self, app: &AppHandle) -> Result<PlayerSnapshot, String> {
         let rt = self.ensure_runtime(app).await?;
         let guard = self.init_lock.lock().await;
@@ -617,6 +645,11 @@ impl PlayerState {
         info!("Starting graceful application exit sequence (B9 + L3)");
 
         let exit_res = tokio::time::timeout(Duration::from_secs(5), async {
+            // Step 0 (Phase 3 B1): Stop RexScript admissions, close plugin media proxy, and join VMs.
+            if let Some(hub) = app.try_state::<crate::rexscript::manager::ScriptEngineHub>() {
+                hub.shutdown().await;
+            }
+
             // Steps 1–3: Coordinator persists active session, flushes Stopped (<=1.5s), closes proxy & SMB.
             if let Some(coord) = app.try_state::<coordinator::PlaybackCoordinator>() {
                 coord.prepare_for_shutdown().await;

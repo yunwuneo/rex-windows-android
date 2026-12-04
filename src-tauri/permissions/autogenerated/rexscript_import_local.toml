@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rexscript-import-local"
+description = "Enables the rexscript_import_local command without any pre-configured scope."
+commands.allow = ["rexscript_import_local"]
+
+[[permission]]
+identifier = "deny-rexscript-import-local"
+description = "Denies the rexscript_import_local command without any pre-configured scope."
+commands.deny = ["rexscript_import_local"]

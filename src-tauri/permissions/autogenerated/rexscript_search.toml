@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rexscript-search"
+description = "Enables the rexscript_search command without any pre-configured scope."
+commands.allow = ["rexscript_search"]
+
+[[permission]]
+identifier = "deny-rexscript-search"
+description = "Denies the rexscript_search command without any pre-configured scope."
+commands.deny = ["rexscript_search"]

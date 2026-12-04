@@ -18,6 +18,11 @@
     "allow-player-set-topmost",
     "allow-player-get-status",
     "allow-settings-get",
-    "allow-settings-get-all"
+    "allow-settings-get-all",
+    "allow-rexscript-search-danmu",
+    "allow-rexscript-get-danmu-detail",
+    "allow-rexscript-get-danmu-comments",
+    "allow-rexscript-list-subtitles",
+    "allow-rexscript-apply-subtitle"
   ]
 }

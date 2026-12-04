@@ -58,6 +58,7 @@
     "allow-drivemby-get-playback-history",
     "allow-drivemby-delete-playback-history",
     "allow-drivemby-clear-playback-history",
-    "allow-drivemby-get-playback-info"
+    "allow-drivemby-get-playback-info",
+    "allow-rexscript-list-modules"
   ]
 }

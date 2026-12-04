@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rexscript-get-danmu-detail"
+description = "Enables the rexscript_get_danmu_detail command without any pre-configured scope."
+commands.allow = ["rexscript_get_danmu_detail"]
+
+[[permission]]
+identifier = "deny-rexscript-get-danmu-detail"
+description = "Denies the rexscript_get_danmu_detail command without any pre-configured scope."
+commands.deny = ["rexscript_get_danmu_detail"]

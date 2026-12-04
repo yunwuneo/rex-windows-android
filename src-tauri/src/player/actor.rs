@@ -30,11 +30,12 @@ use tracing::{debug, error, info, trace, warn};
 use super::ffi::{
     mpv_node_to_json, redact_display_source, sanitize_log_message, MpvApi, MpvError,
     MpvEventEndFile, MpvEventLogMessage, MpvEventProperty, MpvEventStartFile, MpvHandle,
-    MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_END_FILE_REASON_REDIRECT,
-    MPV_END_FILE_REASON_STOP, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_IDLE,
-    MPV_EVENT_LOG_MESSAGE, MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE,
-    MPV_EVENT_SEEK, MPV_EVENT_SHUTDOWN, MPV_EVENT_START_FILE, MPV_EVENT_VIDEO_RECONFIG,
-    MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_NODE, MPV_FORMAT_STRING,
+    ReferencePolicy, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR,
+    MPV_END_FILE_REASON_REDIRECT, MPV_END_FILE_REASON_STOP, MPV_EVENT_END_FILE,
+    MPV_EVENT_FILE_LOADED, MPV_EVENT_IDLE, MPV_EVENT_LOG_MESSAGE, MPV_EVENT_NONE,
+    MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SEEK, MPV_EVENT_SHUTDOWN,
+    MPV_EVENT_START_FILE, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG,
+    MPV_FORMAT_NODE, MPV_FORMAT_STRING,
 };
 use super::{
     ChapterInfo, EventBroadcaster, MediaSpec, PlayerEvent, PlayerPhase, PlayerSnapshot,
@@ -139,6 +140,10 @@ pub enum MediaOrigin {
     DrivembyRemote { catalog_id: String, allow_http: bool },
     /// Localhost capability URL minted by our `127.0.0.1` loopback Range proxy.
     LocalProxy { port: u16 },
+    /// Localhost capability URL minted by RexScript's controlled `127.0.0.1` plugin media proxy (`/v1/p/`).
+    PluginProxy { port: u16 },
+    /// Local subtitle file downloaded and materialized by Rust inside `rexscript-subtitles/`.
+    PluginSubtitle { root_dir: std::path::PathBuf },
     /// Optional diagnostic UNC direct-read for an already-matched local SMB share.
     SmbMatched {
         share_id: String,
@@ -261,6 +266,14 @@ pub enum ActorCommand {
         expected_gen: Option<u64>,
         rate: f64,
         reply: oneshot::Sender<Result<PlayerSnapshot, String>>,
+    },
+    AddSubtitle {
+        expected_gen: u64,
+        path: String,
+        origin: MediaOrigin,
+        title: Option<String>,
+        lang: Option<String>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     Stop {
         reply: Option<oneshot::Sender<Result<PlayerSnapshot, String>>>,
@@ -497,6 +510,36 @@ pub fn validate_media_target(target: &str, origin: &MediaOrigin) -> Result<Valid
                     }
                     Ok(ValidatedTarget(trimmed.to_string()))
                 }
+                MediaOrigin::PluginProxy { port } => {
+                    if !parsed.scheme().eq_ignore_ascii_case("http") {
+                        return Err("PluginProxy target must use http://".into());
+                    }
+                    if host != "127.0.0.1" {
+                        return Err("PluginProxy target host must be 127.0.0.1".into());
+                    }
+                    if parsed.port() != Some(*port) {
+                        return Err(format!(
+                            "PluginProxy target port {:?} does not match plugin proxy port {port}",
+                            parsed.port()
+                        ));
+                    }
+                    if !parsed.username().is_empty()
+                        || parsed.password().is_some()
+                        || parsed.query().is_some()
+                        || parsed.fragment().is_some()
+                    {
+                        return Err(
+                            "PluginProxy target must not contain userinfo, query, or fragment".into(),
+                        );
+                    }
+                    if !parsed.path().starts_with("/v1/p/") {
+                        return Err("PluginProxy target path must start with /v1/p/".into());
+                    }
+                    Ok(ValidatedTarget(trimmed.to_string()))
+                }
+                MediaOrigin::PluginSubtitle { .. } => {
+                    Err("PluginSubtitle origin cannot load HTTP/HTTPS URLs".into())
+                }
                 MediaOrigin::UserProvided => {
                     if is_loopback {
                         return Err(
@@ -550,9 +593,11 @@ pub fn validate_media_target(target: &str, origin: &MediaOrigin) -> Result<Valid
         }
     }
 
-    // Only `UserProvided` and `SmbMatched` may load filesystem / UNC paths.
+    // Only `UserProvided`, `SmbMatched`, and `PluginSubtitle` may load filesystem / UNC paths.
     match origin {
-        MediaOrigin::UserProvided | MediaOrigin::SmbMatched { .. } => {}
+        MediaOrigin::UserProvided
+        | MediaOrigin::SmbMatched { .. }
+        | MediaOrigin::PluginSubtitle { .. } => {}
         _ => {
             return Err(format!(
                 "Origin {origin:?} is not permitted to access local or UNC filesystem paths"
@@ -614,8 +659,23 @@ fn validate_windows_fs_path(trimmed: &str, origin: &MediaOrigin) -> Result<(), S
 
     match prefix_comp.kind() {
         Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
-            if !matches!(origin, MediaOrigin::UserProvided) {
-                return Err("Only UserProvided origin may load local disk paths".into());
+            match origin {
+                MediaOrigin::UserProvided => {}
+                MediaOrigin::PluginSubtitle { root_dir } => {
+                    let canon_root = std::fs::canonicalize(root_dir).map_err(|_| {
+                        "PluginSubtitle root directory does not exist".to_string()
+                    })?;
+                    let canon_file = std::fs::canonicalize(path).map_err(|_| {
+                        "PluginSubtitle file does not exist".to_string()
+                    })?;
+                    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+                        return Err(
+                            "PluginSubtitle path must be a regular file inside the controlled subtitles directory"
+                                .into(),
+                        );
+                    }
+                }
+                _ => return Err("Only UserProvided or PluginSubtitle origin may load local disk paths".into()),
             }
         }
         Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
@@ -1649,7 +1709,11 @@ fn run_actor_event_loop(
                         continue;
                     }
 
-                    let restrict_references = !matches!(origin, MediaOrigin::UserProvided);
+                    let ref_policy = match origin {
+                        MediaOrigin::UserProvided => ReferencePolicy::AllowAll,
+                        MediaOrigin::PluginProxy { .. } => ReferencePolicy::PluginProxyHls,
+                        _ => ReferencePolicy::BlockAll,
+                    };
                     let load_result = unsafe {
                         api.loadfile(
                             handle,
@@ -1659,7 +1723,7 @@ fn run_actor_event_loop(
                             &headers,
                             start_secs,
                             &validated_subs,
-                            restrict_references,
+                            ref_policy,
                         )
                     };
                     match load_result {
@@ -1824,6 +1888,40 @@ fn run_actor_event_loop(
                             let _ = reply.send(Err(err.to_string()));
                         }
                     }
+                }
+                ActorCommand::AddSubtitle {
+                    expected_gen,
+                    path,
+                    origin,
+                    title,
+                    lang,
+                    reply,
+                } => {
+                    if tracker.snapshot.generation != expected_gen || tracker.snapshot.phase == PlayerPhase::Idle {
+                        let _ = reply.send(Err(
+                            "Playback generation changed before subtitle could be attached".into(),
+                        ));
+                        continue;
+                    }
+                    let validated = match validate_media_target(&path, &origin) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            continue;
+                        }
+                    };
+                    let title_s = title.unwrap_or_default();
+                    let lang_s = lang.unwrap_or_default();
+                    let mut args: Vec<&str> = vec!["sub-add", validated.as_str(), "select"];
+                    if !title_s.is_empty() || !lang_s.is_empty() {
+                        args.push(title_s.as_str());
+                    }
+                    if !lang_s.is_empty() {
+                        args.push(lang_s.as_str());
+                    }
+                    let res = unsafe { api.command(handle, &args) }
+                        .map_err(|e| format!("libmpv sub-add failed: {e}"));
+                    let _ = reply.send(res);
                 }
                 ActorCommand::Stop { reply } => {
                     let res = unsafe { api.command(handle, &["stop"]) };
@@ -2895,6 +2993,37 @@ mod tests {
             validate_media_target(r"\\?\UNC\nas.local\media\.\movie.mkv", &smb).is_err(),
             "SmbMatched must reject verbatim UNC '.' segment"
         );
+    }
+
+    #[test]
+    fn validate_media_target_enforces_plugin_proxy_and_plugin_subtitle_boundaries() {
+        let pp = MediaOrigin::PluginProxy { port: 45123 };
+        assert!(validate_media_target("http://127.0.0.1:45123/v1/p/tok_abc/stream.m3u8", &pp).is_ok());
+        assert!(validate_media_target("http://127.0.0.1:45123/v1/s/tok_abc/stream.m3u8", &pp).is_err());
+        assert!(validate_media_target("http://127.0.0.1:9999/v1/p/tok_abc/stream.m3u8", &pp).is_err());
+        assert!(validate_media_target("http://127.0.0.1:45123/v1/p/tok_abc/stream.m3u8?x=1", &pp).is_err());
+        assert!(validate_media_target("http://u:p@127.0.0.1:45123/v1/p/tok_abc/stream.m3u8", &pp).is_err());
+        assert!(validate_media_target("https://127.0.0.1:45123/v1/p/tok_abc/stream.m3u8", &pp).is_err());
+        assert!(validate_media_target(r"C:\Temp\sub.srt", &pp).is_err());
+
+        // PluginSubtitle only permits canonicalized regular files strictly inside root_dir
+        let tmp = std::env::temp_dir().join(format!("rex-sub-origin-{}", uuid::Uuid::new_v4()));
+        let sub_dir = tmp.join("subs");
+        let outside = tmp.join("outside.srt");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let inside = sub_dir.join("ok.srt");
+        std::fs::write(&inside, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+        std::fs::write(&outside, b"1\n00:00:00,000 --> 00:00:01,000\nno\n").unwrap();
+
+        let sub_origin = MediaOrigin::PluginSubtitle {
+            root_dir: sub_dir.clone(),
+        };
+        assert!(validate_media_target(inside.to_str().unwrap(), &sub_origin).is_ok());
+        assert!(validate_media_target(outside.to_str().unwrap(), &sub_origin).is_err());
+        assert!(validate_media_target("http://127.0.0.1:45123/v1/p/tok/sub.srt", &sub_origin).is_err());
+        assert!(validate_media_target(sub_dir.to_str().unwrap(), &sub_origin).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

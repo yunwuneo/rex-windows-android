@@ -37,6 +37,8 @@ pub enum SecretKind {
     SmbPassword,
     AgentToken,
     Pan115Refresh,
+    RexScriptParam,
+    TmdbApiKey,
 }
 
 impl SecretKind {
@@ -47,6 +49,8 @@ impl SecretKind {
             Self::SmbPassword => "smb-password",
             Self::AgentToken => "agent-token",
             Self::Pan115Refresh => "pan115-refresh",
+            Self::RexScriptParam => "rexscript-param",
+            Self::TmdbApiKey => "tmdb-api-key",
         }
     }
 }

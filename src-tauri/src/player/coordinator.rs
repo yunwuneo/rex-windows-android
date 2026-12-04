@@ -68,6 +68,15 @@ pub struct OpenLocalRequest {
     pub start_ticks: Option<Ticks>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ActiveMediaContext {
+    pub generation: u64,
+    pub title: Option<String>,
+    pub catalog_id: Option<String>,
+    pub item_id: Option<String>,
+    pub runtime_secs: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartPlaybackResponse {
@@ -524,6 +533,151 @@ impl PlaybackCoordinator {
         })
     }
 
+    /// Verify that `expected_generation` is currently active and return Rust-owned media context (B9).
+    pub async fn active_session_context(
+        &self,
+        expected_generation: u64,
+    ) -> AppResult<ActiveMediaContext> {
+        let sessions = self.inner.sessions_by_gen.lock().await;
+        let active_gen = sessions.keys().copied().max();
+        if active_gen != Some(expected_generation) {
+            return Err(AppError::non_retryable(
+                "rexscript.player.staleGeneration",
+                "Requested playback generation is no longer active",
+            ));
+        }
+        let sess = sessions.get(&expected_generation).ok_or_else(|| {
+            AppError::non_retryable(
+                "rexscript.player.staleGeneration",
+                "Requested playback generation is no longer active",
+            )
+        })?;
+        let runtime_secs = if sess.runtime_ticks > 0 {
+            Some(sess.runtime_ticks / crate::error::TICKS_PER_SECOND)
+        } else {
+            None
+        };
+        Ok(ActiveMediaContext {
+            generation: expected_generation,
+            title: sess.title.clone(),
+            catalog_id: sess.catalog_id.clone(),
+            item_id: sess.item_id.clone(),
+            runtime_secs,
+        })
+    }
+
+    /// Start playback for a controlled `127.0.0.1` RexScript plugin media proxy lease (B4, B9, M1).
+    /// Binds `lease_token` to the newly minted playback generation BEFORE releasing `sessions_by_gen`,
+    /// guaranteeing `bind_generation` strictly happens-before any `Ended` event's `revoke_generation`.
+    pub async fn start_plugin_stream(
+        &self,
+        lease_token: &str,
+        proxy_url: String,
+        proxy_port: u16,
+        title: Option<String>,
+        start_ticks: Option<Ticks>,
+        sub_files: Vec<(String, MediaOrigin)>,
+    ) -> AppResult<StartPlaybackResponse> {
+        let start_ticks_raw = start_ticks.map(|t| t.raw().max(0)).unwrap_or(0);
+        let start_secs = if start_ticks_raw > 0 {
+            Some(Ticks(start_ticks_raw).as_secs_f64())
+        } else {
+            None
+        };
+        let session_uuid = Uuid::new_v4().to_string();
+
+        let app_handle = self
+            .inner
+            .app_handle
+            .as_ref()
+            .ok_or_else(|| AppError::internal("AppHandle unavailable in PlaybackCoordinator"))?;
+        let origin = MediaOrigin::PluginProxy { port: proxy_port };
+
+        let mut sessions = self.inner.sessions_by_gen.lock().await;
+        let player_state = app_handle.state::<PlayerState>();
+        let snapshot = player_state
+            .load_coordinated(
+                app_handle,
+                proxy_url,
+                origin,
+                title.clone(),
+                None,
+                None,
+                Vec::new(),
+                start_secs,
+                sub_files,
+            )
+            .await
+            .map_err(|e| AppError::non_retryable("playback.loadFailed", e))?;
+
+        let gen = snapshot.generation;
+        if let Some(hub) = app_handle.try_state::<crate::rexscript::manager::ScriptEngineHub>() {
+            hub.media_proxy().bind_generation(lease_token, gen);
+        }
+        let now_inst = Instant::now();
+        let active = ActivePlaybackSession {
+            session_uuid: session_uuid.clone(),
+            catalog_id: None,
+            item_id: None,
+            media_source_id: None,
+            play_session_id: None,
+            title,
+            is_drivemby_http: false,
+            retried_signed_url: false,
+            started_at: now_unix_ms(),
+            start_ticks: start_ticks_raw,
+            last_pos_ticks: start_ticks_raw,
+            runtime_ticks: 0,
+            reached_file_loaded: false,
+            playback_restarted: false,
+            paused: false,
+            last_server_progress: now_inst,
+            last_local_persist: now_inst,
+            last_pause_ping: now_inst,
+            pending_seek_since: None,
+        };
+        sessions.insert(gen, active);
+
+        Ok(StartPlaybackResponse {
+            session_uuid,
+            generation: gen,
+            play_session_id: None,
+            media_source_id: None,
+            transport: "rexscript-proxy".to_string(),
+            snapshot,
+        })
+    }
+
+    /// Deliver a materialized plugin subtitle into libmpv (`sub-add`) for `expected_generation` (Blocker 2).
+    pub async fn add_plugin_subtitle(
+        &self,
+        expected_generation: u64,
+        local_path: std::path::PathBuf,
+        subtitles_root: std::path::PathBuf,
+        title: Option<String>,
+        lang: Option<String>,
+    ) -> AppResult<()> {
+        self.active_session_context(expected_generation).await?;
+        let app_handle = self
+            .inner
+            .app_handle
+            .as_ref()
+            .ok_or_else(|| AppError::internal("AppHandle unavailable in PlaybackCoordinator"))?;
+        let player_state = app_handle.state::<PlayerState>();
+        player_state
+            .add_subtitle_coordinated(
+                expected_generation,
+                local_path.to_string_lossy().into_owned(),
+                MediaOrigin::PluginSubtitle {
+                    root_dir: subtitles_root,
+                },
+                title,
+                lang,
+            )
+            .await
+            .map_err(|e| AppError::non_retryable("rexscript.subtitle.attachFailed", e))
+    }
+
     /// Immediately revoke all generation-bound proxy leases without acquiring `sessions_by_gen`.
     /// Prevents a stalled SMB stream from blocking `mpv stop` during `hide_and_stop` while
     /// avoiding AB-BA lock inversion with `PlayerState::init_lock` and preserving in-flight loads.
@@ -732,8 +886,14 @@ impl PlaybackCoordinator {
                     return;
                 };
 
-                // Immediately revoke proxy leases for this session_uuid.
+                // Immediately revoke proxy leases for this session_uuid and any plugin leases for `gen`.
                 self.inner.proxy.revoke_session(&sess.session_uuid);
+                if let Some(ref app_handle) = self.inner.app_handle {
+                    if let Some(hub) = app_handle.try_state::<crate::rexscript::manager::ScriptEngineHub>() {
+                        hub.media_proxy().revoke_generation(gen);
+                        hub.candidates().revoke_generation_candidates(gen);
+                    }
+                }
 
                 let actually_loaded = reached_file_loaded || sess.reached_file_loaded;
                 let actually_restarted = playback_restarted || sess.playback_restarted;

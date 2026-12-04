@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rexscript-clear-caches"
+description = "Enables the rexscript_clear_caches command without any pre-configured scope."
+commands.allow = ["rexscript_clear_caches"]
+
+[[permission]]
+identifier = "deny-rexscript-clear-caches"
+description = "Denies the rexscript_clear_caches command without any pre-configured scope."
+commands.deny = ["rexscript_clear_caches"]

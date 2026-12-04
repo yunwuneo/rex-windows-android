@@ -23,6 +23,7 @@ import {
   Subtitles,
 } from "lucide-react";
 import { useEffect, useState, type ComponentType } from "react";
+import { ModulesSettingsPane } from "@/components/settings/ModulesSettingsPane";
 import { InlineBanner } from "@/components/ui/Primitives";
 import { ToastContainer } from "@/components/ui/ToastContainer";
 import { dictionaries, type Dictionary } from "@/i18n";
@@ -535,6 +536,8 @@ export function SettingsWindow() {
                   )}
                 </div>
               </div>
+            ) : activeSettingsPane === "modules" ? (
+              <ModulesSettingsPane locale={locale} />
             ) : (
               <div className="rex-card space-y-4 p-5">
                 <div className="flex items-center gap-3">

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rexscript-list-modules"
+description = "Enables the rexscript_list_modules command without any pre-configured scope."
+commands.allow = ["rexscript_list_modules"]
+
+[[permission]]
+identifier = "deny-rexscript-list-modules"
+description = "Denies the rexscript_list_modules command without any pre-configured scope."
+commands.deny = ["rexscript_list_modules"]

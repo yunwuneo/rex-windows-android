@@ -122,7 +122,16 @@ fn real_mpv_ffi_properties_and_end_file_stop() {
 
     let validated = validate_media_target(path.to_str().unwrap(), &MediaOrigin::UserProvided).unwrap();
     let entry_id = unsafe {
-        api.loadfile(handle, &validated, None, None, &[], None, &[], false)
+        api.loadfile(
+            handle,
+            &validated,
+            None,
+            None,
+            &[],
+            None,
+            &[],
+            ReferencePolicy::AllowAll,
+        )
     }
     .unwrap();
     let deadline = Instant::now() + COMMAND_DEADLINE;
@@ -968,5 +977,233 @@ async fn real_mpv_non_user_origin_blocks_malicious_m3u_external_references() {
         matches!(trap_listener.accept(), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock),
         "mpv must never follow external references from non-UserProvided playlists"
     );
+    shutdown(actor).await;
+}
+
+#[tokio::test]
+async fn real_mpv_plays_plugin_proxy_hls_and_attaches_plugin_subtitles() {
+    use crate::rexscript::media::PluginMediaProxy;
+    use crate::rexscript::net::{
+        HopFuture, RawHttpTransport, RexNetService, SingleHopRequest, SingleHopResponse,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    struct StaticHlsTransport {
+        master_playlist: Vec<u8>,
+        media_playlist: Vec<u8>,
+        segment: Vec<u8>,
+    }
+
+    impl RawHttpTransport for StaticHlsTransport {
+        fn execute_hop(&self, req: SingleHopRequest, _cancel: CancellationToken) -> HopFuture {
+            let master_playlist = self.master_playlist.clone();
+            let media_playlist = self.media_playlist.clone();
+            let segment = self.segment.clone();
+            Box::pin(async move {
+                match req.url.path() {
+                    "/live/master.m3u8" => Ok(SingleHopResponse {
+                        status: 200,
+                        headers: vec![(
+                            "content-type".to_string(),
+                            "application/vnd.apple.mpegurl".to_string(),
+                        )],
+                        body: master_playlist,
+                    }),
+                    "/live/sub/variant.m3u8" => Ok(SingleHopResponse {
+                        status: 200,
+                        headers: vec![(
+                            "content-type".to_string(),
+                            "application/vnd.apple.mpegurl".to_string(),
+                        )],
+                        body: media_playlist,
+                    }),
+                    "/live/sub/seg0.ts" => Ok(SingleHopResponse {
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "video/mp2t".to_string())],
+                        body: segment,
+                    }),
+                    _ => Ok(SingleHopResponse {
+                        status: 404,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    }),
+                }
+            })
+        }
+    }
+
+    let media = TestMedia::new();
+    let mp4_path = media.generate("plugin_src.mp4", "96x64");
+    // Remux generated MP4 into an MPEG-TS segment using the same FFmpeg binary
+    let default_ffmpeg =
+        Path::new(r"C:\apps\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe");
+    let ffmpeg = std::env::var_os("REX_TEST_FFMPEG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if default_ffmpeg.is_file() {
+                default_ffmpeg.into()
+            } else {
+                "ffmpeg".into()
+            }
+        });
+    let ts_path = media.0.join("seg0.ts");
+    let remux = Command::new(ffmpeg)
+        .args(["-nostdin", "-loglevel", "error", "-i"])
+        .arg(&mp4_path)
+        .args(["-c", "copy", "-f", "mpegts"])
+        .arg(&ts_path)
+        .output()
+        .expect("remux MP4 to MPEG-TS for HLS integration test");
+    assert!(
+        remux.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remux.stderr)
+    );
+    let ts_bytes = fs::read(&ts_path).unwrap();
+
+    // Multi-level HLS chain: master playlist -> variant sub-playlist -> MPEG-TS segment!
+    let master_hls = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=256000\nsub/variant.m3u8\n".to_vec();
+    let media_hls = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n".to_vec();
+
+    let sub_root = media.0.join("plugin-subs");
+    fs::create_dir_all(&sub_root).unwrap();
+    let initial_sub = sub_root.join("initial.srt");
+    let dynamic_sub = sub_root.join("dynamic.srt");
+    let outside_sub = media.0.join("outside.srt");
+    fs::write(
+        &initial_sub,
+        "1\n00:00:00,000 --> 00:00:00,900\nInitial plugin subtitle\n",
+    )
+    .unwrap();
+    fs::write(
+        &dynamic_sub,
+        "1\n00:00:00,000 --> 00:00:00,900\nDynamic sub-add plugin subtitle\n",
+    )
+    .unwrap();
+    fs::write(
+        &outside_sub,
+        "1\n00:00:00,000 --> 00:00:00,900\nEscaped subtitle\n",
+    )
+    .unwrap();
+
+    let net = Arc::new(RexNetService::with_transport(Arc::new(StaticHlsTransport {
+        master_playlist: master_hls,
+        media_playlist: media_hls,
+        segment: ts_bytes,
+    })));
+    let proxy = PluginMediaProxy::new(net);
+    let (lease_token, hls_url) = proxy
+        .mint_lease(
+            "https://cdn.example.com/live/master.m3u8",
+            &BTreeMap::new(),
+            0,
+        )
+        .await
+        .unwrap();
+    let port = proxy.port().unwrap();
+
+    let actor = start_actor();
+    let client = &actor.client;
+    let loaded = client
+        .request(|reply| ActorCommand::LoadMedia {
+            url: hls_url,
+            origin: MediaOrigin::PluginProxy { port },
+            title: Some("Plugin HLS Test".to_string()),
+            user_agent: None,
+            referrer: None,
+            headers: Vec::new(),
+            start_secs: None,
+            sub_files: vec![(
+                initial_sub.to_string_lossy().into_owned(),
+                MediaOrigin::PluginSubtitle {
+                    root_dir: sub_root.clone(),
+                },
+            )],
+            reply,
+        })
+        .await
+        .unwrap()
+        .expect("libmpv must accept MediaOrigin::PluginProxy and initial PluginSubtitle");
+    proxy.bind_generation(&lease_token, loaded.generation);
+
+    // Wait for real libmpv to decode the rewritten HLS stream and mount initial external subtitle
+    let snap = wait_for(client, "plugin proxy HLS + initial subtitle", |s| {
+        s.tracks.iter().any(|t| t.kind == "video")
+            && s.tracks
+                .iter()
+                .filter(|t| t.kind == "subtitle" && t.is_external)
+                .count()
+                >= 1
+    })
+    .await;
+    assert!(
+        !snap
+            .source_url
+            .as_deref()
+            .unwrap_or_default()
+            .contains(&lease_token),
+        "PluginProxy token must be redacted from PlayerSnapshot.source_url: {:?}",
+        snap.source_url
+    );
+
+    // Blocker 2: live `ActorCommand::AddSubtitle` must mount a second subtitle track in libmpv!
+    client
+        .request(|reply| ActorCommand::AddSubtitle {
+            expected_gen: loaded.generation,
+            path: dynamic_sub.to_string_lossy().into_owned(),
+            origin: MediaOrigin::PluginSubtitle {
+                root_dir: sub_root.clone(),
+            },
+            title: Some("ZH-Dynamic".to_string()),
+            lang: Some("zh".to_string()),
+            reply,
+        })
+        .await
+        .unwrap()
+        .expect("AddSubtitle must succeed for valid materialized file and matching generation");
+
+    wait_for(client, "dynamic AddSubtitle track mounted", |s| {
+        s.tracks
+            .iter()
+            .filter(|t| t.kind == "subtitle" && t.is_external)
+            .count()
+            >= 2
+    })
+    .await;
+
+    // Stale generation MUST be rejected
+    let stale_res = client
+        .request(|reply| ActorCommand::AddSubtitle {
+            expected_gen: loaded.generation + 999,
+            path: dynamic_sub.to_string_lossy().into_owned(),
+            origin: MediaOrigin::PluginSubtitle {
+                root_dir: sub_root.clone(),
+            },
+            title: None,
+            lang: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(stale_res.is_err(), "Stale generation AddSubtitle must fail");
+
+    // Path outside subtitles root_dir MUST be rejected
+    let outside_res = client
+        .request(|reply| ActorCommand::AddSubtitle {
+            expected_gen: loaded.generation,
+            path: outside_sub.to_string_lossy().into_owned(),
+            origin: MediaOrigin::PluginSubtitle {
+                root_dir: sub_root.clone(),
+            },
+            title: None,
+            lang: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(outside_res.is_err(), "Subtitle outside root_dir must fail");
+
+    proxy.revoke_generation(loaded.generation);
+    proxy.shutdown();
     shutdown(actor).await;
 }

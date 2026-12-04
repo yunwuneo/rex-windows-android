@@ -12,11 +12,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -30,9 +31,9 @@ pub const MAIN_DB_APPLICATION_ID: i32 = 0x5245_5831;
 pub const CACHE_DB_APPLICATION_ID: i32 = 0x5245_5843;
 
 /// Current schema version for `rex.db`.
-pub const LATEST_MAIN_SCHEMA_VERSION: u32 = 2;
-/// Current schema version for `cache.db` (bump to trigger automatic drop & rebuild).
-pub const LATEST_CACHE_SCHEMA_VERSION: u32 = 1;
+pub const LATEST_MAIN_SCHEMA_VERSION: u32 = 3;
+/// Current schema version for `cache.db`.
+pub const LATEST_CACHE_SCHEMA_VERSION: u32 = 2;
 
 const READ_POOL_SIZE: usize = 2;
 
@@ -246,7 +247,117 @@ CREATE INDEX idx_sync_outbox_due
 CREATE INDEX idx_sync_outbox_catalog_item
     ON sync_outbox(catalog_id, item_id, created_at);
 "#,
+}, Migration {
+    version: 3,
+    sql: r#"
+CREATE TABLE script_sources (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('local','single_url','source_json','bundled')),
+    normalized_uri TEXT NOT NULL UNIQUE,
+    title TEXT,
+    description TEXT,
+    icon_url TEXT,
+    last_refresh_at INTEGER,
+    last_error TEXT,
+    rev INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL
+);
+
+CREATE TABLE installed_modules (
+    install_id TEXT PRIMARY KEY,
+    source_id TEXT REFERENCES script_sources(id) ON DELETE SET NULL,
+    widget_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    version TEXT NOT NULL,
+    required_version TEXT NOT NULL,
+    description TEXT,
+    author TEXT,
+    site TEXT,
+    icon_url TEXT,
+    metadata_json TEXT NOT NULL,
+    location_kind TEXT NOT NULL CHECK(location_kind IN ('local','remote','bundled')),
+    source_url TEXT,
+    original_file_name TEXT,
+    active_file_path TEXT NOT NULL,
+    active_sha256 TEXT NOT NULL,
+    prev_file_path TEXT,
+    prev_sha256 TEXT,
+    is_disabled INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    install_rev INTEGER NOT NULL DEFAULT 1,
+    rev INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_installed_modules_widget
+    ON installed_modules(widget_id);
+CREATE INDEX idx_installed_modules_source
+    ON installed_modules(source_id);
+
+CREATE TABLE module_global_params (
+    install_id TEXT NOT NULL REFERENCES installed_modules(install_id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    value_text TEXT,
+    secret_ref TEXT,
+    is_sensitive INTEGER NOT NULL DEFAULT 0,
+    rev INTEGER NOT NULL DEFAULT 1,
+    modified_at INTEGER NOT NULL,
+    PRIMARY KEY (install_id, name),
+    CHECK(NOT (value_text IS NOT NULL AND secret_ref IS NOT NULL))
+);
+
+CREATE TABLE script_storage (
+    install_id TEXT NOT NULL REFERENCES installed_modules(install_id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    modified_at INTEGER NOT NULL,
+    PRIMARY KEY (install_id, key)
+) WITHOUT ROWID;
+
+CREATE TABLE script_shared_cache (
+    namespace TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    modified_at INTEGER NOT NULL,
+    PRIMARY KEY (namespace, key)
+) WITHOUT ROWID;
+
+CREATE TABLE script_cache_epochs (
+    scope TEXT PRIMARY KEY,
+    epoch INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE tmdb_config (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    api_key_ref TEXT,
+    proxy_base_url TEXT,
+    rev INTEGER NOT NULL DEFAULT 1,
+    modified_at INTEGER NOT NULL
+);
+"#,
 }];
+
+const CACHE_V2_MIGRATION_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS script_results (
+    cache_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    install_id TEXT NOT NULL,
+    install_rev INTEGER NOT NULL,
+    cache_epoch INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    stored_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_script_results_install
+    ON script_results(install_id, install_rev);
+
+CREATE INDEX IF NOT EXISTS idx_script_results_kind_exp
+    ON script_results(kind, expires_at);
+"#;
 
 const CACHE_SCHEMA_SQL: &str = r#"
 CREATE TABLE media_items (
@@ -290,6 +401,11 @@ type WriteTask = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
 enum WriterMessage {
     Execute(WriteTask),
+    ExecuteBounded {
+        deadline: Instant,
+        task: WriteTask,
+        on_expired: Box<dyn FnOnce() + Send + 'static>,
+    },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -362,6 +478,17 @@ impl WriterHandle {
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         WriterMessage::Execute(task) => task(&mut conn),
+                        WriterMessage::ExecuteBounded {
+                            deadline,
+                            task,
+                            on_expired,
+                        } => {
+                            if Instant::now() > deadline {
+                                on_expired();
+                            } else {
+                                task(&mut conn);
+                            }
+                        }
                         WriterMessage::Shutdown(ack) => {
                             let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
                             drop(conn);
@@ -403,6 +530,135 @@ impl WriterHandle {
         reply_rx
             .await
             .map_err(|_| AppError::internal("SQLite writer thread dropped reply channel"))?
+    }
+
+    /// Bounded synchronous write on the dedicated writer thread (used strictly by RexScript VM workers).
+    /// Uses a 3-state atomic CAS (`PENDING -> STARTED` vs `PENDING -> CANCELLED`) so it is
+    /// mathematically impossible to report failure on a transaction that later commits (H4):
+    /// - If the caller times out while the task is still queued (`PENDING -> CANCELLED`), the writer
+    ///   thread drops the task without executing any SQL statement.
+    /// - If the writer thread has already claimed the task (`PENDING -> STARTED`), the caller waits
+    ///   unconditionally for the exact ground-truth commit/rollback receipt (bounded internally by `busy_timeout = 1000`).
+    fn write_sync_bounded<F, R>(&self, timeout: Duration, f: F) -> AppResult<R>
+    where
+        F: FnOnce(&Transaction<'_>) -> AppResult<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        const STATE_PENDING: u8 = 0;
+        const STATE_STARTED: u8 = 1;
+        const STATE_CANCELLED: u8 = 2;
+
+        let queue_deadline = Instant::now() + timeout;
+        let state = Arc::new(AtomicU8::new(STATE_PENDING));
+        let state_worker = state.clone();
+        let (reply_tx, reply_rx) = bounded::<AppResult<R>>(1);
+        let reply_tx_exp = reply_tx.clone();
+        let task: WriteTask = Box::new(move |conn: &mut Connection| {
+            // Atomically claim execution; if caller already timed out and set CANCELLED, do NOT run!
+            if state_worker
+                .compare_exchange(
+                    STATE_PENDING,
+                    STATE_STARTED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return;
+            }
+            let _ = conn.execute_batch("PRAGMA busy_timeout = 1000;");
+            let res = (|| -> AppResult<R> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sqlite_err)?;
+                let value = f(&tx)?;
+                tx.commit().map_err(map_sqlite_err)?;
+                Ok(value)
+            })();
+            let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+            let _ = reply_tx.send(res);
+        });
+        let on_expired = Box::new(move || {
+            let _ = reply_tx_exp.send(Err(AppError::retryable(
+                "storage.busy",
+                "Synchronous SQLite write queue budget expired before transaction start",
+            )));
+        });
+        self.tx
+            .send(WriterMessage::ExecuteBounded {
+                deadline: queue_deadline,
+                task,
+                on_expired,
+            })
+            .map_err(|_| AppError::internal("SQLite writer thread is closed"))?;
+        match reply_rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(RecvTimeoutError::Timeout) => {
+                // Attempt to cancel BEFORE writer starts the transaction
+                if state
+                    .compare_exchange(
+                        STATE_PENDING,
+                        STATE_CANCELLED,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    return Err(AppError::retryable(
+                        "storage.busy",
+                        "Synchronous SQLite write timed out before transaction start",
+                    ));
+                }
+                // Writer already claimed STATE_STARTED: wait unconditionally for exact commit/rollback receipt!
+                reply_rx.recv().map_err(|_| {
+                    AppError::internal("SQLite writer thread dropped synchronous reply channel")
+                })?
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(AppError::internal(
+                "SQLite writer thread dropped synchronous reply channel",
+            )),
+        }
+    }
+
+    /// Bounded synchronous read on the dedicated writer thread to guarantee read-your-own-writes
+    /// immediately after `write_sync_bounded` in RexScript VM workers.
+    fn read_sync_bounded<F, R>(&self, timeout: Duration, f: F) -> AppResult<R>
+    where
+        F: FnOnce(&Connection) -> AppResult<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let deadline = Instant::now() + timeout;
+        let (reply_tx, reply_rx) = bounded::<AppResult<R>>(1);
+        let reply_tx_exp = reply_tx.clone();
+        let task: WriteTask = Box::new(move |conn: &mut Connection| {
+            let _ = conn.execute_batch("PRAGMA busy_timeout = 1000;");
+            let res = f(conn);
+            let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+            let _ = reply_tx.send(res);
+        });
+        let on_expired = Box::new(move || {
+            let _ = reply_tx_exp.send(Err(AppError::retryable(
+                "storage.busy",
+                "Synchronous SQLite read budget expired",
+            )));
+        });
+        self.tx
+            .send(WriterMessage::ExecuteBounded {
+                deadline,
+                task,
+                on_expired,
+            })
+            .map_err(|_| AppError::internal("SQLite writer thread is closed"))?;
+        match reply_rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(RecvTimeoutError::Timeout) => Err(AppError::retryable(
+                "storage.busy",
+                "Synchronous SQLite read timed out",
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(AppError::internal(
+                "SQLite writer thread dropped synchronous reply channel",
+            )),
+        }
     }
 
     async fn shutdown(&self) {
@@ -516,6 +772,30 @@ impl Db {
             return Err(AppError::non_retryable("storage.closed", "Database is closed"));
         }
         self.inner.main_readers.read(f).await
+    }
+
+    /// Bounded synchronous write on `rex.db` for RexScript VM worker threads (B2).
+    pub fn write_sync_bounded<F, R>(&self, timeout: Duration, f: F) -> AppResult<R>
+    where
+        F: FnOnce(&Transaction<'_>) -> AppResult<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(AppError::non_retryable("storage.closed", "Database is closed"));
+        }
+        self.inner.main_writer.write_sync_bounded(timeout, f)
+    }
+
+    /// Bounded synchronous read on `rex.db` writer thread for read-after-write consistency (B2).
+    pub fn read_sync_bounded<F, R>(&self, timeout: Duration, f: F) -> AppResult<R>
+    where
+        F: FnOnce(&Connection) -> AppResult<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(AppError::non_retryable("storage.closed", "Database is closed"));
+        }
+        self.inner.main_writer.read_sync_bounded(timeout, f)
     }
 
     /// Execute a write transaction (`BEGIN IMMEDIATE`) on `cache.db`.
@@ -670,12 +950,26 @@ fn backup_before_upgrade(conn: &Connection, db_path: &Path, from_version: u32) -
 fn open_or_rebuild_cache(path: &Path) -> AppResult<Connection> {
     match try_open_cache(path) {
         Ok(conn) => Ok(conn),
-        Err(err) => {
+        Err(err) if is_rebuildable_cache_error(&err) => {
             warn!(error = %err, path = %path.display(), "Rebuilding cache.db from scratch");
             remove_sqlite_files(path);
             try_open_cache(path)
         }
+        Err(err) => Err(err),
     }
+}
+
+fn is_rebuildable_cache_error(err: &AppError) -> bool {
+    if err.code == "storage.cacheVersionMismatch" {
+        return true;
+    }
+    if err.code == "storage.sqlite" {
+        let lower = err.message.to_ascii_lowercase();
+        return lower.contains("not a database")
+            || lower.contains("malformed")
+            || lower.contains("corrupt");
+    }
+    false
 }
 
 fn remove_sqlite_files(path: &Path) {
@@ -705,6 +999,20 @@ fn try_open_cache(path: &Path) -> AppResult<Connection> {
     if current_version == LATEST_CACHE_SCHEMA_VERSION {
         return Ok(conn);
     }
+    if current_version == 1 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        tx.execute_batch(CACHE_V2_MIGRATION_SQL)
+            .map_err(map_sqlite_err)?;
+        tx.execute_batch(&format!(
+            "PRAGMA user_version = {LATEST_CACHE_SCHEMA_VERSION};"
+        ))
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        info!("Upgraded cache.db in place from v1 to v2 (preserved Phase 1 media/image caches)");
+        return Ok(conn);
+    }
     if current_version != 0 {
         return Err(AppError::non_retryable(
             "storage.cacheVersionMismatch",
@@ -716,6 +1024,8 @@ fn try_open_cache(path: &Path) -> AppResult<Connection> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sqlite_err)?;
     tx.execute_batch(CACHE_SCHEMA_SQL).map_err(map_sqlite_err)?;
+    tx.execute_batch(CACHE_V2_MIGRATION_SQL)
+        .map_err(map_sqlite_err)?;
     tx.execute_batch(&format!("PRAGMA user_version = {LATEST_CACHE_SCHEMA_VERSION};"))
         .map_err(map_sqlite_err)?;
     tx.commit().map_err(map_sqlite_err)?;
@@ -833,6 +1143,8 @@ impl Db {
                 "SELECT token_ref FROM catalogs WHERE token_ref IS NOT NULL AND deleted_at IS NULL",
                 "SELECT secret_ref FROM smb_shares WHERE secret_ref IS NOT NULL",
                 "SELECT token_ref FROM agent_bindings WHERE token_ref IS NOT NULL",
+                "SELECT secret_ref FROM module_global_params WHERE secret_ref IS NOT NULL",
+                "SELECT api_key_ref FROM tmdb_config WHERE api_key_ref IS NOT NULL",
             ];
             for sql in queries {
                 let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
@@ -1720,5 +2032,93 @@ mod tests {
             .expect("read pool must remain usable after panics");
         assert_eq!(val, 42);
         db.close().await;
+    }
+
+    #[test]
+    fn rex_db_v2_to_v3_and_cache_db_v1_to_v2_preserve_existing_data() {
+        let dir = TempDir::new("phase3-migrations");
+        let v2_path = dir.0.join("v2_to_v3.db");
+        let fresh_path = dir.0.join("fresh_v3.db");
+
+        // Build v2 DB and insert existing Phase 1 data
+        let conn_v2 = open_and_migrate_main(&v2_path, &MAIN_MIGRATIONS[..2]).unwrap();
+        conn_v2
+            .execute(
+                "INSERT INTO catalogs (id, kind, name, server_url, latest_server_url, user_name, device_id, created_at, modified_at)
+                 VALUES ('cat-p1', 'drivemby', 'P1 Lib', 'https://drivemby.com/emby', 'https://drivemby.com/emby', 'u@e.com', 'dev1', 1, 1)",
+                [],
+            )
+            .unwrap();
+        drop(conn_v2);
+
+        // Upgrade v2 -> v3: must create rex.db.bak-v2 and match fresh v0 -> v3 schema
+        let upgraded = open_and_migrate_main(&v2_path, MAIN_MIGRATIONS).unwrap();
+        let fresh = open_and_migrate_main(&fresh_path, MAIN_MIGRATIONS).unwrap();
+        assert!(dir.0.join("rex.db.bak-v2").is_file());
+
+        let preserved: String = upgraded
+            .query_row("SELECT name FROM catalogs WHERE id = 'cat-p1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(preserved, "P1 Lib");
+
+        let dump = |c: &Connection| -> Vec<(String, String, Option<String>)> {
+            let mut stmt = c
+                .prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(dump(&upgraded), dump(&fresh));
+
+        // Build cache.db v1 with existing media_items & image_cache rows
+        let cache_path = dir.0.join("cache.db");
+        {
+            let c1 = Connection::open(&cache_path).unwrap();
+            c1.execute_batch(CACHE_SCHEMA_SQL).unwrap();
+            c1.execute_batch("PRAGMA user_version = 1;").unwrap();
+            c1.execute(
+                "INSERT INTO media_items (catalog_id, item_id, item_type, name, payload_json, fetched_at)
+                 VALUES ('cat-p1', 'item-1', 'Movie', 'Matrix', '{}', 100)",
+                [],
+            )
+            .unwrap();
+            c1.execute(
+                "INSERT INTO image_cache (cache_key, catalog_id, item_id, image_type, image_index, tag, content_type, file_path, size_bytes, fetched_at, last_accessed_at)
+                 VALUES ('img-k1', 'cat-p1', 'item-1', 'Primary', 0, 'tag1', 'image/jpeg', 'cache/p1.jpg', 1234, 100, 100)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Open with v2 logic -> must upgrade IN PLACE and preserve `media_items` AND `image_cache`!
+        let c2 = open_or_rebuild_cache(&cache_path).unwrap();
+        let ver: u32 = c2.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, LATEST_CACHE_SCHEMA_VERSION);
+        let item_name: String = c2
+            .query_row(
+                "SELECT name FROM media_items WHERE catalog_id = 'cat-p1' AND item_id = 'item-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(item_name, "Matrix");
+        let img_path: String = c2
+            .query_row(
+                "SELECT file_path FROM image_cache WHERE cache_key = 'img-k1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(img_path, "cache/p1.jpg");
+        let results_table: i64 = c2
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'script_results'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(results_table, 1);
     }
 }

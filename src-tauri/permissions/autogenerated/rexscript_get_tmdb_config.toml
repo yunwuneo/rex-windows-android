@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rexscript-get-tmdb-config"
+description = "Enables the rexscript_get_tmdb_config command without any pre-configured scope."
+commands.allow = ["rexscript_get_tmdb_config"]
+
+[[permission]]
+identifier = "deny-rexscript-get-tmdb-config"
+description = "Denies the rexscript_get_tmdb_config command without any pre-configured scope."
+commands.deny = ["rexscript_get_tmdb_config"]

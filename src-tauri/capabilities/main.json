@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Main-window RexScript discovery, search, detail, stream resolution, and controlled plugin playback",
+  "windows": ["main"],
+  "permissions": [
+    "allow-rexscript-list",
+    "allow-rexscript-search",
+    "allow-rexscript-detail",
+    "allow-rexscript-resolve-stream",
+    "allow-playback-start-module"
+  ]
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rexscript-remove-source"
+description = "Enables the rexscript_remove_source command without any pre-configured scope."
+commands.allow = ["rexscript_remove_source"]
+
+[[permission]]
+identifier = "deny-rexscript-remove-source"
+description = "Denies the rexscript_remove_source command without any pre-configured scope."
+commands.deny = ["rexscript_remove_source"]

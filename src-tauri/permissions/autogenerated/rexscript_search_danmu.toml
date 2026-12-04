@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rexscript-search-danmu"
+description = "Enables the rexscript_search_danmu command without any pre-configured scope."
+commands.allow = ["rexscript_search_danmu"]
+
+[[permission]]
+identifier = "deny-rexscript-search-danmu"
+description = "Denies the rexscript_search_danmu command without any pre-configured scope."
+commands.deny = ["rexscript_search_danmu"]

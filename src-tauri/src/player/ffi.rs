@@ -446,6 +446,19 @@ fn load_library_safe(abs_path: &Path) -> Result<Library, MpvError> {
     }
 }
 
+/// Reference/playlist access policy passed as file-local options to libmpv `loadfile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferencePolicy {
+    /// Local user-chosen files (`MediaOrigin::UserProvided`).
+    AllowAll,
+    /// Untrusted remote / SMB / direct origins: block all external references and unsafe playlists.
+    BlockAll,
+    /// Controlled `PluginMediaProxy` origin: allow FFmpeg/HLS demuxer to follow Rust-rewritten
+    /// loopback HTTP segment/sub-playlist/AES-key URIs while locking lavf to `http,tcp,crypto,hls`
+    /// and keeping `load-unsafe-playlists=no`.
+    PluginProxyHls,
+}
+
 impl MpvApi {
     /// Load `libmpv-2.dll` (or return the cached process-global instance).
     pub fn load(resource_dir: Option<&Path>) -> Result<&'static Self, MpvError> {
@@ -895,7 +908,7 @@ impl MpvApi {
         headers: &[(String, String)],
         start_secs: Option<f64>,
         sub_files: &[super::actor::ValidatedTarget],
-        restrict_references: bool,
+        ref_policy: ReferencePolicy,
     ) -> Result<i64, MpvError> {
         fn string_node(value: &CString) -> MpvNode {
             MpvNode {
@@ -932,9 +945,20 @@ impl MpvApi {
         for sub in sub_files {
             options.push(("sub-files-append", sub.as_str().to_owned()));
         }
-        if restrict_references {
-            options.push(("access-references", "no".to_owned()));
-            options.push(("load-unsafe-playlists", "no".to_owned()));
+        match ref_policy {
+            ReferencePolicy::AllowAll => {}
+            ReferencePolicy::BlockAll => {
+                options.push(("access-references", "no".to_owned()));
+                options.push(("load-unsafe-playlists", "no".to_owned()));
+            }
+            ReferencePolicy::PluginProxyHls => {
+                options.push(("access-references", "yes".to_owned()));
+                options.push(("load-unsafe-playlists", "no".to_owned()));
+                options.push((
+                    "demuxer-lavf-o",
+                    "protocol_whitelist=\"http,tcp,crypto,hls\"".to_owned(),
+                ));
+            }
         }
         let c_options: Vec<(CString, CString)> = options
             .iter()
@@ -1160,14 +1184,38 @@ fn sanitize_single_line(line: &str) -> String {
         let abs_start = cursor + rel_start;
         result.push_str(&line[cursor..abs_start]);
 
-        // Advance to end of URL token (whitespace or closing quotes/brackets).
+        // Advance to end of URL token (whitespace or closing quotes/brackets),
+        // stepping strictly on UTF-8 char boundaries, preserving IPv6 `[...]` hosts, and
+        // skipping literal `[REDACTED]` placeholders so non-ASCII & IPv6 URLs never panic or truncate (H2).
+        let scheme_end = line[abs_start..]
+            .find("://")
+            .map(|rel| abs_start + rel + 3)
+            .unwrap_or(abs_start);
         let mut abs_end = abs_start;
-        while abs_end < bytes.len() {
-            let b = bytes[abs_end];
-            if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b')' | b']') {
+        let mut in_ipv6_host = false;
+        while abs_end < line.len() {
+            let tail = &line[abs_end..];
+            if tail.starts_with("[REDACTED]") {
+                abs_end += "[REDACTED]".len();
+                continue;
+            }
+            let Some(ch) = tail.chars().next() else {
+                break;
+            };
+            if abs_end == scheme_end && ch == '[' {
+                in_ipv6_host = true;
+                abs_end += 1;
+                continue;
+            }
+            if in_ipv6_host && ch == ']' {
+                in_ipv6_host = false;
+                abs_end += 1;
+                continue;
+            }
+            if ch.is_ascii_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ')' | ']') {
                 break;
             }
-            abs_end += 1;
+            abs_end += ch.len_utf8();
         }
 
         let url_slice = &line[abs_start..abs_end];
@@ -1271,32 +1319,36 @@ fn redact_inline_tokens_and_passwords(input: &str) -> String {
     out
 }
 
-/// Mask `/v1/s/<token>` path tokens anywhere in a string (B6, idempotent).
+/// Mask `/v1/s/<token>` and `/v1/p/<token>` path tokens anywhere in a string (B6, idempotent).
 fn redact_proxy_token_segments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find("/v1/s/") {
-        out.push_str(&rest[..pos + 6]);
-        let after = &rest[pos + 6..];
-        if let Some(after_redacted) = after.strip_prefix("[REDACTED]") {
+    let mut cur = input.to_string();
+    for prefix in ["/v1/s/", "/v1/p/"] {
+        let mut out = String::with_capacity(cur.len());
+        let mut rest = cur.as_str();
+        while let Some(pos) = rest.find(prefix) {
+            out.push_str(&rest[..pos + prefix.len()]);
+            let after = &rest[pos + prefix.len()..];
+            if let Some(after_redacted) = after.strip_prefix("[REDACTED]") {
+                out.push_str("[REDACTED]");
+                rest = after_redacted;
+                continue;
+            }
+            let tok_end = after
+                .find(|c: char| {
+                    c == '/'
+                        || c == '?'
+                        || c == '#'
+                        || c.is_ascii_whitespace()
+                        || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']')
+                })
+                .unwrap_or(after.len());
             out.push_str("[REDACTED]");
-            rest = after_redacted;
-            continue;
+            rest = &after[tok_end..];
         }
-        let tok_end = after
-            .find(|c: char| {
-                c == '/'
-                    || c == '?'
-                    || c == '#'
-                    || c.is_ascii_whitespace()
-                    || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']')
-            })
-            .unwrap_or(after.len());
-        out.push_str("[REDACTED]");
-        rest = &after[tok_end..];
+        out.push_str(rest);
+        cur = out;
     }
-    out.push_str(rest);
-    out
+    cur
 }
 
 /// Produce a safe display string for `PlayerSnapshot.source_url` (never exposes proxy tokens or signed query strings, B6).
@@ -1572,5 +1624,24 @@ mod tests {
         }
         // Idempotent on second pass.
         assert_eq!(redact_inline_tokens_and_passwords(&redacted), redacted);
+    }
+
+    #[test]
+    fn sanitize_and_redact_display_source_masks_plugin_proxy_tokens() {
+        let raw_url = "http://127.0.0.1:41234/v1/p/secret_plugin_tok_987654/stream.m3u8";
+        let display = redact_display_source(raw_url);
+        assert!(
+            !display.contains("secret_plugin_tok_987654"),
+            "Plugin proxy token leaked in display source: {display}"
+        );
+        assert!(display.contains("/v1/p/[REDACTED]/stream.m3u8"));
+
+        let log_line = format!("Opening {raw_url} and /v1/s/smb_tok_1234/movie.mkv");
+        let sanitized = sanitize_log_message(&log_line);
+        assert!(!sanitized.contains("secret_plugin_tok_987654"));
+        assert!(!sanitized.contains("smb_tok_1234"));
+        assert!(sanitized.contains("/v1/p/[REDACTED]/stream.m3u8"));
+        assert!(sanitized.contains("/v1/s/[REDACTED]/movie.mkv"));
+        assert_eq!(sanitize_log_message(&sanitized), sanitized);
     }
 }

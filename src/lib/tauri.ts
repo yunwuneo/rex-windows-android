@@ -34,6 +34,24 @@ import type {
   PlayerSnapshot,
   WindowStatePayload,
 } from "@/types/player";
+import type {
+  DanmuCommentsResultDto,
+  InstalledModuleDto,
+  ModuleParamValueDto,
+  ModuleParamWriteItem,
+  ModulesChangedEvent,
+  PlayerDanmuAnimeView,
+  PlayerDanmuEpisodeView,
+  RexMediaItem,
+  ScriptSourceDto,
+  SetTmdbConfigRequest,
+  SourceImportReport,
+  StreamCandidateView,
+  SubtitleCandidateView,
+  TestInvokeResultDto,
+  TmdbChangedEvent,
+  TmdbConfigDto,
+} from "@/types/rexscript";
 
 export type WindowKind = "main" | "settings" | "player";
 
@@ -494,6 +512,252 @@ export async function listenPlayerRetryRequested(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<{ generation: number }>("player://retry-requested", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 RexScript v0.0.6 IPC Commands (B9)
+// ---------------------------------------------------------------------------
+
+export async function rexscriptListModules(): Promise<InstalledModuleDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<InstalledModuleDto[]>("rexscript_list_modules");
+}
+
+export async function rexscriptListSources(): Promise<ScriptSourceDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ScriptSourceDto[]>("rexscript_list_sources");
+}
+
+export async function rexscriptImportLocal(
+  fileName: string,
+  content: string,
+): Promise<InstalledModuleDto> {
+  return invoke<InstalledModuleDto>("rexscript_import_local", {
+    request: { fileName, content },
+  });
+}
+
+export async function rexscriptImportUrl(
+  url: string,
+): Promise<InstalledModuleDto> {
+  return invoke<InstalledModuleDto>("rexscript_import_url", { url });
+}
+
+export async function rexscriptImportSource(
+  url: string,
+): Promise<SourceImportReport> {
+  return invoke<SourceImportReport>("rexscript_import_source", { url });
+}
+
+export async function rexscriptRefreshSource(
+  sourceId: string,
+): Promise<SourceImportReport> {
+  return invoke<SourceImportReport>("rexscript_refresh_source", { sourceId });
+}
+
+export async function rexscriptRemoveSource(
+  sourceId: string,
+  uninstallModules = false,
+): Promise<void> {
+  await invoke("rexscript_remove_source", {
+    request: { sourceId, uninstallModules },
+  });
+}
+
+export async function rexscriptUpdateModule(
+  installId: string,
+): Promise<InstalledModuleDto> {
+  return invoke<InstalledModuleDto>("rexscript_update_module", { installId });
+}
+
+export async function rexscriptRollbackModule(
+  installId: string,
+): Promise<InstalledModuleDto> {
+  return invoke<InstalledModuleDto>("rexscript_rollback_module", { installId });
+}
+
+export async function rexscriptSetModuleEnabled(
+  installId: string,
+  enabled: boolean,
+  expectedRev?: number,
+): Promise<InstalledModuleDto> {
+  return invoke<InstalledModuleDto>("rexscript_set_module_enabled", {
+    request: { installId, enabled, expectedRev },
+  });
+}
+
+export async function rexscriptUninstallModule(
+  installId: string,
+): Promise<void> {
+  await invoke("rexscript_uninstall_module", { installId });
+}
+
+export async function rexscriptGetModuleParams(
+  installId: string,
+): Promise<ModuleParamValueDto[]> {
+  return invoke<ModuleParamValueDto[]>("rexscript_get_module_params", {
+    installId,
+  });
+}
+
+export async function rexscriptSetModuleParams(
+  installId: string,
+  items: ModuleParamWriteItem[],
+  expectedRev?: number,
+): Promise<ModuleParamValueDto[]> {
+  return invoke<ModuleParamValueDto[]>("rexscript_set_module_params", {
+    request: { installId, items, expectedRev },
+  });
+}
+
+export async function rexscriptClearCaches(
+  includeSharedCache = false,
+): Promise<void> {
+  await invoke("rexscript_clear_caches", {
+    request: { includeSharedCache },
+  });
+}
+
+export async function rexscriptGetTmdbConfig(): Promise<TmdbConfigDto> {
+  return invoke<TmdbConfigDto>("rexscript_get_tmdb_config");
+}
+
+export async function rexscriptSetTmdbConfig(
+  request: SetTmdbConfigRequest,
+): Promise<TmdbConfigDto> {
+  return invoke<TmdbConfigDto>("rexscript_set_tmdb_config", { request });
+}
+
+export async function rexscriptTestInvoke(
+  installId: string,
+  functionName: string,
+  params: Record<string, string> = {},
+): Promise<TestInvokeResultDto> {
+  return invoke<TestInvokeResultDto>("rexscript_test_invoke", {
+    request: { installId, functionName, params },
+  });
+}
+
+export async function rexscriptList(
+  installId: string,
+  moduleId: string,
+  params: Record<string, string> = {},
+  locale?: string,
+): Promise<RexMediaItem[]> {
+  return invoke<RexMediaItem[]>("rexscript_list", {
+    request: { installId, moduleId, params, locale },
+  });
+}
+
+export async function rexscriptSearch(
+  installId: string,
+  keyword: string,
+  params: Record<string, string> = {},
+  locale?: string,
+): Promise<RexMediaItem[]> {
+  return invoke<RexMediaItem[]>("rexscript_search", {
+    request: { installId, keyword, params, locale },
+  });
+}
+
+export async function rexscriptDetail(
+  installId: string,
+  args:
+    | { abi: "link"; link: string }
+    | { abi: "parameters"; params: Record<string, string> },
+  locale?: string,
+): Promise<RexMediaItem> {
+  return invoke<RexMediaItem>("rexscript_detail", {
+    request: { installId, args, locale },
+  });
+}
+
+export async function rexscriptResolveStream(
+  installId: string,
+  params: Record<string, string> = {},
+  locale?: string,
+): Promise<StreamCandidateView[]> {
+  return invoke<StreamCandidateView[]>("rexscript_resolve_stream", {
+    request: { installId, params, locale },
+  });
+}
+
+export async function playbackStartModule(
+  candidateId: string,
+  title?: string,
+  startTicks?: string,
+): Promise<StartPlaybackResponse> {
+  return invoke<StartPlaybackResponse>("playback_start_module", {
+    request: { candidateId, title, startTicks },
+  });
+}
+
+export async function rexscriptSearchDanmu(
+  installId: string,
+  expectedGeneration: number,
+  keywordOverride?: string,
+): Promise<PlayerDanmuAnimeView[]> {
+  return invoke<PlayerDanmuAnimeView[]>("rexscript_search_danmu", {
+    request: { installId, expectedGeneration, keywordOverride },
+  });
+}
+
+export async function rexscriptGetDanmuDetail(
+  installId: string,
+  expectedGeneration: number,
+  animeRef: string,
+): Promise<PlayerDanmuEpisodeView[]> {
+  return invoke<PlayerDanmuEpisodeView[]>("rexscript_get_danmu_detail", {
+    request: { installId, expectedGeneration, animeRef },
+  });
+}
+
+export async function rexscriptGetDanmuComments(
+  installId: string,
+  expectedGeneration: number,
+  episodeRef?: string,
+): Promise<DanmuCommentsResultDto | null> {
+  return invoke<DanmuCommentsResultDto | null>("rexscript_get_danmu_comments", {
+    request: { installId, expectedGeneration, episodeRef },
+  });
+}
+
+export async function rexscriptListSubtitles(
+  installId: string,
+  expectedGeneration: number,
+  languageHint?: string,
+): Promise<SubtitleCandidateView[]> {
+  return invoke<SubtitleCandidateView[]>("rexscript_list_subtitles", {
+    request: { installId, expectedGeneration, languageHint },
+  });
+}
+
+export async function rexscriptApplySubtitle(
+  candidateId: string,
+  expectedGeneration: number,
+  languageHint?: string,
+): Promise<{ displayName: string; language?: string; generation: number }> {
+  return invoke("rexscript_apply_subtitle", {
+    request: { candidateId, expectedGeneration, languageHint },
+  });
+}
+
+export async function listenRexScriptModulesChanged(
+  handler: (event: ModulesChangedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<ModulesChangedEvent>("rexscript://modules-changed", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+export async function listenRexScriptTmdbChanged(
+  handler: (event: TmdbChangedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<TmdbChangedEvent>("rexscript://tmdb-changed", (ev) =>
     handler(ev.payload),
   );
 }

@@ -1,0 +1,24 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings",
+  "description": "Settings-only RexScript module management, parameter secrets, and TMDB bridge configuration",
+  "windows": ["settings"],
+  "permissions": [
+    "allow-rexscript-list-sources",
+    "allow-rexscript-import-local",
+    "allow-rexscript-import-url",
+    "allow-rexscript-import-source",
+    "allow-rexscript-refresh-source",
+    "allow-rexscript-remove-source",
+    "allow-rexscript-update-module",
+    "allow-rexscript-rollback-module",
+    "allow-rexscript-set-module-enabled",
+    "allow-rexscript-uninstall-module",
+    "allow-rexscript-get-module-params",
+    "allow-rexscript-set-module-params",
+    "allow-rexscript-clear-caches",
+    "allow-rexscript-get-tmdb-config",
+    "allow-rexscript-set-tmdb-config",
+    "allow-rexscript-test-invoke"
+  ]
+}

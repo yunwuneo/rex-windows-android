@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rexscript-resolve-stream"
+description = "Enables the rexscript_resolve_stream command without any pre-configured scope."
+commands.allow = ["rexscript_resolve_stream"]
+
+[[permission]]
+identifier = "deny-rexscript-resolve-stream"
+description = "Denies the rexscript_resolve_stream command without any pre-configured scope."
+commands.deny = ["rexscript_resolve_stream"]

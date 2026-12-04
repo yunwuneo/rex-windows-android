@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rexscript-set-module-params"
+description = "Enables the rexscript_set_module_params command without any pre-configured scope."
+commands.allow = ["rexscript_set_module_params"]
+
+[[permission]]
+identifier = "deny-rexscript-set-module-params"
+description = "Denies the rexscript_set_module_params command without any pre-configured scope."
+commands.deny = ["rexscript_set_module_params"]

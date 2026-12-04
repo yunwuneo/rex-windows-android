@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rexscript-apply-subtitle"
+description = "Enables the rexscript_apply_subtitle command without any pre-configured scope."
+commands.allow = ["rexscript_apply_subtitle"]
+
+[[permission]]
+identifier = "deny-rexscript-apply-subtitle"
+description = "Denies the rexscript_apply_subtitle command without any pre-configured scope."
+commands.deny = ["rexscript_apply_subtitle"]
