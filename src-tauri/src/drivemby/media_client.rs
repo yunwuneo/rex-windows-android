@@ -315,6 +315,14 @@ struct AuthRequestBody<'a> {
     pw: &'a str,
 }
 
+struct AuthedRequest<'a> {
+    method: Method,
+    path: &'a str,
+    query: &'a [(String, String)],
+    json_body: Option<&'a serde_json::Value>,
+    timeout: Option<Duration>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PlaybackReportPayload {
@@ -417,6 +425,40 @@ impl DrivembySession {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub fn server_domains(&self) -> Vec<String> {
+        let mut domains = vec![self.primary_url.clone()];
+        domains.extend(
+            self.backup_urls
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .cloned(),
+        );
+        domains
+    }
+
+    /// Resolve a configured line for one playback request without mutating the
+    /// shared session's current domain before the replacement can play.
+    pub fn select_domain_index(&self, index: usize) -> AppResult<Url> {
+        let domains = self.server_domains();
+        let domain = domains.get(index).ok_or_else(|| {
+            AppError::non_retryable(
+                "auth.forbiddenTarget",
+                "The server line does not belong to this catalog",
+            )
+        })?;
+        let url = Url::parse(domain)
+            .map_err(|_| AppError::invalid_arg("Invalid configured server line"))?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.host_str().is_none()
+            || !(url.scheme() == "https" || self.allow_http && url.scheme() == "http")
+        {
+            return Err(AppError::invalid_arg("Invalid configured server line"));
+        }
+        Ok(url)
     }
 
     pub fn user_id(&self) -> String {
@@ -698,6 +740,24 @@ impl DrivembySession {
         json_body: Option<&serde_json::Value>,
         timeout_override: Option<Duration>,
     ) -> AppResult<Response> {
+        self.send_authed_on_base(
+            AuthedRequest {
+                method,
+                path,
+                query,
+                json_body,
+                timeout: timeout_override,
+            },
+            None,
+        )
+        .await
+    }
+
+    async fn send_authed_on_base(
+        &self,
+        request: AuthedRequest<'_>,
+        base: Option<&str>,
+    ) -> AppResult<Response> {
         match self.auth_state() {
             SessionAuthState::PasswordInvalid => {
                 return Err(AppError::non_retryable(
@@ -732,14 +792,7 @@ impl DrivembySession {
             }
 
             let resp = self
-                .send_with_failover(
-                    method.clone(),
-                    path,
-                    query,
-                    json_body,
-                    token.as_str(),
-                    timeout_override,
-                )
+                .send_with_failover(&request, base, token.as_str())
                 .await?;
 
             let status = resp.status();
@@ -779,47 +832,51 @@ impl DrivembySession {
 
     async fn send_with_failover(
         &self,
-        method: Method,
-        path: &str,
-        query: &[(String, String)],
-        json_body: Option<&serde_json::Value>,
+        request: &AuthedRequest<'_>,
+        explicit_base: Option<&str>,
         token: &str,
-        timeout_override: Option<Duration>,
     ) -> AppResult<Response> {
-        let active = self.active_base_url();
-        let backups = self
-            .backup_urls
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
-        let mut candidates = vec![active.clone()];
-        if self.primary_url != active {
-            candidates.push(self.primary_url.clone());
-        }
-        for b in backups {
-            if !candidates.contains(&b) {
-                candidates.push(b);
+        let candidates = if let Some(base) = explicit_base {
+            vec![base.to_owned()]
+        } else {
+            let active = self.active_base_url();
+            let mut candidates = vec![active.clone()];
+            if self.primary_url != active {
+                candidates.push(self.primary_url.clone());
             }
-        }
+            for backup in self
+                .backup_urls
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+            {
+                if !candidates.contains(backup) {
+                    candidates.push(backup.clone());
+                }
+            }
+            candidates
+        };
 
         let headers = self.build_auth_headers(Some(token))?;
         let mut last_err: Option<AppError> = None;
 
         for (idx, base) in candidates.iter().enumerate() {
-            let raw_url = format!("{base}{path}");
-            let full_url = if query.is_empty() {
+            let raw_url = format!("{base}{}", request.path);
+            let full_url = if request.query.is_empty() {
                 raw_url
             } else {
-                Url::parse_with_params(&raw_url, query)
+                Url::parse_with_params(&raw_url, request.query)
                     .map(|u| u.to_string())
                     .map_err(|e| AppError::invalid_arg(format!("Invalid request URL: {e}")))?
             };
-            let mut req = self.api_client.request(method.clone(), &full_url).headers(headers.clone());
-            if let Some(body) = json_body {
+            let mut req = self
+                .api_client
+                .request(request.method.clone(), &full_url)
+                .headers(headers.clone());
+            if let Some(body) = request.json_body {
                 req = req.header(CONTENT_TYPE, "application/json").json(body);
             }
-            if let Some(t) = timeout_override {
+            if let Some(t) = request.timeout {
                 req = req.timeout(t);
             }
 
@@ -848,8 +905,10 @@ impl DrivembySession {
 
                     // Persist failover switch if we succeeded on a different domain.
                     if idx > 0 && !is_gateway_fail {
-                        *self.active_base_url.write().unwrap_or_else(|p| p.into_inner()) =
-                            base.clone();
+                        *self
+                            .active_base_url
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner()) = base.clone();
                         let _ = self
                             .db
                             .update_catalog_latest_url(self.catalog_id.clone(), base.clone(), None)
@@ -863,6 +922,12 @@ impl DrivembySession {
                     return Ok(resp);
                 }
                 Err(err) => {
+                    if explicit_base.is_some() {
+                        return Err(AppError::retryable(
+                            "drivemby.networkError",
+                            "The selected server line is unavailable",
+                        ));
+                    }
                     warn!(
                         catalog_id = %self.catalog_id,
                         base = %base,
@@ -1948,6 +2013,17 @@ impl DrivembySession {
         item_id: &str,
         media_source_id: Option<&str>,
     ) -> AppResult<PlaybackInfoResponseWire> {
+        self.get_playback_info_on_line(item_id, media_source_id, None)
+            .await
+            .map(|(wire, _)| wire)
+    }
+
+    pub async fn get_playback_info_on_line(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+        line_index: Option<usize>,
+    ) -> AppResult<(PlaybackInfoResponseWire, Url)> {
         let uid = self.require_user_id()?;
         validate_emby_path_segment("item_id", item_id)?;
         let mut body = serde_json::json!({
@@ -1957,15 +2033,36 @@ impl DrivembySession {
         if let Some(msid) = media_source_id.filter(|s| !s.is_empty()) {
             body["MediaSourceId"] = serde_json::Value::String(msid.to_string());
         }
-        let resp = self
-            .send_authed(
-                Method::POST,
-                &format!("/Items/{item_id}/PlaybackInfo"),
-                &[],
-                Some(&body),
-                Some(PLAYBACK_INFO_TIMEOUT),
-            )
-            .await?;
+        let path = format!("/Items/{item_id}/PlaybackInfo");
+        let (resp, base) = if let Some(index) = line_index {
+            let base = self.select_domain_index(index)?;
+            let resp = self
+                .send_authed_on_base(
+                    AuthedRequest {
+                        method: Method::POST,
+                        path: &path,
+                        query: &[],
+                        json_body: Some(&body),
+                        timeout: Some(PLAYBACK_INFO_TIMEOUT),
+                    },
+                    Some(base.as_str().trim_end_matches('/')),
+                )
+                .await?;
+            (resp, base)
+        } else {
+            let resp = self
+                .send_authed(
+                    Method::POST,
+                    &path,
+                    &[],
+                    Some(&body),
+                    Some(PLAYBACK_INFO_TIMEOUT),
+                )
+                .await?;
+            let base = Url::parse(&self.active_base_url())
+                .map_err(|_| AppError::internal("Invalid catalog domain"))?;
+            (resp, base)
+        };
         let wire: PlaybackInfoResponseWire =
             Self::parse_json_response(resp, "PlaybackInfo").await?;
         if let Some(ref err_code) = wire.error_code {
@@ -1978,7 +2075,7 @@ impl DrivembySession {
                 ));
             }
         }
-        Ok(wire)
+        Ok((wire, base))
     }
 
     pub async fn report_playing(&self, payload: &PlaybackReportPayload) -> AppResult<()> {
@@ -2093,11 +2190,25 @@ impl DrivembySession {
             query.push(("tag".into(), t.to_string()));
         }
         let path = format!("/Items/{item_id}/Images/{image_type}/{index}");
+        let (bytes, content_type) = self.fetch_raster(&path, &query).await?;
+        let content_type = if image_type == "Chapter" {
+            validate_external_image(&content_type, &bytes)?
+        } else {
+            content_type
+        };
+        Ok((bytes, content_type))
+    }
+
+    async fn fetch_raster(
+        &self,
+        path: &str,
+        query: &[(String, String)],
+    ) -> AppResult<(Vec<u8>, String)> {
         let resp = self
-            .send_authed(Method::GET, &path, &query, None, None)
+            .send_authed(Method::GET, path, query, None, None)
             .await?;
 
-        let final_resp = if resp.status().is_redirection() {
+        let mut final_resp = if resp.status().is_redirection() {
             let location = resp
                 .headers()
                 .get(LOCATION)
@@ -2167,18 +2278,20 @@ impl DrivembySession {
             .map(ToString::to_string)
             .unwrap_or_else(|| "image/jpeg".to_string());
 
-        let bytes = final_resp
-            .bytes()
-            .await
-            .map_err(|e| AppError::retryable("drivemby.imageReadError", e.to_string()))?;
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return Err(AppError::non_retryable(
-                "drivemby.imageTooLarge",
-                "Image exceeds 16 MiB maximum size",
-            ));
+        let mut bytes = Vec::new();
+        while let Some(chunk) = final_resp.chunk().await.map_err(|_| {
+            AppError::retryable("drivemby.imageReadError", "Could not read image data")
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return Err(AppError::non_retryable(
+                    "drivemby.imageTooLarge",
+                    "Image exceeds 16 MiB maximum size",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
         }
 
-        Ok((bytes.to_vec(), content_type))
+        Ok((bytes, content_type))
     }
 }
 
@@ -2271,6 +2384,62 @@ impl ImageProxyService {
         index: u32,
         tag: Option<&str>,
     ) -> AppResult<(Vec<u8>, String)> {
+        self.get_or_fetch_image(
+            session,
+            item_id,
+            image_type,
+            index,
+            tag,
+            session.fetch_image_bytes(item_id, image_type, index, tag),
+        )
+        .await
+    }
+
+    pub async fn get_or_fetch_trickplay(
+        &self,
+        session: &DrivembySession,
+        item_id: &str,
+        width: u32,
+        tile_index: u32,
+        media_source_id: Option<&str>,
+    ) -> AppResult<(Vec<u8>, String)> {
+        validate_emby_path_segment("item_id", item_id)?;
+        if !(64..=1920).contains(&width) || tile_index > 10_000 {
+            return Err(AppError::invalid_arg(
+                "Invalid Trickplay dimensions or tile index",
+            ));
+        }
+        let query = if let Some(id) = media_source_id {
+            validate_emby_path_segment("media_source_id", id)?;
+            vec![("MediaSourceId".into(), id.to_string())]
+        } else {
+            Vec::new()
+        };
+        let path = format!("/Videos/{item_id}/Trickplay/{width}/{tile_index}.jpg");
+        self.get_or_fetch_image(
+            session,
+            item_id,
+            &format!("Trickplay-{width}"),
+            tile_index,
+            media_source_id,
+            async {
+                let (bytes, content_type) = session.fetch_raster(&path, &query).await?;
+                let content_type = validate_external_image(&content_type, &bytes)?;
+                Ok((bytes, content_type))
+            },
+        )
+        .await
+    }
+
+    async fn get_or_fetch_image(
+        &self,
+        session: &DrivembySession,
+        item_id: &str,
+        image_type: &str,
+        index: u32,
+        tag: Option<&str>,
+        fetch: impl std::future::Future<Output = AppResult<(Vec<u8>, String)>>,
+    ) -> AppResult<(Vec<u8>, String)> {
         let key = Self::compute_cache_key(session.catalog_id(), item_id, image_type, index, tag);
         let now = now_unix_ms();
 
@@ -2322,9 +2491,7 @@ impl ImageProxyService {
         }
 
         // 2. Fetch remotely (same-origin token + anonymous CDN redirect).
-        let (bytes, content_type) = session
-            .fetch_image_bytes(item_id, image_type, index, tag)
-            .await?;
+        let (bytes, content_type) = fetch.await?;
 
         // 3. Persist to disk and `cache.db`.
         let sub_dir = &key[..2];
@@ -2333,11 +2500,12 @@ impl ImageProxyService {
         let full_path = self.cache_dir.join(&rel_path);
         let _ = tokio::fs::create_dir_all(&full_dir).await;
         if tokio::fs::write(&full_path, &bytes).await.is_ok() {
-            let expires_at = if tag.is_some_and(|t| !t.is_empty()) {
-                None
-            } else {
-                Some(now + UNTAGGED_IMAGE_TTL_MS)
-            };
+            let expires_at =
+                if !image_type.starts_with("Trickplay-") && tag.is_some_and(|t| !t.is_empty()) {
+                    None
+                } else {
+                    Some(now + UNTAGGED_IMAGE_TTL_MS)
+                };
             let cid = session.catalog_id().to_string();
             let iid = item_id.to_string();
             let itype = image_type.to_string();
@@ -2560,7 +2728,7 @@ pub fn parse_rex_img_uri(raw: &str) -> AppResult<(String, String, String, u32, O
     validate_emby_path_segment("item_id", &item_id)?;
     if !matches!(
         image_type.as_str(),
-        "Primary" | "Backdrop" | "Logo" | "Thumb" | "Banner"
+        "Primary" | "Backdrop" | "Logo" | "Thumb" | "Banner" | "Chapter"
     ) {
         return Err(AppError::invalid_arg("Unsupported image type"));
     }
@@ -2768,6 +2936,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn selected_playback_line_relogs_once_and_retries_on_the_same_line() {
+        let logins = Arc::new(AtomicUsize::new(0));
+        let playback_requests = Arc::new(AtomicUsize::new(0));
+        let server_logins = logins.clone();
+        let server_requests = playback_requests.clone();
+        let (port, server) = start_mock_http(move |request| {
+            let logins = server_logins.clone();
+            let requests = server_requests.clone();
+            async move {
+                let (status, body) = match request.uri().path() {
+                    "/emby/Users/AuthenticateByName" => {
+                        logins.fetch_add(1, Ordering::SeqCst);
+                        (
+                            200,
+                            r#"{"User":{"Id":"u1"},"AccessToken":"fresh","ServerId":"server"}"#,
+                        )
+                    }
+                    "/backup/emby/Items/item/PlaybackInfo" => {
+                        let attempt = requests.fetch_add(1, Ordering::SeqCst);
+                        match request
+                            .headers()
+                            .get("x-emby-token")
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            Some("expired") if attempt == 0 => (401, ""),
+                            Some("fresh") if attempt == 1 => (
+                                200,
+                                r#"{"MediaSources":[],"PlaySessionId":"backup-session"}"#,
+                            ),
+                            _ => (500, ""),
+                        }
+                    }
+                    _ => (404, ""),
+                };
+                http::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(Full::new(bytes::Bytes::from_static(body.as_bytes())))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let secrets =
+            SecretStore::new_with_test_prefix(db.clone(), format!("RexWindowsTest-Line-{id}/v1/"));
+        let pw_ref = secrets
+            .put(
+                SecretKind::DrivembyPassword,
+                &id,
+                Zeroizing::new("test-password".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+        let tok_ref = secrets
+            .put(
+                SecretKind::DrivembyToken,
+                &id,
+                Zeroizing::new("expired".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+        let primary = format!("http://127.0.0.1:{port}/emby");
+        let backup = format!("http://127.0.0.1:{port}/backup/emby");
+        let row = CatalogRow {
+            id,
+            kind: "drivemby".into(),
+            name: "Test".into(),
+            server_url: primary.clone(),
+            latest_server_url: primary.clone(),
+            backup_urls: vec![backup.clone()],
+            allow_http: true,
+            user_name: "alice@example.com".into(),
+            user_id: "u1".into(),
+            server_id: "server".into(),
+            device_id: "device".into(),
+            password_ref: Some(pw_ref.clone()),
+            token_ref: Some(tok_ref.clone()),
+            auth_state: "ok".into(),
+            prefer_original_strm: false,
+            rev: 1,
+            created_at: now_unix_ms(),
+            modified_at: now_unix_ms(),
+            deleted_at: None,
+        };
+        db.insert_catalog(row.clone()).await.unwrap();
+        let (api, _, anon) = build_http_clients().unwrap();
+        let session =
+            DrivembySession::from_catalog(&row, api, anon, db.clone(), secrets.clone(), None).await;
+
+        let (info, used_base) = session
+            .get_playback_info_on_line("item", None, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(info.play_session_id.as_deref(), Some("backup-session"));
+        assert_eq!(used_base.as_str(), backup);
+        assert_eq!(session.active_base_url(), primary);
+        assert_eq!(logins.load(Ordering::SeqCst), 1);
+        assert_eq!(playback_requests.load(Ordering::SeqCst), 2);
+
+        let _ = secrets.delete(&pw_ref).await;
+        let _ = secrets.delete(&tok_ref).await;
+        server.abort();
+        db.close().await;
+    }
+
+    #[tokio::test]
     async fn cross_origin_image_redirect_never_leaks_emby_token() {
         let leaked_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let leaked_srv = leaked_token.clone();
@@ -2784,18 +3063,30 @@ mod tests {
                 {
                     leaked.store(true, Ordering::SeqCst);
                 }
+                let (content_type, data): (&str, &[u8]) =
+                    if req.uri().path().ends_with("poster.svg") {
+                        ("image/svg+xml", b"<svg />")
+                    } else {
+                        ("image/png", b"\x89PNG\r\n\x1a\n")
+                    };
                 http::Response::builder()
                     .status(200)
-                    .header("content-type", "image/png")
-                    .body(Full::new(bytes::Bytes::from_static(b"\x89PNG\r\n\x1a\n")))
+                    .header("content-type", content_type)
+                    .body(Full::new(bytes::Bytes::from_static(data)))
                     .unwrap()
             }
         })
         .await;
 
         // First origin: Emby server returning 302 to CDN origin.
-        let (api_port, api_srv) = start_mock_http(move |_req| async move {
-            let loc = format!("http://127.0.0.1:{cdn_port}/poster.png");
+        let (api_port, api_srv) = start_mock_http(move |req| async move {
+            assert!(req.headers().contains_key("x-emby-token"));
+            let filename = if req.uri().path().ends_with("/Chapter/9") {
+                "poster.svg"
+            } else {
+                "poster.png"
+            };
+            let loc = format!("http://127.0.0.1:{cdn_port}/{filename}");
             http::Response::builder()
                 .status(302)
                 .header("location", loc)
@@ -2863,13 +3154,52 @@ mod tests {
             "X-Emby-Token / X-Emby-Authorization leaked across origins on 302 redirect!"
         );
         assert_eq!(cdn_requests.load(Ordering::SeqCst), 1);
+        assert!(session.select_domain_index(0).is_ok());
+        assert_eq!(
+            session.select_domain_index(1).unwrap_err().code,
+            "auth.forbiddenTarget"
+        );
+        assert_eq!(
+            proxy
+                .get_or_fetch(&session, &item, "Chapter", 0, Some("ch"))
+                .await
+                .unwrap()
+                .1,
+            "image/png"
+        );
+        assert_eq!(
+            proxy
+                .get_or_fetch_trickplay(&session, &item, 320, 1, Some("ms"))
+                .await
+                .unwrap()
+                .1,
+            "image/png"
+        );
+        assert_eq!(
+            proxy
+                .get_or_fetch(&session, &item, "Chapter", 9, Some("bad"))
+                .await
+                .unwrap_err()
+                .code,
+            "drivemby.imageBlockedType"
+        );
+        assert!(!leaked_token.load(Ordering::SeqCst));
+        assert_eq!(cdn_requests.load(Ordering::SeqCst), 4);
         cdn_srv.abort();
         api_srv.abort();
         let cached = proxy.get_or_fetch(&session, &item, &image_type, index, tag.as_deref())
             .await
             .unwrap();
         assert_eq!(cached, (bytes, ct));
-        assert_eq!(cdn_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            proxy
+                .get_or_fetch_trickplay(&session, &item, 320, 1, Some("ms"))
+                .await
+                .unwrap()
+                .1,
+            "image/png"
+        );
+        assert_eq!(cdn_requests.load(Ordering::SeqCst), 4);
 
         let _ = secrets.delete(&tok_ref).await;
         db.close().await;

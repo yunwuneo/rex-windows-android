@@ -35,6 +35,7 @@
     "allow-drivemby-get-person-detail",
     "allow-drivemby-get-person-items",
     "allow-drivemby-get-upcoming",
-    "allow-drivemby-get-genres"
+    "allow-drivemby-get-genres",
+    "allow-player-get-session-context"
   ]
 }

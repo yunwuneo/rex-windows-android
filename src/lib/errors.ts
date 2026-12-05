@@ -165,6 +165,10 @@ export function getLocalizedErrorMessage(
     case "playback.noMediaSources":
     case "playback.unsupportedSource":
       return err.message || e.playbackFailed;
+    case "player.dualImageSubConflict":
+      return dictionaries[locale].player.subtitles.dualBitmapWarning;
+    case "player.secondaryImageSubUnsupported":
+      return dictionaries[locale].player.labels.secondaryImage;
     case "settings.unknownKey":
       return e4.settingsUnknownKey;
     case "settings.shortcutReserved":

@@ -27,6 +27,7 @@ export interface SelectProps<T extends string = string> {
   placeholder?: string;
   disabled?: boolean;
   ariaLabel?: string;
+  ariaDescribedBy?: string;
   className?: string;
   popoverMinWidth?: number;
   "data-testid"?: string;
@@ -44,6 +45,7 @@ export function Select<T extends string = string>({
   placeholder,
   disabled = false,
   ariaLabel,
+  ariaDescribedBy,
   className = "",
   popoverMinWidth,
   "data-testid": testId,
@@ -261,6 +263,7 @@ export function Select<T extends string = string>({
             : undefined
         }
         aria-label={ariaLabel}
+        aria-describedby={ariaDescribedBy}
         disabled={disabled}
         data-testid={testId}
         onClick={() => (open ? closeMenu(false) : openMenu())}

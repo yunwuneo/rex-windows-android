@@ -33,6 +33,17 @@ use crate::storage::db::{map_sqlite_err, Db};
 use crate::storage::is_smb_direct_unc_fallback_enabled;
 use crate::storage::secrets::SecretStore;
 
+pub mod segments;
+pub mod session;
+
+use self::session::{
+    display_metadata, file_key, hash_prefix, server_lines, source_dto, LastAuthorizedPlayback,
+    PlaybackSessionContext, StartOptions,
+};
+use super::{tuning, LoadReason};
+use crate::drivemby::models::MediaSourceDto;
+use crate::storage::playback::TrackSelectionKey;
+
 const SERVER_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const LOCAL_PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
 const PAUSE_PING_INTERVAL: Duration = Duration::from_secs(60);
@@ -50,7 +61,7 @@ pub struct SessionEndedEvent {
     pub reason: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartItemRequest {
     pub catalog_id: String,
@@ -60,7 +71,7 @@ pub struct StartItemRequest {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenLocalRequest {
     pub path: String,
@@ -75,6 +86,14 @@ pub struct ActiveMediaContext {
     pub catalog_id: Option<String>,
     pub item_id: Option<String>,
     pub runtime_secs: Option<i64>,
+    pub tmdb_id: Option<String>,
+    pub item_type: Option<&'static str>,
+    pub series_name: Option<String>,
+    pub episode_name: Option<String>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub premiere_date: Option<String>,
+    pub cancel: tokio_util::sync::CancellationToken,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +144,7 @@ struct CoordinatorInner {
     sync_worker: SyncOutboxWorker,
     app_handle: Option<AppHandle>,
     sessions_by_gen: Mutex<HashMap<u64, ActivePlaybackSession>>,
+    context: Mutex<Option<PlaybackSessionContext>>,
     shutdown_ended_waiter: Mutex<Option<oneshot::Sender<()>>>,
     #[cfg(test)]
     session_ended_hook: Mutex<Option<mpsc::UnboundedSender<SessionEndedEvent>>>,
@@ -155,6 +175,7 @@ impl PlaybackCoordinator {
                 sync_worker,
                 app_handle: Some(app_handle),
                 sessions_by_gen: Mutex::new(HashMap::new()),
+                context: Mutex::new(None),
                 shutdown_ended_waiter: Mutex::new(None),
                 #[cfg(test)]
                 session_ended_hook: Mutex::new(None),
@@ -171,38 +192,56 @@ impl PlaybackCoordinator {
 
     /// Start playback of a Drivemby item entirely orchestrated in Rust (B1).
     pub async fn start_item(&self, req: StartItemRequest) -> AppResult<StartPlaybackResponse> {
-        self.start_item_internal(req, false, None).await
+        self.start_item_internal(req, StartOptions::default()).await
     }
 
     async fn start_item_internal(
         &self,
         req: StartItemRequest,
-        is_signed_retry: bool,
-        reuse_play_session_id: Option<String>,
+        mut options: StartOptions,
     ) -> AppResult<StartPlaybackResponse> {
         let session = self.inner.registry.require_session(&req.catalog_id).await?;
-        let playback_info = session
-            .get_playback_info(&req.item_id, req.media_source_id.as_deref())
-            .await?;
-
-        let selected_source = if let Some(ref wanted_id) = req.media_source_id {
-            playback_info
+        let prefetched = options.prefetched.take();
+        let (epoch, token) = session.current_token();
+        let warmed = prefetched
+            .as_ref()
+            .filter(|prefetch| {
+                prefetch.line == options.line
+                    && prefetch.token_epoch == epoch
+                    && !token.is_empty()
+                    && prefetch
+                        .server
+                        .upgrade()
+                        .is_some_and(|server| Arc::ptr_eq(&server, &session))
+            })
+            .and_then(|prefetch| prefetch.playback.clone());
+        drop(token);
+        let (playback_info, trusted_base) = match warmed {
+            Some(playback) => playback,
+            None => {
+                session
+                    .get_playback_info_on_line(
+                        &req.item_id,
+                        req.media_source_id.as_deref(),
+                        options.line,
+                    )
+                    .await?
+            }
+        };
+        let selected_source = match req.media_source_id.as_deref() {
+            Some(id) => playback_info
                 .media_sources
                 .iter()
-                .find(|s| s.id == *wanted_id)
-                .or_else(|| playback_info.media_sources.first())
-        } else {
-            playback_info.media_sources.first()
+                .find(|source| source.id == id),
+            None => playback_info.media_sources.first(),
         }
         .ok_or_else(|| {
             AppError::non_retryable(
                 "playback.noMediaSources",
-                "Drivemby PlaybackInfo returned no playable MediaSources",
+                "The requested playable media source is unavailable",
             )
         })?;
 
-        let trusted_base = Url::parse(&session.active_base_url())
-            .map_err(|e| AppError::internal(format!("Invalid active catalog base URL: {e}")))?;
         let (_, token) = session.current_token();
         let classified = classify_media_source(
             selected_source,
@@ -216,7 +255,9 @@ impl PlaybackCoordinator {
         );
 
         let session_uuid = Uuid::new_v4().to_string();
-        let play_session_id = reuse_play_session_id
+        let play_session_id = options
+            .reuse_play_session_id
+            .take()
             .or(playback_info.play_session_id)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
@@ -368,10 +409,17 @@ impl PlaybackCoordinator {
             }
         };
 
-        // Determine starting ticks (explicit arg or local resume projection).
-        let start_ticks = match req.start_ticks {
-            Some(t) => t.raw().max(0),
-            None => self
+        // Resolve the resume position after network and SMB preparation.
+        let start_ticks = match (options.reason, options.expected_gen, req.start_ticks) {
+            (LoadReason::SourceSwitch, Some(gen), Some(prior)) => self
+                .snapshot(gen)
+                .await
+                .ok()
+                .filter(|s| s.position > 0.0)
+                .map(|s| Ticks::from_secs_f64(s.position).raw())
+                .unwrap_or(prior.raw()),
+            (_, _, Some(ticks)) => ticks.raw().max(0),
+            _ => self
                 .inner
                 .db
                 .get_user_media_state(&req.catalog_id, &req.item_id)
@@ -381,17 +429,26 @@ impl PlaybackCoordinator {
                 .map(|s| s.position_ticks.max(0))
                 .unwrap_or(0),
         };
-        let start_secs = if start_ticks > 0 {
-            Some(Ticks(start_ticks).as_secs_f64())
-        } else {
-            None
-        };
+        if let Some(fallback) = &mut options.fallback {
+            fallback.request.start_ticks = Some(Ticks(start_ticks));
+        }
+        let start_secs = (start_ticks > 0).then(|| Ticks(start_ticks).as_secs_f64());
+        let remembered = self
+            .inner
+            .db
+            .get_track_selection(TrackSelectionKey {
+                catalog_id: req.catalog_id.clone(),
+                item_id: req.item_id.clone(),
+                media_source_id: media_source_id.clone(),
+            })
+            .await
+            .unwrap_or_default();
 
         let resolved_title = req
             .title
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| selected_source.name.clone());
+            .or_else(|| display_metadata(selected_source.name.clone()));
 
         // The actor can emit FileLoaded or Ended before its load reply is
         // handled here. Keep lifecycle handling behind session registration.
@@ -413,6 +470,11 @@ impl PlaybackCoordinator {
                 headers,
                 start_secs,
                 sub_files,
+                tuning::LoadOptions {
+                    reason: options.reason,
+                    tracks: remembered,
+                    expected_gen: options.expected_gen,
+                },
             )
             .await;
 
@@ -431,6 +493,51 @@ impl PlaybackCoordinator {
         let gen = snapshot.generation;
         self.inner.proxy.bind_generation(&session_uuid, gen);
 
+        let lines = server_lines(&session, &trusted_base);
+        let line = lines
+            .iter()
+            .find(|line| line.is_active)
+            .map(|line| line.index);
+        let media_key = format!("drivemby:{}:item:{}", req.catalog_id, req.item_id);
+        let target = LastAuthorizedPlayback::Drivemby {
+            request: StartItemRequest {
+                media_source_id: Some(media_source_id.clone()),
+                start_ticks: Some(Ticks(start_ticks)),
+                title: resolved_title.clone(),
+                ..req.clone()
+            },
+            line,
+        };
+        let mut context =
+            PlaybackSessionContext::new(&snapshot, "drivemby", media_key, &transport, target);
+        context.dto.catalog_id = Some(req.catalog_id.clone());
+        context.dto.item_id = Some(req.item_id.clone());
+        context.dto.current_media_source_id = Some(media_source_id.clone());
+        context.dto.media_sources = playback_info
+            .media_sources
+            .into_iter()
+            .filter(|source| {
+                crate::drivemby::media_client::validate_emby_path_segment(
+                    "media_source_id",
+                    &source.id,
+                )
+                .is_ok()
+            })
+            .map(|source| {
+                source_dto(
+                    MediaSourceDto::from(source),
+                    &media_source_id,
+                    options.failed_source.as_deref(),
+                )
+            })
+            .collect();
+        context.dto.server_lines = lines;
+        context.fallback = options.fallback;
+        context.failed_source = options.failed_source;
+        context.fallback_notice = options.fallback_notice;
+        let cancel = context.cancel.clone();
+        let item_id = req.item_id.clone();
+
         let now_inst = Instant::now();
         let active = ActivePlaybackSession {
             session_uuid: session_uuid.clone(),
@@ -440,7 +547,8 @@ impl PlaybackCoordinator {
             play_session_id: Some(play_session_id.clone()),
             title: resolved_title,
             is_drivemby_http,
-            retried_signed_url: is_signed_retry,
+            retried_signed_url: options.reason == LoadReason::Relink
+                || options.reason == LoadReason::SourceSwitch,
             started_at: now_unix_ms(),
             start_ticks,
             last_pos_ticks: start_ticks,
@@ -454,6 +562,15 @@ impl PlaybackCoordinator {
             pending_seek_since: None,
         };
         sessions.insert(gen, active);
+        self.install_context(context).await;
+        drop(sessions);
+        tauri::async_runtime::spawn(self.clone().hydrate(
+            gen,
+            session,
+            item_id,
+            cancel,
+            prefetched.map(|prefetch| prefetch.item.clone()),
+        ));
 
         Ok(StartPlaybackResponse {
             session_uuid,
@@ -467,7 +584,20 @@ impl PlaybackCoordinator {
 
     /// Open a user-selected local disk file (and in `debug_assertions` builds, optional remote HTTP(S) test URL) (H2).
     pub async fn open_local(&self, req: OpenLocalRequest) -> AppResult<StartPlaybackResponse> {
+        self.open_local_inner(req, None).await
+    }
+
+    async fn open_local_inner(
+        &self,
+        req: OpenLocalRequest,
+        expected_gen: Option<u64>,
+    ) -> AppResult<StartPlaybackResponse> {
         let validated_path = validate_open_local_target(&req.path, cfg!(debug_assertions))?;
+        let identity = std::fs::canonicalize(&validated_path)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| validated_path.clone());
+        let media_key = file_key(&identity);
+        let target = LastAuthorizedPlayback::Local(req.clone());
         let start_ticks = req.start_ticks.map(|t| t.raw().max(0)).unwrap_or(0);
         let start_secs = if start_ticks > 0 {
             Some(Ticks(start_ticks).as_secs_f64())
@@ -494,6 +624,10 @@ impl PlaybackCoordinator {
                 Vec::new(),
                 start_secs,
                 Vec::new(),
+                tuning::LoadOptions {
+                    expected_gen,
+                    ..Default::default()
+                },
             )
             .await
             .map_err(|e| AppError::non_retryable("playback.loadFailed", e))?;
@@ -522,6 +656,10 @@ impl PlaybackCoordinator {
             pending_seek_since: None,
         };
         sessions.insert(gen, active);
+        self.install_context(PlaybackSessionContext::new(
+            &snapshot, "local", media_key, "local", target,
+        ))
+        .await;
 
         Ok(StartPlaybackResponse {
             session_uuid,
@@ -547,6 +685,34 @@ impl PlaybackCoordinator {
         title: Option<String>,
         start_ticks: Option<Ticks>,
     ) -> AppResult<StartPlaybackResponse> {
+        self.start_raw_file_local_inner(
+            folder_id,
+            canonical_root,
+            file_path,
+            title,
+            start_ticks,
+            None,
+        )
+        .await
+    }
+
+    async fn start_raw_file_local_inner(
+        &self,
+        folder_id: String,
+        canonical_root: std::path::PathBuf,
+        file_path: std::path::PathBuf,
+        title: Option<String>,
+        start_ticks: Option<Ticks>,
+        expected_gen: Option<u64>,
+    ) -> AppResult<StartPlaybackResponse> {
+        let target = LastAuthorizedPlayback::RawLocal {
+            folder_id: folder_id.clone(),
+            root: canonical_root.clone(),
+            file: file_path.clone(),
+            title: title.clone(),
+            start: start_ticks,
+        };
+        let media_key = file_key(&file_path.to_string_lossy());
         let start_ticks_raw = start_ticks.map(|t| t.raw().max(0)).unwrap_or(0);
         let start_secs = if start_ticks_raw > 0 {
             Some(Ticks(start_ticks_raw).as_secs_f64())
@@ -582,6 +748,10 @@ impl PlaybackCoordinator {
                 Vec::new(),
                 start_secs,
                 Vec::new(),
+                tuning::LoadOptions {
+                    expected_gen,
+                    ..Default::default()
+                },
             )
             .await
             .map_err(|e| AppError::non_retryable("playback.loadFailed", e))?;
@@ -613,6 +783,15 @@ impl PlaybackCoordinator {
             },
         );
 
+        self.install_context(PlaybackSessionContext::new(
+            &snapshot,
+            "raw_local",
+            media_key,
+            "local-folder",
+            target,
+        ))
+        .await;
+
         Ok(StartPlaybackResponse {
             session_uuid,
             generation: gen,
@@ -630,6 +809,22 @@ impl PlaybackCoordinator {
         title: Option<String>,
         start_ticks: Option<Ticks>,
     ) -> AppResult<StartPlaybackResponse> {
+        self.start_raw_file_smb_inner(smb_url, title, start_ticks, None)
+            .await
+    }
+
+    async fn start_raw_file_smb_inner(
+        &self,
+        smb_url: crate::sources::smb::SmbUrl,
+        title: Option<String>,
+        start_ticks: Option<Ticks>,
+        expected_gen: Option<u64>,
+    ) -> AppResult<StartPlaybackResponse> {
+        let target = LastAuthorizedPlayback::RawSmb {
+            url: smb_url.clone(),
+            title: title.clone(),
+            start: start_ticks,
+        };
         let shares = self.inner.db.list_smb_shares().await?;
         let matched = SmbResolver::match_share(&smb_url, &shares)?;
         self.inner
@@ -645,6 +840,7 @@ impl PlaybackCoordinator {
         .await
         .map_err(|e| AppError::internal(format!("SMB authorize task panicked: {e}")))??;
 
+        let media_key = file_key(&auth_video.unc_path().to_string_lossy());
         let session_uuid = Uuid::new_v4().to_string();
         let direct_unc = is_smb_direct_unc_fallback_enabled(&self.inner.db).await;
         let (target_url, origin, transport) = if direct_unc {
@@ -701,6 +897,10 @@ impl PlaybackCoordinator {
                 Vec::new(),
                 start_secs,
                 Vec::new(),
+                tuning::LoadOptions {
+                    expected_gen,
+                    ..Default::default()
+                },
             )
             .await;
 
@@ -743,6 +943,11 @@ impl PlaybackCoordinator {
             },
         );
 
+        self.install_context(PlaybackSessionContext::new(
+            &snapshot, "raw_smb", media_key, &transport, target,
+        ))
+        .await;
+
         Ok(StartPlaybackResponse {
             session_uuid,
             generation: gen,
@@ -777,19 +982,39 @@ impl PlaybackCoordinator {
         } else {
             None
         };
+        let guard = self.inner.context.lock().await;
+        let context = guard
+            .as_ref()
+            .filter(|context| context.dto.generation == expected_generation);
+        let dto = context.map(|context| &context.dto);
         Ok(ActiveMediaContext {
             generation: expected_generation,
-            title: sess.title.clone(),
+            title: dto
+                .map(|dto| dto.title.clone())
+                .or_else(|| sess.title.clone()),
             catalog_id: sess.catalog_id.clone(),
             item_id: sess.item_id.clone(),
             runtime_secs,
+            tmdb_id: dto.and_then(|dto| dto.tmdb_id.clone()),
+            item_type: dto.and_then(|dto| dto.item_type),
+            series_name: dto.and_then(|dto| dto.series_name.clone()),
+            episode_name: dto
+                .filter(|dto| dto.item_type == Some("Episode"))
+                .map(|dto| dto.title.clone()),
+            season: dto.and_then(|dto| dto.season_number),
+            episode: dto.and_then(|dto| dto.episode_number),
+            premiere_date: dto.and_then(|dto| dto.premiere_date.clone()),
+            cancel: context
+                .map(|ctx| ctx.cancel.child_token())
+                .unwrap_or_default(),
         })
     }
 
     /// Start playback for a controlled `127.0.0.1` RexScript plugin media proxy lease (B4, B9, M1).
     /// Binds `lease_token` to the newly minted playback generation BEFORE releasing `sessions_by_gen`,
     /// guaranteeing `bind_generation` strictly happens-before any `Ended` event's `revoke_generation`.
-    pub async fn start_plugin_stream(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_plugin_stream(
         &self,
         lease_token: &str,
         proxy_url: String,
@@ -797,6 +1022,8 @@ impl PlaybackCoordinator {
         title: Option<String>,
         start_ticks: Option<Ticks>,
         sub_files: Vec<(String, MediaOrigin)>,
+        target: LastAuthorizedPlayback,
+        expected_gen: Option<u64>,
     ) -> AppResult<StartPlaybackResponse> {
         let start_ticks_raw = start_ticks.map(|t| t.raw().max(0)).unwrap_or(0);
         let start_secs = if start_ticks_raw > 0 {
@@ -826,6 +1053,10 @@ impl PlaybackCoordinator {
                 Vec::new(),
                 start_secs,
                 sub_files,
+                tuning::LoadOptions {
+                    expected_gen,
+                    ..Default::default()
+                },
             )
             .await
             .map_err(|e| AppError::non_retryable("playback.loadFailed", e))?;
@@ -857,6 +1088,22 @@ impl PlaybackCoordinator {
             pending_seek_since: None,
         };
         sessions.insert(gen, active);
+        let install_id = match &target {
+            LastAuthorizedPlayback::Plugin { install_id, .. } => install_id,
+            _ => unreachable!(),
+        };
+        let media_key = format!(
+            "plugin:{install_id}:{}",
+            hash_prefix(snapshot.title.as_deref().unwrap_or_default())
+        );
+        self.install_context(PlaybackSessionContext::new(
+            &snapshot,
+            "rexscript",
+            media_key,
+            "rexscript-proxy",
+            target,
+        ))
+        .await;
 
         Ok(StartPlaybackResponse {
             session_uuid,
@@ -876,7 +1123,8 @@ impl PlaybackCoordinator {
         subtitles_root: std::path::PathBuf,
         title: Option<String>,
         lang: Option<String>,
-    ) -> AppResult<()> {
+        select_primary: bool,
+    ) -> AppResult<super::SubtitleAttachment> {
         self.active_session_context(expected_generation).await?;
         let app_handle = self
             .inner
@@ -893,9 +1141,16 @@ impl PlaybackCoordinator {
                 },
                 title,
                 lang,
+                select_primary,
             )
             .await
-            .map_err(|e| AppError::non_retryable("rexscript.subtitle.attachFailed", e))
+            .map_err(|error| {
+                if error.code == "player.staleGeneration" {
+                    error
+                } else {
+                    AppError::non_retryable("rexscript.subtitle.attachFailed", error.message)
+                }
+            })
     }
 
     /// Immediately revoke all generation-bound proxy leases without acquiring `sessions_by_gen`.
@@ -974,6 +1229,8 @@ impl PlaybackCoordinator {
 
                 // Persist the initial event and Playing together. The outbox
                 // sends an older episode's Stopped before this Playing.
+                self.schedule_segments(gen, true);
+                self.finish_source_restore(gen).await;
                 let ev_id = Uuid::new_v4().to_string();
                 let write_res = self
                     .inner
@@ -1028,6 +1285,12 @@ impl PlaybackCoordinator {
                 } else {
                     self.inner.sync_worker.wake();
                 }
+            }
+            PlayerLifecycle::TimelineChanged {
+                gen,
+                duration_became_known,
+            } => {
+                self.schedule_segments(gen, duration_became_known);
             }
             PlayerLifecycle::Progress {
                 gen,
@@ -1106,6 +1369,26 @@ impl PlaybackCoordinator {
                     return;
                 };
 
+                let (fallback, line) = {
+                    let mut guard = self.inner.context.lock().await;
+                    if let Some(ctx) = guard.as_mut().filter(|ctx| ctx.dto.generation == gen) {
+                        ctx.cancel.cancel();
+                        let line = ctx
+                            .dto
+                            .server_lines
+                            .iter()
+                            .find(|line| line.is_active)
+                            .map(|line| line.index);
+                        let fallback = ctx.take_source_fallback(
+                            reason,
+                            playback_restarted || sess.playback_restarted,
+                        );
+                        (fallback, line)
+                    } else {
+                        (None, None)
+                    }
+                };
+
                 // Immediately revoke proxy leases for this session_uuid and any plugin leases for `gen`.
                 self.inner.proxy.revoke_session(&sess.session_uuid);
                 if let Some(ref app_handle) = self.inner.app_handle {
@@ -1120,6 +1403,7 @@ impl PlaybackCoordinator {
 
                 // §4.3: Signed CDN URL expiry retry ONCE with same PlaySessionId before giving up.
                 if reason == EndReason::Error
+                    && fallback.is_none()
                     && !actually_loaded
                     && sess.is_drivemby_http
                     && !sess.retried_signed_url
@@ -1144,7 +1428,16 @@ impl PlaybackCoordinator {
                         let coord_retry = self.clone();
                         tauri::async_runtime::spawn(async move {
                             if let Err(err) = coord_retry
-                                .start_item_internal(retry_req, true, retry_psid)
+                                .start_item_internal(
+                                    retry_req,
+                                    StartOptions {
+                                        reason: LoadReason::Relink,
+                                        expected_gen: Some(gen),
+                                        line,
+                                        reuse_play_session_id: retry_psid,
+                                        ..Default::default()
+                                    },
+                                )
                                 .await
                             {
                                 warn!(error = %err, "Signed URL retry failed");
@@ -1161,6 +1454,9 @@ impl PlaybackCoordinator {
                         reason = reason.as_str(),
                         "Skipping progress persistence and Stopped report because session never reached FileLoaded"
                     );
+                    if let Some(fallback) = fallback {
+                        self.restore_source(gen, fallback);
+                    }
                     self.notify_shutdown_ended_waiter().await;
                     return;
                 }
@@ -1276,10 +1572,16 @@ impl PlaybackCoordinator {
 
                 // 3. Wake outbox worker to send `Stopped` (which will emit `library://user-data-changed`).
                 self.inner.sync_worker.wake();
+                if let Some(fallback) = fallback {
+                    self.restore_source(gen, fallback);
+                }
                 self.notify_shutdown_ended_waiter().await;
             }
             PlayerLifecycle::ActorExited { .. } => {
                 self.inner.sessions_by_gen.lock().await.clear();
+                if let Some(ctx) = self.inner.context.lock().await.as_ref() {
+                    ctx.cancel.cancel();
+                }
                 self.inner.proxy.revoke_all();
                 self.notify_shutdown_ended_waiter().await;
             }
@@ -1546,6 +1848,7 @@ mod tests {
                 sync_worker,
                 app_handle: None,
                 sessions_by_gen: Mutex::new(HashMap::new()),
+                context: Mutex::new(None),
                 shutdown_ended_waiter: Mutex::new(None),
                 session_ended_hook: Mutex::new(Some(ended_tx)),
             }),

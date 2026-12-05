@@ -6,11 +6,13 @@ import { resetTauriMock } from "./tauriMock";
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
   ...await importOriginal<typeof import("@tauri-apps/api/core")>(),
   invoke: (await import("./tauriMock")).invokeMock,
+  Channel: (await import("./tauriMock")).MockChannel,
 }));
 
 vi.mock("@tauri-apps/api/event", async (importOriginal) => ({
   ...await importOriginal<typeof import("@tauri-apps/api/event")>(),
   listen: (await import("./tauriMock")).listenMock,
+  emitTo: (await import("./tauriMock")).emitToMock,
 }));
 
 beforeEach(() => {

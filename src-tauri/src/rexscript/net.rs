@@ -673,6 +673,25 @@ pub type StreamHopFuture = Pin<Box<dyn Future<Output = AppResult<StreamingHopRes
 pub trait RawHttpTransport: Send + Sync + 'static {
     fn execute_hop(&self, req: SingleHopRequest, cancel: CancellationToken) -> HopFuture;
 
+    fn execute_hop_bounded(
+        &self,
+        req: SingleHopRequest,
+        cancel: CancellationToken,
+        max_bytes: usize,
+    ) -> HopFuture {
+        let hop = self.execute_hop(req, cancel);
+        Box::pin(async move {
+            let response = hop.await?;
+            if response.body.len() > max_bytes {
+                return Err(AppError::non_retryable(
+                    "rexscript.http.decodeFailed",
+                    "HTTP response exceeds the configured size limit",
+                ));
+            }
+            Ok(response)
+        })
+    }
+
     /// Streaming hop used by `PluginMediaProxy` so large video responses stream without a 16 MiB cap
     /// and `HEAD` requests never download the response body (H1).
     fn execute_hop_stream(&self, req: SingleHopRequest, cancel: CancellationToken) -> StreamHopFuture {
@@ -719,6 +738,16 @@ impl ReqwestEgressTransport {
 
 impl RawHttpTransport for ReqwestEgressTransport {
     fn execute_hop(&self, req: SingleHopRequest, cancel: CancellationToken) -> HopFuture {
+        self.execute_hop_bounded(req, cancel, MAX_RAW_RESPONSE_BYTES)
+    }
+
+    fn execute_hop_bounded(
+        &self,
+        req: SingleHopRequest,
+        cancel: CancellationToken,
+        max_bytes: usize,
+    ) -> HopFuture {
+        let max_bytes = max_bytes.min(MAX_RAW_RESPONSE_BYTES);
         let client = self.client.clone();
         Box::pin(async move {
             let mut hmap = HeaderMap::new();
@@ -764,10 +793,10 @@ impl RawHttpTransport for ReqwestEgressTransport {
                 };
                 match next_chunk {
                     Some(bytes) => {
-                        if body.len().saturating_add(bytes.len()) > MAX_RAW_RESPONSE_BYTES {
+                        if body.len().saturating_add(bytes.len()) > max_bytes {
                             return Err(AppError::non_retryable(
                                 "rexscript.http.decodeFailed",
-                                format!("HTTP response exceeds maximum allowed size ({MAX_RAW_RESPONSE_BYTES} bytes)"),
+                                format!("HTTP response exceeds maximum allowed size ({max_bytes} bytes)"),
                             ));
                         }
                         body.extend_from_slice(&bytes);
@@ -1118,7 +1147,10 @@ impl RexNetService {
                 body: None,
                 timeout: remaining,
             };
-            let resp = self.transport.execute_hop(hop_req, cancel.clone()).await?;
+            let resp = self
+                .transport
+                .execute_hop_bounded(hop_req, cancel.clone(), max_bytes)
+                .await?;
             if is_redirect_status(resp.status) {
                 if hop >= MAX_REDIRECT_HOPS {
                     return Err(AppError::non_retryable(

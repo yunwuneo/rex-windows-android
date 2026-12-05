@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-player-update-preference"
+description = "Enables the player_update_preference command without any pre-configured scope."
+commands.allow = ["player_update_preference"]
+
+[[permission]]
+identifier = "deny-player-update-preference"
+description = "Denies the player_update_preference command without any pre-configured scope."
+commands.deny = ["player_update_preference"]

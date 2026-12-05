@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-player-set-tracks"
+description = "Enables the player_set_tracks command without any pre-configured scope."
+commands.allow = ["player_set_tracks"]
+
+[[permission]]
+identifier = "deny-player-set-tracks"
+description = "Denies the player_set_tracks command without any pre-configured scope."
+commands.deny = ["player_set_tracks"]

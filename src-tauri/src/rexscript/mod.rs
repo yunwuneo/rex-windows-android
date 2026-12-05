@@ -228,6 +228,7 @@ pub struct PlayerApplySubtitleRequest {
     pub expected_generation: u64,
     #[serde(default)]
     pub language_hint: Option<String>,
+    pub select_primary: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -237,6 +238,8 @@ pub struct AppliedSubtitleResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     pub generation: u64,
+    #[serde(flatten)]
+    pub attachment: crate::player::SubtitleAttachment,
 }
 
 // ============================================================================
@@ -627,8 +630,26 @@ pub async fn playback_start_module(
         .title
         .or_else(|| Some(stored.source.name.clone()));
 
+    let authorization = crate::player::coordinator::session::LastAuthorizedPlayback::Plugin {
+        install_id: stored.install_id.clone(),
+        install_rev: stored.install_rev,
+        url: stored.source.url.clone(),
+        headers: stored.source.headers.clone(),
+        title: title.clone(),
+        start: request.start_ticks,
+        subtitles: sub_files.clone(),
+    };
     match coordinator
-        .start_plugin_stream(&lease_token, proxy_url, port, title, request.start_ticks, sub_files)
+        .start_plugin_stream(
+            &lease_token,
+            proxy_url,
+            port,
+            title,
+            request.start_ticks,
+            sub_files,
+            authorization,
+            None,
+        )
         .await
     {
         Ok(resp) => Ok(resp),
@@ -637,6 +658,77 @@ pub async fn playback_start_module(
             Err(err)
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerModuleCapability {
+    Danmu,
+    Subtitle,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerMediaModuleView {
+    pub install_id: String,
+    pub widget_id: String,
+    pub title: String,
+    pub version: String,
+}
+
+#[tauri::command]
+pub async fn player_list_media_modules(
+    window: WebviewWindow,
+    hub: State<'_, ScriptEngineHub>,
+    capability: PlayerModuleCapability,
+) -> AppResult<Vec<PlayerMediaModuleView>> {
+    require_window_label(&window, &["player"], "player_list_media_modules")?;
+    let capability = match capability {
+        PlayerModuleCapability::Danmu => "danmu",
+        PlayerModuleCapability::Subtitle => "subtitle",
+    };
+    Ok(hub
+        .list_modules()
+        .await?
+        .into_iter()
+        .filter(|module| {
+            !module.is_disabled && module.capabilities.iter().any(|value| value == capability)
+        })
+        .map(|module| PlayerMediaModuleView {
+            install_id: module.install_id,
+            widget_id: module.widget_id,
+            title: module.title,
+            version: module.version,
+        })
+        .collect())
+}
+
+fn player_media_params(
+    ctx: &crate::player::coordinator::ActiveMediaContext,
+) -> HashMap<String, String> {
+    [
+        ("title", ctx.title.clone()),
+        ("seriesName", ctx.series_name.clone()),
+        ("episodeName", ctx.episode_name.clone()),
+        (
+            "type",
+            ctx.item_type
+                .and_then(|kind| match kind {
+                    "Movie" => Some("movie"),
+                    "Episode" => Some("tv"),
+                    _ => None,
+                })
+                .map(str::to_owned),
+        ),
+        ("tmdbId", ctx.tmdb_id.clone()),
+        ("season", ctx.season.map(|n| n.to_string())),
+        ("episode", ctx.episode.map(|n| n.to_string())),
+        ("premiereDate", ctx.premiere_date.clone()),
+        ("runtime", ctx.runtime_secs.map(|n| n.to_string())),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key.to_string(), value)))
+    .collect()
 }
 
 /// Player-window: search danmu for the active playback generation (Rust injects authoritative context & issues opaque `animeRef`s, High 8, B9).
@@ -651,10 +743,7 @@ pub async fn rexscript_search_danmu(
     let ctx = coordinator
         .active_session_context(request.expected_generation)
         .await?;
-    let mut params = HashMap::new();
-    if let Some(title) = ctx.title {
-        params.insert("title".to_string(), title);
-    }
+    let mut params = player_media_params(&ctx);
     // H8: `keywordOverride` ONLY populates `keyword` (never overwrites Coordinator's authoritative `title`!)
     if let Some(kw) = request
         .keyword_override
@@ -664,16 +753,13 @@ pub async fn rexscript_search_danmu(
     {
         params.insert("keyword".to_string(), kw.to_string());
     }
-    if let Some(runtime_secs) = ctx.runtime_secs {
-        params.insert("runtime".to_string(), runtime_secs.to_string());
-    }
     let result = hub
         .invoke_danmu_search_player(
             &request.install_id,
             request.expected_generation,
             params,
             None,
-            CancellationToken::new(),
+            ctx.cancel,
         )
         .await?;
     // Re-check generation to discard stale responses after episode switch (B9)
@@ -759,10 +845,7 @@ pub async fn rexscript_list_subtitles(
     let ctx = coordinator
         .active_session_context(request.expected_generation)
         .await?;
-    let mut params = HashMap::new();
-    if let Some(title) = ctx.title {
-        params.insert("title".to_string(), title);
-    }
+    let mut params = player_media_params(&ctx);
     if let Some(lang) = request
         .language_hint
         .as_deref()
@@ -777,7 +860,7 @@ pub async fn rexscript_list_subtitles(
             request.expected_generation,
             params,
             None,
-            CancellationToken::new(),
+            ctx.cancel,
         )
         .await?;
     coordinator
@@ -829,13 +912,14 @@ pub async fn rexscript_apply_subtitle(
         .await?;
 
     // Deliver the materialized subtitle to libmpv (`sub-add`) with generation guard BEFORE returning Ok (Blocker 2)!
-    coordinator
+    let attachment = coordinator
         .add_plugin_subtitle(
             request.expected_generation,
             materialized.local_path,
             hub.subtitles_dir(),
             Some(materialized.display_name.clone()),
             materialized.language.clone(),
+            request.select_primary.unwrap_or(true),
         )
         .await?;
 
@@ -843,5 +927,6 @@ pub async fn rexscript_apply_subtitle(
         display_name: materialized.display_name,
         language: materialized.language,
         generation: request.expected_generation,
+        attachment,
     })
 }

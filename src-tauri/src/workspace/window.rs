@@ -120,6 +120,7 @@ pub fn is_minimized_sentinel_rect(x: i32, y: i32) -> bool {
 fn logical_bounds_for_window(window_label: &str) -> ((i32, i32), (i32, i32)) {
     match window_label {
         "settings" => ((760, 540), (1000, 720)),
+        "player" => ((480, 300), (1120, 700)),
         _ => ((900, 620), (1360, 880)),
     }
 }
@@ -232,7 +233,7 @@ pub fn clamp_window_rect_to_monitors(
 
 /// Enumerate physical monitor work areas (`rcWork`) on Windows via Win32 `EnumDisplayMonitors`.
 #[cfg(target_os = "windows")]
-fn enumerate_monitor_work_areas() -> Vec<MonitorWorkArea> {
+pub(crate) fn enumerate_monitor_work_areas() -> Vec<MonitorWorkArea> {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{
@@ -291,7 +292,7 @@ fn enumerate_monitor_work_areas() -> Vec<MonitorWorkArea> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn enumerate_monitor_work_areas() -> Vec<MonitorWorkArea> {
+pub(crate) fn enumerate_monitor_work_areas() -> Vec<MonitorWorkArea> {
     Vec::new()
 }
 
@@ -348,6 +349,25 @@ impl WindowGeometryManager {
             Some((pos.x, pos.y, size.width as i32, size.height as i32))
         };
 
+        self.record_geometry(label, rect, maximized, scale_milli);
+    }
+
+    pub(crate) fn record_player_geometry(&self, rect: (i32, i32, i32, i32), dpi: u32) {
+        self.record_geometry(
+            "player",
+            Some(rect),
+            false,
+            ((f64::from(dpi) / 96.0) * 1000.0).round() as i32,
+        );
+    }
+
+    fn record_geometry(
+        &self,
+        label: &str,
+        rect: Option<(i32, i32, i32, i32)>,
+        maximized: bool,
+        scale_milli: i32,
+    ) {
         let gen = {
             let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             let next_gen = map.get(label).map(|e| e.generation + 1).unwrap_or(1);

@@ -487,6 +487,40 @@ async fn service_configs_masking_cas_rollback_and_orphan_gc_preservation() {
 // ============================================================================
 
 #[tokio::test]
+async fn single_and_bulk_setting_reads_apply_the_same_legacy_skip_modes() {
+    let dir = TempDir::new("legacy-skip-settings");
+    let db = Db::open_in_dir(&dir.0).unwrap();
+    for key in ["player.autoSkipIntro", "player.autoSkipCredits"] {
+        db.set_setting_raw(key.into(), "true".into(), None)
+            .await
+            .unwrap();
+    }
+    for expected_intro in ["auto", "off"] {
+        for window in ["settings", "player"] {
+            let all = get_all_settings_for_window(&db, window).await.unwrap();
+            for (key, expected) in [
+                ("player.skipIntroMode", expected_intro),
+                ("player.skipCreditsMode", "auto"),
+            ] {
+                let single = get_setting_for_window(&db, window, key).await.unwrap();
+                let bulk = all.iter().find(|setting| setting.key == key).unwrap();
+                assert_eq!(single.value, expected);
+                assert_eq!(
+                    serde_json::to_value(single).unwrap(),
+                    serde_json::to_value(bulk).unwrap()
+                );
+            }
+        }
+        if expected_intro == "auto" {
+            db.set_setting_raw("player.skipIntroMode".into(), "\"off\"".into(), None)
+                .await
+                .unwrap();
+        }
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 async fn settings_allowlist_shortcuts_validation_and_player_pruning() {
     let dir = TempDir::new("settings");
     let db = Db::open_in_dir(&dir.0).unwrap();
@@ -1002,6 +1036,10 @@ async fn cache_clear_all_safe_preserves_forbidden_zones_and_bumps_epoch() {
             [],
         )
         .unwrap();
+        tx.execute(
+            "INSERT INTO skip_segments (id, media_key, kind, start_ticks, end_ticks, created_at, modified_at)
+             VALUES ('manual', 'file:demo', 'intro', 0, 30000000, 1, 1)", [],
+        ).unwrap();
         Ok(())
     })
     .await
@@ -1020,6 +1058,9 @@ async fn cache_clear_all_safe_preserves_forbidden_zones_and_bumps_epoch() {
             [],
         )
         .unwrap();
+        tx.execute(
+            "INSERT INTO skip_provider_cache VALUES ('skip1', 'emby', 'file:demo', '[]', 1, 9999999999999)", [],
+        ).unwrap();
         Ok(())
     })
     .await
@@ -1035,6 +1076,34 @@ async fn cache_clear_all_safe_preserves_forbidden_zones_and_bumps_epoch() {
         .await
         .unwrap();
     assert!(cleared.freed_bytes >= Bytes(10));
+
+    assert_eq!(
+        stats_before
+            .categories
+            .iter()
+            .find(|c| c.category == CacheCategory::MediaMetadata)
+            .unwrap()
+            .item_count,
+        2
+    );
+    assert_eq!(
+        db.read(|conn| Ok(conn
+            .query_row("SELECT COUNT(*) FROM skip_segments", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap()))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.cache_read(|conn| Ok(conn
+            .query_row("SELECT COUNT(*) FROM skip_provider_cache", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap()))
+            .await
+            .unwrap(),
+        0
+    );
 
     // Forbidden zones MUST remain intact!
     assert!(db.data_dir().join("imported-scripts/plugin.js").is_file());
@@ -1576,7 +1645,7 @@ fn capabilities_zero_expansion_for_player_and_strict_partitioning() {
 }
 
 #[test]
-fn every_phase4_command_uses_the_same_build_invoke_capability_and_window_partitions() {
+fn phase4_and_player_commands_match_their_build_invoke_and_window_partitions() {
     let build = include_str!("../../build.rs");
     let registered = include_str!("../lib.rs")
         .split_once("tauri::generate_handler![")
@@ -1585,12 +1654,29 @@ fn every_phase4_command_uses_the_same_build_invoke_capability_and_window_partiti
         .split_once("])")
         .unwrap()
         .0;
-    let commands = build
-        .split_once("// Phase 4 Window")
-        .unwrap()
-        .1
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","));
+    let (legacy, added) = build.split_once("// Phase 5 Player").unwrap();
+    let (phase5, phase4) = added.split_once("// Phase 4 Window").unwrap();
+    let companion_commands = [
+        "open_settings_window",
+        "focus_main_window",
+        "settings_get",
+        "settings_get_all",
+        "rexscript_search_danmu",
+        "rexscript_get_danmu_detail",
+        "rexscript_get_danmu_comments",
+        "rexscript_list_subtitles",
+        "rexscript_apply_subtitle",
+    ];
+    fn build_commands(section: &str) -> impl Iterator<Item = &str> {
+        section
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
+    }
+    let commands = build_commands(legacy)
+        .filter(|cmd| cmd.starts_with("player_") || companion_commands.contains(cmd))
+        .map(|cmd| (cmd, cmd != "player_open_window"))
+        .chain(build_commands(phase5).map(|cmd| (cmd, true)))
+        .chain(build_commands(phase4).map(|cmd| (cmd, false)));
     let sources = [
         include_str!("boards.rs"),
         include_str!("cache.rs"),
@@ -1599,9 +1685,15 @@ fn every_phase4_command_uses_the_same_build_invoke_capability_and_window_partiti
         include_str!("service_config.rs"),
         include_str!("watch.rs"),
         include_str!("window.rs"),
+        include_str!("../lib.rs"),
         include_str!("../drivemby/mod.rs"),
         include_str!("../rexscript/mod.rs"),
         include_str!("../sources/raw_files.rs"),
+        include_str!("../player/mod.rs"),
+        include_str!("../player/tuning.rs"),
+        include_str!("../player/local_media.rs"),
+        include_str!("../player/coordinator/session.rs"),
+        include_str!("../player/coordinator/segments.rs"),
         include_str!("../storage/mod.rs"),
     ];
     let caps: Vec<serde_json::Value> = [
@@ -1615,7 +1707,8 @@ fn every_phase4_command_uses_the_same_build_invoke_capability_and_window_partiti
     .collect();
 
     let mut checked = 0;
-    for cmd in commands {
+    let mut expected_player_permissions = HashSet::from(["core:default".to_string()]);
+    for (cmd, player_allowed) in commands {
         assert!(
             registered
                 .lines()
@@ -1627,6 +1720,7 @@ fn every_phase4_command_uses_the_same_build_invoke_capability_and_window_partiti
             .iter()
             .find_map(|source| source.split_once(&signature).map(|(_, function)| function))
             .unwrap_or_else(|| panic!("missing handler for {cmd}"));
+        let function = function.split_once("\n}").unwrap().0;
         let (_, guard) = function
             .split_once("require_window_label(")
             .unwrap_or_else(|| panic!("missing runtime window guard for {cmd}"));
@@ -1656,10 +1750,36 @@ fn every_phase4_command_uses_the_same_build_invoke_capability_and_window_partiti
             allowed, granted,
             "runtime and capabilities differ for {cmd}"
         );
-        assert!(!allowed.contains("player"), "player access expanded: {cmd}");
+        assert_eq!(
+            allowed.contains("player"),
+            player_allowed,
+            "invalid player scope: {cmd}"
+        );
+        if player_allowed {
+            expected_player_permissions.insert(permission);
+        }
+        if build_commands(phase5).any(|name| name == cmd) {
+            assert_eq!(
+                allowed.contains("main"),
+                cmd == "player_get_session_context"
+            );
+            assert!(!allowed.contains("settings"));
+        }
         checked += 1;
     }
-    assert_eq!(checked, 59);
+    assert_eq!(checked, 98);
+    let player = caps
+        .iter()
+        .find(|cap| cap["identifier"] == "player")
+        .unwrap();
+    assert_eq!(player["windows"], serde_json::json!(["player"]));
+    let actual_player_permissions: HashSet<_> = player["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(actual_player_permissions, expected_player_permissions);
 
     let player: HashSet<&str> = caps[3]["permissions"]
         .as_array()
@@ -1682,6 +1802,25 @@ fn every_phase4_command_uses_the_same_build_invoke_capability_and_window_partiti
             "allow-player-set-rate",
             "allow-player-toggle-fullscreen",
             "allow-player-set-topmost",
+            "allow-player-set-tracks",
+            "allow-player-set-audio-delay",
+            "allow-player-set-sub-delay",
+            "allow-player-apply-subtitle-style",
+            "allow-player-set-video-tuning",
+            "allow-player-capture-screenshot",
+            "allow-player-pick-and-add-subtitle",
+            "allow-player-import-local-danmu",
+            "allow-player-get-session-context",
+            "allow-player-list-season-episodes",
+            "allow-player-switch-source",
+            "allow-player-switch-episode",
+            "allow-player-retry-current",
+            "allow-player-skip-list",
+            "allow-player-skip-upsert-manual",
+            "allow-player-skip-delete-manual",
+            "allow-player-list-media-modules",
+            "allow-player-update-preference",
+            "allow-player-update-preferences",
             "allow-player-get-status",
             "allow-settings-get",
             "allow-settings-get-all",

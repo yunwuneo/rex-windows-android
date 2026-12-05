@@ -1,6 +1,7 @@
 //! Persistence & secret storage module (`rex.db`, `cache.db`, Windows CredMan/DPAPI, typed settings).
 
 pub mod db;
+pub mod playback;
 pub mod secrets;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -126,6 +127,43 @@ pub const ALLOWED_SETTING_KEYS: &[&str] = &[
     // 应用 · 重新认识 Rex
     "onboarding.completed",
     "onboarding.lastShownVersion",
+];
+
+pub const PLAYER_WRITABLE_SETTING_KEYS: &[&str] = &[
+    "player.showRemainingTime",
+    "player.skipIntroMode",
+    "player.skipCreditsMode",
+    "player.skipClipsMode",
+    "player.skipAutoNotice",
+    "player.skipKeepManualAfterCancel",
+    "player.skipSourcesOrder",
+    "player.skipSourcesEnabled",
+    "video.aspectMode",
+    "video.hdrMode",
+    "video.sdrToHdr",
+    "video.dynamicToneMapping",
+    "video.enhancement",
+    "audio.preferredLang",
+    "subtitle.preferredLang",
+    "subtitle.secondaryLang",
+    "subtitle.fontSize",
+    "subtitle.color",
+    "subtitle.strokeWidth",
+    "subtitle.bgOpacity",
+    "subtitle.positionY",
+    "subtitle.imageScale",
+    "subtitle.useEmbeddedStyle",
+    "subtitle.hdrSubtitlePeakNits",
+    "controls.defaultRate",
+    "danmu.enabled",
+    "danmu.opacity",
+    "danmu.maxLines",
+    "danmu.lineSpacing",
+    "danmu.allowTop",
+    "danmu.allowBottom",
+    "danmu.allowScroll",
+    "danmu.convertFixedToScroll",
+    "danmu.keywordFilters",
 ];
 
 const SKIP_SOURCES: &[&str] = &["manual", "emby", "theintrodb", "introdb", "publicmetadb"];
@@ -1141,6 +1179,32 @@ pub async fn is_smb_direct_unc_fallback_enabled(db: &Db) -> bool {
         .unwrap_or(false)
 }
 
+fn legacy_skip_setting(key: &str) -> Option<&'static str> {
+    match key {
+        "player.skipIntroMode" => Some("player.autoSkipIntro"),
+        "player.skipCreditsMode" => Some("player.autoSkipCredits"),
+        _ => None,
+    }
+}
+
+fn default_setting_record(
+    key: &str,
+    value: JsonValue,
+    legacy: Option<&SettingRecord>,
+) -> SettingRecord {
+    let value = if legacy.is_some_and(|record| record.value.as_bool() == Some(true)) {
+        JsonValue::String("auto".into())
+    } else {
+        value
+    };
+    SettingRecord {
+        key: key.to_string(),
+        value,
+        rev: 0,
+        modified_at: 0,
+    }
+}
+
 /// Core window-scoped single setting reader (testable without a Tauri WebviewWindow).
 pub async fn get_setting_for_window(
     db: &Db,
@@ -1154,12 +1218,11 @@ pub async fn get_setting_for_window(
     if let Some(rec) = db.get_setting_raw(key).await? {
         Ok(rec)
     } else {
-        Ok(SettingRecord {
-            key: key.to_string(),
-            value: default_val,
-            rev: 0,
-            modified_at: 0,
-        })
+        let legacy = match legacy_skip_setting(key) {
+            Some(legacy) => db.get_setting_raw(legacy).await?,
+            None => None,
+        };
+        Ok(default_setting_record(key, default_val, legacy.as_ref()))
     }
 }
 
@@ -1169,7 +1232,7 @@ pub async fn get_all_settings_for_window(
     window_label: &str,
 ) -> AppResult<Vec<SettingRecord>> {
     let stored = db.list_settings_raw().await?;
-    let mut by_key: HashMap<String, SettingRecord> =
+    let by_key: HashMap<String, SettingRecord> =
         stored.into_iter().map(|r| (r.key.clone(), r)).collect();
 
     let mut out = Vec::with_capacity(ALLOWED_SETTING_KEYS.len());
@@ -1177,15 +1240,15 @@ pub async fn get_all_settings_for_window(
         if window_label == "player" && !is_player_readable_setting(key) {
             continue;
         }
-        if let Some(rec) = by_key.remove(key) {
-            out.push(rec);
+        if let Some(rec) = by_key.get(key) {
+            out.push(rec.clone());
         } else {
-            out.push(SettingRecord {
-                key: key.to_string(),
-                value: default_setting_value(key)?,
-                rev: 0,
-                modified_at: 0,
-            });
+            let legacy = legacy_skip_setting(key).and_then(|legacy| by_key.get(legacy));
+            out.push(default_setting_record(
+                key,
+                default_setting_value(key)?,
+                legacy,
+            ));
         }
     }
     Ok(out)
@@ -1205,6 +1268,26 @@ pub fn emit_setting_changed(app: &AppHandle, record: &SettingRecord, source_wind
     if record.key == "proxy.enabled" {
         if let Some(registry) = app.try_state::<crate::drivemby::DrivembyRegistry>() {
             registry.invalidate_proxy_sessions(None);
+        }
+    }
+    if let Some(player) = app.try_state::<crate::player::PlayerState>() {
+        player.apply_runtime_setting(record.clone(), source_window == "player");
+    }
+    if matches!(
+        record.key.as_str(),
+        "player.skipSourcesOrder" | "player.skipSourcesEnabled"
+    ) {
+        if let Some(coordinator) =
+            app.try_state::<crate::player::coordinator::PlaybackCoordinator>()
+        {
+            coordinator.refresh_skip_preferences();
+        }
+    }
+    if record.key == "data.useServerThumbnails" {
+        if let Some(coordinator) =
+            app.try_state::<crate::player::coordinator::PlaybackCoordinator>()
+        {
+            coordinator.refresh_thumbnail_preference(record.value.as_bool().unwrap_or(false));
         }
     }
     let payload = SettingChangedEvent {
@@ -1326,4 +1409,115 @@ pub async fn settings_reset_group(
         emit_setting_changed(&app, rec, window.label());
     }
     Ok(records)
+}
+
+fn validate_player_preferences(
+    items: Vec<SetSettingRequest>,
+) -> AppResult<Vec<(String, String, Option<i64>)>> {
+    if items.is_empty() || items.len() > 16 {
+        return Err(AppError::invalid_arg("Expected 1 to 16 player preferences"));
+    }
+    let mut validated = Vec::with_capacity(items.len());
+    for item in items {
+        if !PLAYER_WRITABLE_SETTING_KEYS.contains(&item.key.as_str()) {
+            return Err(AppError::non_retryable(
+                "auth.forbiddenWindow",
+                "The player cannot write this setting",
+            ));
+        }
+        let canonical = validate_setting_value(&item.key, &item.value)?;
+        validated.push((item.key, canonical, item.expected_rev));
+    }
+    Ok(validated)
+}
+
+pub(crate) async fn update_player_preferences(
+    app: &AppHandle,
+    db: &Db,
+    items: Vec<SetSettingRequest>,
+) -> AppResult<Vec<SettingRecord>> {
+    let validated = validate_player_preferences(items)?;
+    let records = db.set_settings_batch_raw(validated).await?;
+    for record in &records {
+        emit_setting_changed(app, record, "player");
+    }
+    Ok(records)
+}
+
+#[tauri::command]
+pub async fn player_update_preference(
+    app: AppHandle,
+    window: WebviewWindow,
+    db: State<'_, Db>,
+    key: String,
+    value: JsonValue,
+    expected_rev: Option<i64>,
+) -> AppResult<SettingRecord> {
+    require_window_label(&window, &["player"], "player_update_preference")?;
+    update_player_preferences(
+        &app,
+        &db,
+        vec![SetSettingRequest {
+            key,
+            value,
+            expected_rev,
+        }],
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| AppError::internal("Missing updated player preference"))
+}
+
+#[tauri::command]
+pub async fn player_update_preferences(
+    app: AppHandle,
+    window: WebviewWindow,
+    db: State<'_, Db>,
+    items: Vec<SetSettingRequest>,
+) -> AppResult<Vec<SettingRecord>> {
+    require_window_label(&window, &["player"], "player_update_preferences")?;
+    update_player_preferences(&app, &db, items).await
+}
+
+#[cfg(test)]
+#[test]
+fn player_write_allowlist_excludes_high_impact_settings() {
+    assert!(PLAYER_WRITABLE_SETTING_KEYS
+        .iter()
+        .all(|key| is_player_readable_setting(key)));
+    assert!(PLAYER_WRITABLE_SETTING_KEYS.contains(&"subtitle.color"));
+    let item = |key: &str, value| SetSettingRequest {
+        key: key.to_owned(),
+        value,
+        expected_rev: Some(0),
+    };
+    let validated =
+        validate_player_preferences(vec![item("subtitle.color", serde_json::json!("#abcdef"))])
+            .unwrap();
+    assert_eq!(
+        validated[0],
+        ("subtitle.color".into(), "\"#ABCDEF\"".into(), Some(0))
+    );
+    assert!(
+        validate_player_preferences(vec![item("subtitle.fontSize", serde_json::json!(200))])
+            .is_err()
+    );
+    for key in [
+        "proxy.enabled",
+        "player.smbDirectUncFallback",
+        "controls.shortcuts",
+        "cache.videoCacheMaxSizeMb",
+        "player.hwdec",
+        "audio.engine",
+    ] {
+        assert!(!PLAYER_WRITABLE_SETTING_KEYS.contains(&key));
+        let request = vec![
+            item("subtitle.color", serde_json::json!("#ffffff")),
+            item(key, serde_json::json!(true)),
+        ];
+        assert_eq!(
+            validate_player_preferences(request).unwrap_err().code,
+            "auth.forbiddenWindow"
+        );
+    }
 }

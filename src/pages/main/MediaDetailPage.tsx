@@ -94,6 +94,7 @@ import { useEnvironmentStore } from "@/stores/environmentStore";
 import { useNavStore } from "@/stores/navStore";
 import { useSearchStore } from "@/stores/searchStore";
 import { useToastStore } from "@/stores/toastStore";
+import { sourcePrefKey } from "@/lib/playbackSourcePreference";
 import type {
   ItemDto,
   MediaSourceDto,
@@ -108,10 +109,6 @@ type PlayButtonState =
   | "preparingSlow"
   | "bindRequired"
   | "failed";
-
-function sourcePrefKey(catalogId: string, itemId: string) {
-  return `rex.source.pref.${catalogId}.${itemId}`;
-}
 
 function seasonPrefKey(catalogId: string, seriesId: string) {
   return `rex.detail.season.${catalogId}.${seriesId}`;
@@ -321,6 +318,14 @@ function DrivembyMediaDetail({
       }
     },
   );
+  useEffect(() => {
+    const key = sourcePrefKey(catalogId, itemId);
+    const sync = (event: StorageEvent) => {
+      if (event.key === key) setSelectedSourceId(event.newValue ?? undefined);
+    };
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, [catalogId, itemId]);
 
   const activeSource: MediaSourceDto | undefined = useMemo(() => {
     if (mediaSources.length === 0) return undefined;

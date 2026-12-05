@@ -1056,3 +1056,95 @@ export function FileGenericIcon({ size = 18, ...props }: IconProps) {
     </svg>
   );
 }
+
+export function ArrowLeftIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M19 12H5m6-6-6 6 6 6" /></svg>;
+}
+
+export function PinOffIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M9 4.5h6l-.6 5 2.6 3v2H7v-2l1.3-1.5M12 14.5V21M3.5 3.5l17 17" /></svg>;
+}
+
+export function PrevEpisodeIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M6.5 6.5v11 M17.5 6.5 9 12l8.5 5.5z" /></svg>;
+}
+
+export function SeekBackwardIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M4.5 11a8 8 0 1 0 4-6m-4 1v5h5" /></svg>;
+}
+
+export function SeekForwardIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M19.5 11a8 8 0 1 1-4-6m4 1v5h-5" /></svg>;
+}
+
+export function VolumeHighIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M3.5 9h4L13 5v14l-5.5-4h-4zm12.5 0c2 1.4 2 4.6 0 6m2.4-8.8c3.8 3 3.8 8.6 0 11.6" /></svg>;
+}
+
+export function VolumeLowIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M3.5 9h4L13 5v14l-5.5-4h-4zm12.5 0c2.4 1.4 2.4 4.6 0 6" /></svg>;
+}
+
+export function VolumeMuteIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M3.5 9h4L13 5v14l-5.5-4h-4zm12.5 1 5 5m0-5-5 5" /></svg>;
+}
+
+export function FullscreenEnterIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M9 4.5H4.5V9M15 4.5h4.5V9M19.5 15v4.5H15M9 19.5H4.5V15" /></svg>;
+}
+
+export function FullscreenExitIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M4.5 9H9V4.5m10.5 4.5H15V4.5M15 19.5V15h4.5M9 19.5V15H4.5" /></svg>;
+}
+
+export function DanmuIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm2 4h7m2 0h3m-8 3h8M6 15h6" /></svg>;
+}
+
+export function DanmuOffIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M4 5h16a1 1 0 0 1 1 1v12M18 19H4a1 1 0 0 1-1-1V8m9 1h6m-4 3h4M6 15h5M3.5 3.5l17 17" /></svg>;
+}
+
+export function SubtitlesOffIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M7 5h13a1 1 0 0 1 1 1v12M17 19H4a1 1 0 0 1-1-1V8m13 5h2M6 15h4m-6.5-11.5 17 17" /></svg>;
+}
+
+export function SkipForwardIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M4.5 7v10l7-5zm7 0v10l6-5zm8 0v10" /></svg>;
+}
+
+export function AudioTrackIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M4 10v4m4-8v12m4-14v16m4-14v12m4-8v4" /></svg>;
+}
+
+export function GaugeSpeedIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M5 17a8 8 0 1 1 14 0m-7-5 4-4m-4 4v.2M6 15h1m10 0h1" /></svg>;
+}
+
+export function AspectRatioIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M4 6h16v12H4zm3 6V9h3m4 6h3v-3" /></svg>;
+}
+
+export function ListEpisodesIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M4.5 5.5v5l4-2.5zm7 2.5h8M5 13h14.5M5 18h14.5" /></svg>;
+}
+
+export function SourceSwitchIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M4 7h14m-3-3 3 3-3 3M20 17H6m3-3-3 3 3 3M4 7v.1M20 17v.1" /></svg>;
+}
+
+export function CameraCaptureIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M4 7h4l1.4-2h5.2L16 7h4v12H4zm11.25 6a3.25 3.25 0 1 1-6.5 0 3.25 3.25 0 0 1 6.5 0Z" /></svg>;
+}
+
+export function FlagMarkerIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M6 21V4m0 1c5-3 7 4 12 1v8c-5 3-7-4-12-1" /></svg>;
+}
+
+export function ToolbarCustomizeIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M3.5 5h17v3h-17zm2 7h3v7h-3zm5 0h3v7h-3zm5 0h3v7h-3z" /></svg>;
+}
+
+export function FastForwardPulseIcon({ size = 16, ...props }: IconProps) {
+  return <svg {...base(size, props)}><path d="M4 6.5v11l7.5-5.5zm8 0v11l7.5-5.5z" fill="currentColor" /></svg>;
+}

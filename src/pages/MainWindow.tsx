@@ -20,7 +20,7 @@ import { Button, IconButton } from "@/components/ui/Primitives";
 import { ToastContainer } from "@/components/ui/ToastContainer";
 import { usePrimaryCatalog } from "@/data/hooks";
 import { dictionaries } from "@/i18n";
-import { openSettingsWindow, playerOpenWindow } from "@/lib/tauri";
+import { listenPlayerSmbBinding, openSettingsWindow, playerOpenWindow } from "@/lib/tauri";
 import { CalendarPage } from "@/pages/main/CalendarPage";
 import { DiscoverPage } from "@/pages/main/DiscoverPage";
 import { DownloadPage } from "@/pages/main/DownloadPage";
@@ -44,7 +44,7 @@ import {
 import { WatchingPage } from "@/pages/main/WatchingPage";
 import { useAppStore } from "@/stores/appStore";
 import { useNavStore } from "@/stores/navStore";
-import type { CatalogView } from "@/types/phase1";
+import type { CatalogView, SmbBindPrefill } from "@/types/phase1";
 
 export function MainWindow() {
   const locale = useAppStore((s) => s.locale);
@@ -70,6 +70,18 @@ export function MainWindow() {
     catalog?: CatalogView | null;
   }>({ open: false, mode: "connect" });
   const [smbModalOpen, setSmbModalOpen] = useState(false);
+  const [playerSmbBinding, setPlayerSmbBinding] = useState<{ prefill: SmbBindPrefill | null } | null>(null);
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listenPlayerSmbBinding((prefill) => {
+      if (active) setPlayerSmbBinding({ prefill });
+    }).then((dispose) => {
+      if (active) unlisten = dispose;
+      else dispose();
+    }, () => {});
+    return () => { active = false; unlisten?.(); };
+  }, []);
   const [manageBoardsOpen, setManageBoardsOpen] = useState(false);
   const [importBoardOpen, setImportBoardOpen] = useState(false);
 
@@ -444,9 +456,11 @@ export function MainWindow() {
       />
 
       <SmbShareDialog
-        open={smbModalOpen}
-        mode="add"
-        onClose={() => setSmbModalOpen(false)}
+        open={smbModalOpen || Boolean(playerSmbBinding)}
+        mode={playerSmbBinding ? "bind" : "add"}
+        bindPrefill={playerSmbBinding?.prefill}
+        focusField={playerSmbBinding?.prefill ? "user" : undefined}
+        onClose={() => { setSmbModalOpen(false); setPlayerSmbBinding(null); }}
       />
 
       <CommandPalette

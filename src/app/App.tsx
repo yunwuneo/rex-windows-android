@@ -93,11 +93,7 @@ function AppShell() {
 
   useEffect(() => {
     const root = document.documentElement;
-    if (windowKind === "player") {
-      root.classList.add("window-player");
-    } else {
-      root.classList.remove("window-player");
-    }
+    root.classList.toggle("window-player", windowKind === "player");
     return () => root.classList.remove("window-player");
   }, [windowKind]);
 

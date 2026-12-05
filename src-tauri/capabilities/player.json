@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "player",
-  "description": "Restricted permissions for the transparent player overlay window; strictly playback controls and read-only settings",
+  "description": "Restricted permissions for the transparent player overlay window; playback controls and a bounded preference write allowlist",
   "windows": ["player"],
   "permissions": [
     "core:default",
@@ -23,6 +23,25 @@
     "allow-rexscript-get-danmu-detail",
     "allow-rexscript-get-danmu-comments",
     "allow-rexscript-list-subtitles",
-    "allow-rexscript-apply-subtitle"
+    "allow-rexscript-apply-subtitle",
+    "allow-player-set-tracks",
+    "allow-player-set-audio-delay",
+    "allow-player-set-sub-delay",
+    "allow-player-apply-subtitle-style",
+    "allow-player-set-video-tuning",
+    "allow-player-capture-screenshot",
+    "allow-player-pick-and-add-subtitle",
+    "allow-player-import-local-danmu",
+    "allow-player-get-session-context",
+    "allow-player-list-season-episodes",
+    "allow-player-switch-source",
+    "allow-player-switch-episode",
+    "allow-player-retry-current",
+    "allow-player-skip-list",
+    "allow-player-skip-upsert-manual",
+    "allow-player-skip-delete-manual",
+    "allow-player-list-media-modules",
+    "allow-player-update-preference",
+    "allow-player-update-preferences"
   ]
 }

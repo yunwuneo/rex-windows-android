@@ -171,6 +171,19 @@ fn free_disk_space(_path: &Path) -> Option<Bytes> {
     None
 }
 
+fn media_metadata_totals(conn: &rusqlite::Connection) -> AppResult<(u64, i64)> {
+    conn.query_row(
+        "SELECT COALESCE(SUM(bytes), 0), COALESCE(SUM(items), 0) FROM (
+           SELECT SUM(length(CAST(payload_json AS BLOB))) AS bytes, COUNT(*) AS items FROM media_items
+           UNION ALL SELECT SUM(length(CAST(payload_json AS BLOB))), COUNT(*) FROM api_response_cache
+           UNION ALL SELECT SUM(length(CAST(payload_json AS BLOB))), COUNT(*) FROM skip_provider_cache
+         )",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?.max(0) as u64, row.get(1)?)),
+    )
+    .map_err(map_sqlite_err)
+}
+
 pub async fn cache_get_stats_core(db: &Db) -> AppResult<CacheStatsDto> {
     let data_dir = db.data_dir().to_path_buf();
 
@@ -203,27 +216,8 @@ pub async fn cache_get_stats_core(db: &Db) -> AppResult<CacheStatsDto> {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap_or((0, 0));
-            let (mi_b, mi_c): (i64, i64) = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(length(CAST(payload_json AS BLOB))), 0), COUNT(*) FROM media_items",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap_or((0, 0));
-            let (api_b, api_c): (i64, i64) = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(length(CAST(payload_json AS BLOB))), 0), COUNT(*) FROM api_response_cache",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap_or((0, 0));
-            Ok((
-                img_rows,
-                sr_b.max(0) as u64,
-                sr_c,
-                mi_b.max(0) as u64 + api_b.max(0) as u64,
-                mi_c + api_c,
-            ))
+            let (meta_bytes, meta_rows) = media_metadata_totals(conn)?;
+            Ok((img_rows, sr_b.max(0) as u64, sr_c, meta_bytes, meta_rows))
         })
         .await?;
 
@@ -350,25 +344,14 @@ async fn clear_single_category_locked(
         CacheCategory::MediaMetadata => {
             let freed: u64 = db
                 .cache_write(|tx| {
-                    let mi_b: i64 = tx
-                        .query_row(
-                            "SELECT COALESCE(SUM(length(CAST(payload_json AS BLOB))), 0) FROM media_items",
-                            [],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
-                    let api_b: i64 = tx
-                        .query_row(
-                            "SELECT COALESCE(SUM(length(CAST(payload_json AS BLOB))), 0) FROM api_response_cache",
-                            [],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
-                    tx.execute("DELETE FROM media_items", [])
-                        .map_err(map_sqlite_err)?;
-                    tx.execute("DELETE FROM api_response_cache", [])
-                        .map_err(map_sqlite_err)?;
-                    Ok(mi_b.max(0) as u64 + api_b.max(0) as u64)
+                    let (bytes, _) = media_metadata_totals(tx)?;
+                    tx.execute_batch(
+                        "DELETE FROM media_items;
+                         DELETE FROM api_response_cache;
+                         DELETE FROM skip_provider_cache;",
+                    )
+                    .map_err(map_sqlite_err)?;
+                    Ok(bytes)
                 })
                 .await?;
             Ok((freed, 0))

@@ -1,3 +1,4 @@
+import { phase5Additional, phase5En, phase5ZhHans, type Phase5PlayerDictionary } from "@/i18n/phase5";
 import {
   phase4En,
   phase4ZhHans,
@@ -592,7 +593,7 @@ export interface Dictionary extends Phase4Dictionary {
       conflictReloaded: string;
     };
   };
-  player: {
+  player: Phase5PlayerDictionary & {
     backToMain: string;
     defaultTitle: string;
     phaseLabel: string;
@@ -1256,6 +1257,8 @@ export const dictionaries: Record<Locale, Dictionary> = {
       },
     },
     player: {
+      ...phase5ZhHans,
+      labels: phase5Additional("zh-Hans"),
       backToMain: "返回主窗口",
       defaultTitle: "Rex 播放器",
       phaseLabel: "状态",
@@ -1928,6 +1931,8 @@ export const dictionaries: Record<Locale, Dictionary> = {
       },
     },
     player: {
+      ...phase5En,
+      labels: phase5Additional("en"),
       backToMain: "Main Window",
       defaultTitle: "Rex Player",
       phaseLabel: "Phase",

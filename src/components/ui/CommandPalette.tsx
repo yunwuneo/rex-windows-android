@@ -43,6 +43,7 @@ import {
   environmentSetActive,
   environmentUpdate,
   isTauriRuntime,
+  listenPlayerDebugLoad,
   openSettingsWindow,
   playbackOpenLocal,
 } from "@/lib/tauri";
@@ -142,6 +143,21 @@ export function CommandPalette({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const isComposingRef = useRef(false);
+
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listenPlayerDebugLoad(() => {
+      if (!active) return;
+      setQuickPlayPath("");
+      setQuickPlayOpen(true);
+    }).then((dispose) => {
+      if (active) unlisten = dispose;
+      else dispose();
+    }, () => {});
+    return () => { active = false; unlisten?.(); };
+  }, []);
 
   useEffect(() => {
     if (open) {

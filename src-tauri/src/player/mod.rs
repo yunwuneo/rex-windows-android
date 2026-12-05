@@ -6,6 +6,8 @@
 pub mod actor;
 pub mod coordinator;
 pub mod ffi;
+pub mod local_media;
+pub mod tuning;
 pub mod win32_host;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,6 +37,68 @@ pub enum PlayerPhase {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectMode {
+    #[default]
+    Fit,
+    Fill,
+    Stretch,
+    Original,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HdrMode {
+    #[default]
+    Auto,
+    ForceHdr,
+    SdrTonemap,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoEnhancement {
+    #[default]
+    Off,
+    Cas,
+    Anime4kFast,
+    Anime4kHq,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoadReason {
+    #[default]
+    Initial,
+    EpisodeSwitch,
+    SourceSwitch,
+    Relink,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerCapabilities {
+    pub supports_gpu_shaders: bool,
+    pub supports_hdr_hint: bool,
+    pub hdr_output_active: bool,
+    pub supports_inverse_tone_mapping: bool,
+    pub supports_secondary_sub: bool,
+    pub audio_exclusive_active: bool,
+    pub current_ao: Option<String>,
+    pub available_enhancements: Vec<VideoEnhancement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleConflictInfo {
+    pub kind: String,
+    pub primary_track_id: i64,
+    pub secondary_track_id: i64,
+    pub primary_codec: Option<String>,
+    pub secondary_codec: Option<String>,
+}
+
 /// Technical media specification displayed in the Startup Spec HUD & info drawer.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +116,16 @@ pub struct MediaSpec {
     pub audio_channels: Option<String>,
     pub is_atmos: bool,
     pub hwdec: Option<String>,
+    pub container: Option<String>,
+    pub pixel_format: Option<String>,
+    pub color_primaries: Option<String>,
+    pub color_transfer: Option<String>,
+    pub target_transfer: Option<String>,
+    pub hdr_output_active: bool,
+    pub tone_mapping_active: Option<String>,
+    pub audio_sample_rate: Option<u32>,
+    pub audio_channel_layout: Option<String>,
+    pub audio_bitrate_kbps: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,6 +165,9 @@ pub struct TrackInfo {
     pub channels: Option<String>,
     pub is_default: bool,
     pub is_external: bool,
+    pub is_forced: bool,
+    pub is_image: bool,
+    pub sample_rate: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -131,6 +208,22 @@ pub struct PlayerSnapshot {
     pub rate: f64,
     pub media_spec: Option<MediaSpec>,
     pub error: Option<String>,
+    pub load_reason: LoadReason,
+    pub suppress_startup_feedback: bool,
+    pub audio_delay_sec: f64,
+    pub sub_delay_sec: f64,
+    pub aspect_mode: AspectMode,
+    pub hdr_mode: HdrMode,
+    pub sdr_to_hdr: bool,
+    pub tone_mapping: String,
+    pub video_enhancement: VideoEnhancement,
+    pub active_video_enhancement: VideoEnhancement,
+    #[serde(default)]
+    pub rejected_video_enhancement: Option<VideoEnhancement>,
+    pub cache_speed_kbps: Option<u32>,
+    pub demuxer_cache_bytes: Option<crate::error::Bytes>,
+    pub capabilities: PlayerCapabilities,
+    pub subtitle_conflict: Option<SubtitleConflictInfo>,
 }
 
 impl Default for PlayerSnapshot {
@@ -161,8 +254,30 @@ impl Default for PlayerSnapshot {
             rate: 1.0,
             media_spec: None,
             error: None,
+            load_reason: LoadReason::Initial,
+            suppress_startup_feedback: false,
+            audio_delay_sec: 0.0,
+            sub_delay_sec: 0.0,
+            aspect_mode: AspectMode::Fit,
+            hdr_mode: HdrMode::Auto,
+            sdr_to_hdr: false,
+            tone_mapping: "auto".into(),
+            video_enhancement: VideoEnhancement::Off,
+            active_video_enhancement: VideoEnhancement::Off,
+            rejected_video_enhancement: None,
+            cache_speed_kbps: None,
+            demuxer_cache_bytes: None,
+            capabilities: PlayerCapabilities::default(),
+            subtitle_conflict: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleAttachment {
+    pub track_id: i64,
+    pub snapshot: PlayerSnapshot,
 }
 
 /// Host window state pushed to the overlay frontend.
@@ -203,6 +318,7 @@ pub enum PlayerEvent {
         paused: bool,
         paused_for_cache: bool,
         cache_duration: f64,
+        cache_speed_kbps: Option<u32>,
     },
     #[serde(rename_all = "camelCase")]
     Snapshot {
@@ -290,6 +406,7 @@ struct ActiveRuntime {
 pub struct PlayerState {
     broadcaster: Arc<EventBroadcaster>,
     init_lock: tokio::sync::Mutex<()>,
+    dialog_lock: Arc<tokio::sync::Mutex<()>>,
     runtime: RwLock<Option<Arc<ActiveRuntime>>>,
     lifecycle_tx: RwLock<Option<tokio::sync::mpsc::Sender<PlayerLifecycle>>>,
     /// Host HWNDs leaked intentionally when an abnormal actor failed to confirm `mpv_terminate_destroy` (L1/L2).
@@ -302,6 +419,7 @@ impl Default for PlayerState {
         Self {
             broadcaster: Arc::new(EventBroadcaster::default()),
             init_lock: tokio::sync::Mutex::new(()),
+            dialog_lock: Arc::new(tokio::sync::Mutex::new(())),
             runtime: RwLock::new(None),
             lifecycle_tx: RwLock::new(None),
             leaked_hosts: Mutex::new(Vec::new()),
@@ -420,6 +538,14 @@ impl PlayerState {
             });
         });
 
+        let prefs = match app.try_state::<crate::storage::db::Db>() {
+            Some(db) => tuning::PlayerRuntimePrefs::load(&db)
+                .await
+                .map_err(|err| err.message)?,
+            None => tuning::PlayerRuntimePrefs::default(),
+        };
+        let resource_dir = app.path().resource_dir().ok();
+
         // Step 1 & 2: Create host + owned overlay on tao main thread (both hidden).
         let windows = Arc::new(
             Win32PlayerWindows::create_on_main_thread(
@@ -431,7 +557,6 @@ impl PlayerState {
         );
 
         let wid = windows.host_wid();
-        let resource_dir = app.path().resource_dir().ok();
         let broadcaster = self.broadcaster.clone();
         let lifecycle_tx = self.lifecycle_tx.read().ok().and_then(|g| g.clone());
 
@@ -443,7 +568,14 @@ impl PlayerState {
 
         // Step 3: Spawn mpv-actor off the UI thread so DLL load & mpv_initialize never block tao.
         let actor_res = tokio::task::spawn_blocking(move || {
-            MpvActorHandle::spawn(wid, resource_dir, broadcaster, title_cb, lifecycle_tx)
+            MpvActorHandle::spawn_with_prefs(
+                wid,
+                resource_dir,
+                broadcaster,
+                title_cb,
+                lifecycle_tx,
+                prefs,
+            )
         })
         .await
         .unwrap_or_else(|e| {
@@ -521,6 +653,7 @@ impl PlayerState {
         headers: Vec<(String, String)>,
         start_secs: Option<f64>,
         sub_files: Vec<(String, MediaOrigin)>,
+        options: tuning::LoadOptions,
     ) -> Result<PlayerSnapshot, String> {
         let rt = self.ensure_runtime(app).await?;
         let guard = self.init_lock.lock().await;
@@ -537,6 +670,7 @@ impl PlayerState {
             headers,
             start_secs,
             sub_files,
+            options: Box::new(options),
             reply,
         })?;
         drop(guard);
@@ -551,24 +685,35 @@ impl PlayerState {
         origin: MediaOrigin,
         title: Option<String>,
         lang: Option<String>,
-    ) -> Result<(), String> {
+        select_primary: bool,
+    ) -> AppResult<SubtitleAttachment> {
         let guard = self.init_lock.lock().await;
         if self.shutting_down.load(Ordering::SeqCst) {
-            return Err("Application is shutting down".into());
+            return Err(AppError::non_retryable(
+                "player.notReady",
+                "Application is shutting down",
+            ));
         }
-        let rt = self
-            .get_runtime()
-            .ok_or_else(|| "Player runtime is not active".to_string())?;
-        let reply = rt.actor.client.enqueue(|reply| ActorCommand::AddSubtitle {
-            expected_gen,
-            path,
-            origin,
-            title,
-            lang,
-            reply,
+        let rt = self.get_runtime().ok_or_else(|| {
+            AppError::non_retryable("player.notReady", "Player runtime is not active")
         })?;
+        let reply = rt
+            .actor
+            .client
+            .enqueue(|reply| ActorCommand::AddSubtitle {
+                expected_gen,
+                path,
+                origin,
+                title,
+                lang,
+                select_primary,
+                reply,
+            })
+            .map_err(AppError::internal)?;
         drop(guard);
-        actor::MpvActorClient::await_reply(reply).await?
+        actor::MpvActorClient::await_reply(reply)
+            .await
+            .map_err(AppError::internal)?
     }
 
     async fn show_window(&self, app: &AppHandle) -> Result<PlayerSnapshot, String> {

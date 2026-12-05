@@ -35,13 +35,23 @@ use super::ffi::{
     MPV_EVENT_FILE_LOADED, MPV_EVENT_IDLE, MPV_EVENT_LOG_MESSAGE, MPV_EVENT_NONE,
     MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SEEK, MPV_EVENT_SHUTDOWN,
     MPV_EVENT_START_FILE, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG,
-    MPV_FORMAT_NODE, MPV_FORMAT_STRING,
+    MPV_FORMAT_INT64, MPV_FORMAT_NODE, MPV_FORMAT_STRING,
+};
+use super::local_media::{self, ScreenshotMode, ScreenshotResultDto};
+use super::tuning::{
+    self, LoadOptions, MpvProperties, PlayerRuntimePrefs, TrackChoice, TrackPatch,
 };
 use super::{
     ChapterInfo, EventBroadcaster, MediaSpec, PlayerEvent, PlayerPhase, PlayerSnapshot,
     SeekableRange, SelectedTracks, TrackInfo, WindowStatePayload,
 };
+use super::{LoadReason, SegmentInfo, SubtitleAttachment, SubtitleConflictInfo};
+use crate::error::{AppError, AppResult, Bytes, Ticks};
 use crate::sources::smb::{eq_ordinal_ignore_case, is_windows_dos_device_name};
+use crate::storage::{
+    db::SettingRecord,
+    playback::{TrackSelectionPatch, TrackSignature},
+};
 
 /// Maximum `Tick` broadcast rate (~11.7 Hz, strictly <= 12 Hz).
 const TICK_MIN_INTERVAL: Duration = Duration::from_millis(85);
@@ -71,6 +81,32 @@ const PROP_CHAPTER_LIST: u64 = 17;
 const PROP_IDLE_ACTIVE: u64 = 18;
 const PROP_VIDEO_BITRATE: u64 = 19;
 const PROP_EOF_REACHED: u64 = 20;
+
+const PROP_AID: u64 = 21;
+const PROP_SID: u64 = 22;
+const PROP_SECONDARY_SID: u64 = 23;
+const PROP_AUDIO_DELAY: u64 = 24;
+const PROP_SUB_DELAY: u64 = 25;
+const PROP_FILE_FORMAT: u64 = 26;
+const PROP_CONTAINER_FPS: u64 = 27;
+const PROP_ESTIMATED_FPS: u64 = 28;
+const PROP_AUDIO_BITRATE: u64 = 29;
+const PROP_CACHE_SPEED: u64 = 30;
+const PROP_CURRENT_AO: u64 = 31;
+
+const PHASE5_OBSERVERS: &[(u64, &str, i32)] = &[
+    (PROP_AID, "aid", MPV_FORMAT_STRING),
+    (PROP_SID, "sid", MPV_FORMAT_STRING),
+    (PROP_SECONDARY_SID, "secondary-sid", MPV_FORMAT_STRING),
+    (PROP_AUDIO_DELAY, "audio-delay", MPV_FORMAT_DOUBLE),
+    (PROP_SUB_DELAY, "sub-delay", MPV_FORMAT_DOUBLE),
+    (PROP_FILE_FORMAT, "file-format", MPV_FORMAT_STRING),
+    (PROP_CONTAINER_FPS, "container-fps", MPV_FORMAT_DOUBLE),
+    (PROP_ESTIMATED_FPS, "estimated-vf-fps", MPV_FORMAT_DOUBLE),
+    (PROP_AUDIO_BITRATE, "audio-bitrate", MPV_FORMAT_DOUBLE),
+    (PROP_CACHE_SPEED, "cache-speed", MPV_FORMAT_INT64),
+    (PROP_CURRENT_AO, "current-ao", MPV_FORMAT_STRING),
+];
 
 /// Deterministic baseline options applied BEFORE `mpv_initialize()`.
 const REQUIRED_MPV_OPTIONS: &[(&str, &str)] = &[
@@ -143,7 +179,12 @@ pub enum MediaOrigin {
     /// Localhost capability URL minted by RexScript's controlled `127.0.0.1` plugin media proxy (`/v1/p/`).
     PluginProxy { port: u16 },
     /// Local subtitle file downloaded and materialized by Rust inside `rexscript-subtitles/`.
-    PluginSubtitle { root_dir: std::path::PathBuf },
+    PluginSubtitle {
+        root_dir: std::path::PathBuf,
+    },
+    UserExternalSubtitle {
+        canonical_path: PathBuf,
+    },
     /// Optional diagnostic UNC direct-read for an already-matched local SMB share.
     SmbMatched {
         share_id: String,
@@ -203,6 +244,10 @@ pub enum PlayerLifecycle {
         gen: u64,
         duration: f64,
     },
+    TimelineChanged {
+        gen: u64,
+        duration_became_known: bool,
+    },
     Progress {
         gen: u64,
         pos: f64,
@@ -252,6 +297,7 @@ pub enum ActorCommand {
         headers: Vec<(String, String)>,
         start_secs: Option<f64>,
         sub_files: Vec<(String, MediaOrigin)>,
+        options: Box<LoadOptions>,
         reply: oneshot::Sender<Result<PlayerSnapshot, String>>,
     },
     TogglePause {
@@ -279,13 +325,57 @@ pub enum ActorCommand {
         origin: MediaOrigin,
         title: Option<String>,
         lang: Option<String>,
-        reply: oneshot::Sender<Result<(), String>>,
+        select_primary: bool,
+        reply: oneshot::Sender<AppResult<SubtitleAttachment>>,
+    },
+    SetTracks {
+        expected_gen: u64,
+        patch: TrackPatch,
+        reply: oneshot::Sender<AppResult<(PlayerSnapshot, TrackSelectionPatch)>>,
+    },
+    SetAudioDelay {
+        expected_gen: u64,
+        delay: f64,
+        reply: oneshot::Sender<AppResult<PlayerSnapshot>>,
+    },
+    SetSubDelay {
+        expected_gen: u64,
+        delay: f64,
+        reply: oneshot::Sender<AppResult<PlayerSnapshot>>,
+    },
+    ApplySubtitleStyle {
+        expected_gen: u64,
+        patch: std::collections::BTreeMap<String, JsonValue>,
+        reply: oneshot::Sender<AppResult<PlayerSnapshot>>,
+    },
+    SetVideoTuning {
+        expected_gen: u64,
+        patch: std::collections::BTreeMap<String, JsonValue>,
+        reply: oneshot::Sender<AppResult<PlayerSnapshot>>,
+    },
+    Screenshot {
+        expected_gen: u64,
+        data_dir: PathBuf,
+        mode: ScreenshotMode,
+        reply: oneshot::Sender<AppResult<ScreenshotResultDto>>,
+    },
+    ApplyRuntimePrefs {
+        record: SettingRecord,
+        force: bool,
+    },
+    SetSegments {
+        expected_gen: u64,
+        segments: Vec<SegmentInfo>,
     },
     Stop {
         reply: Option<oneshot::Sender<Result<PlayerSnapshot, String>>>,
     },
     GetSnapshot {
         reply: oneshot::Sender<PlayerSnapshot>,
+    },
+    GetRetryPosition {
+        expected_gen: u64,
+        reply: oneshot::Sender<AppResult<Option<Ticks>>>,
     },
     Attach {
         channel: Channel<PlayerEvent>,
@@ -371,6 +461,7 @@ impl MpvActorHandle {
     ///
     /// Wait synchronously (via an internal oneshot channel, called from async/background context)
     /// for `libmpv-2.dll` load + `mpv_initialize()` to succeed or return `SpawnError`.
+    #[cfg(test)]
     pub fn spawn(
         wid: i64,
         resource_dir: Option<PathBuf>,
@@ -385,6 +476,26 @@ impl MpvActorHandle {
             title_callback,
             lifecycle_tx,
             false,
+            PlayerRuntimePrefs::default(),
+        )
+    }
+
+    pub fn spawn_with_prefs(
+        wid: i64,
+        resource_dir: Option<PathBuf>,
+        broadcaster: Arc<EventBroadcaster>,
+        title_callback: Arc<dyn Fn(String) + Send + Sync>,
+        lifecycle_tx: Option<tokio::sync::mpsc::Sender<PlayerLifecycle>>,
+        prefs: PlayerRuntimePrefs,
+    ) -> Result<Self, SpawnError> {
+        Self::spawn_inner(
+            wid,
+            resource_dir,
+            broadcaster,
+            title_callback,
+            lifecycle_tx,
+            false,
+            prefs,
         )
     }
 
@@ -403,6 +514,7 @@ impl MpvActorHandle {
             title_callback,
             lifecycle_tx,
             true,
+            PlayerRuntimePrefs::default(),
         )
     }
 
@@ -413,6 +525,7 @@ impl MpvActorHandle {
         title_callback: Arc<dyn Fn(String) + Send + Sync>,
         lifecycle_tx: Option<tokio::sync::mpsc::Sender<PlayerLifecycle>>,
         inject_init_panic: bool,
+        prefs: PlayerRuntimePrefs,
     ) -> Result<Self, SpawnError> {
         let (cmd_tx, cmd_rx) = unbounded::<ActorCommand>();
         let (init_tx, init_rx) = crossbeam_channel::bounded::<Result<WakeHandle, SpawnError>>(1);
@@ -437,6 +550,7 @@ impl MpvActorHandle {
                     terminated_for_thread,
                     terminated_tx,
                     inject_init_panic,
+                    prefs,
                 );
             })
             .map_err(|e| SpawnError {
@@ -469,6 +583,14 @@ pub fn validate_media_target(target: &str, origin: &MediaOrigin) -> Result<Valid
     }
     if trimmed.contains('\0') {
         return Err("Media URL or local path contains an interior NUL byte".into());
+    }
+    if let MediaOrigin::UserExternalSubtitle { canonical_path } = origin {
+        return local_media::validate_external_subtitle(
+            std::path::Path::new(trimmed),
+            canonical_path,
+        )
+        .then(|| ValidatedTarget(trimmed.to_string()))
+        .ok_or_else(|| "External subtitle is not a validated local file".into());
     }
     if trimmed == "-" {
         return Err("Standard input '-' is disallowed as a media target".into());
@@ -543,8 +665,8 @@ pub fn validate_media_target(target: &str, origin: &MediaOrigin) -> Result<Valid
                     }
                     Ok(ValidatedTarget(trimmed.to_string()))
                 }
-                MediaOrigin::PluginSubtitle { .. } => {
-                    Err("PluginSubtitle origin cannot load HTTP/HTTPS URLs".into())
+                MediaOrigin::PluginSubtitle { .. } | MediaOrigin::UserExternalSubtitle { .. } => {
+                    Err("Subtitle origin cannot load HTTP/HTTPS URLs".into())
                 }
                 MediaOrigin::UserProvided => {
                     if is_loopback {
@@ -670,7 +792,7 @@ fn validate_windows_fs_path(trimmed: &str, origin: &MediaOrigin) -> Result<(), S
     match prefix_comp.kind() {
         Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
             match origin {
-                MediaOrigin::UserProvided => {}
+                MediaOrigin::UserProvided | MediaOrigin::UserExternalSubtitle { .. } => {}
                 MediaOrigin::PluginSubtitle { root_dir } => {
                     let canon_root = std::fs::canonicalize(root_dir).map_err(|_| {
                         "PluginSubtitle root directory does not exist".to_string()
@@ -798,6 +920,13 @@ pub struct SessionTracker {
     video_target_params: Option<JsonValue>,
     audio_params: Option<JsonValue>,
     video_bitrate: Option<f64>,
+    audio_bitrate: Option<f64>,
+    file_format: Option<String>,
+    container_fps: Option<f64>,
+    estimated_fps: Option<f64>,
+    observed_tracks: [Option<Option<i64>>; 3],
+    remembered_tracks: Option<TrackSelectionPatch>,
+    wasapi_exclusive: bool,
 }
 
 impl SessionTracker {
@@ -867,6 +996,13 @@ impl SessionTracker {
         self.snapshot.hwdec_current = None;
         self.snapshot.seekable_ranges.clear();
         self.snapshot.chapters.clear();
+        self.snapshot.segments.clear();
+        self.snapshot.subtitle_conflict = None;
+        self.snapshot.cache_speed_kbps = None;
+        self.snapshot.demuxer_cache_bytes = None;
+        self.snapshot.capabilities.hdr_output_active = false;
+        self.snapshot.active_video_enhancement = super::VideoEnhancement::Off;
+        self.snapshot.rejected_video_enhancement = None;
         self.snapshot.tracks.clear();
         self.snapshot.selected_tracks = SelectedTracks::default();
         self.snapshot.media_spec = None;
@@ -881,6 +1017,14 @@ impl SessionTracker {
         self.video_target_params = None;
         self.audio_params = None;
         self.video_bitrate = None;
+        self.audio_bitrate = None;
+        self.file_format = None;
+        self.container_fps = None;
+        self.estimated_fps = None;
+        self.observed_tracks = [None; 3];
+        self.remembered_tracks = None;
+        self.wasapi_exclusive = false;
+        self.snapshot.capabilities.audio_exclusive_active = false;
 
         (gen, prev_ended)
     }
@@ -958,6 +1102,7 @@ impl SessionTracker {
             && self.snapshot.vo_configured
             && self.playback_restarted_for_gen
             && !self.snapshot.hud_shown
+            && !self.snapshot.suppress_startup_feedback
         {
             self.snapshot.hud_shown = true;
             return true;
@@ -1043,6 +1188,12 @@ impl SessionTracker {
         self.snapshot.hud_shown = false;
         self.snapshot.seekable_ranges.clear();
         self.snapshot.chapters.clear();
+        self.snapshot.segments.clear();
+        self.snapshot.subtitle_conflict = None;
+        self.snapshot.cache_speed_kbps = None;
+        self.snapshot.demuxer_cache_bytes = None;
+        self.snapshot.audio_delay_sec = 0.0;
+        self.snapshot.sub_delay_sec = 0.0;
         self.snapshot.tracks.clear();
         self.snapshot.selected_tracks = SelectedTracks::default();
         self.snapshot.media_spec = None;
@@ -1056,6 +1207,23 @@ impl SessionTracker {
         self.file_loaded_for_gen = false;
         self.playback_restarted_for_gen = false;
         ended
+    }
+
+    fn retry_position(&self, expected_gen: u64) -> AppResult<Option<Ticks>> {
+        if self.snapshot.generation != expected_gen {
+            return Err(tuning::stale_generation());
+        }
+        if self.snapshot.phase != PlayerPhase::Error {
+            return Err(AppError::non_retryable(
+                "player.notReady",
+                "The current playback is not in an error state",
+            ));
+        }
+        // Before the initial seek completes, mpv's position may still be zero.
+        Ok(
+            (self.file_loaded_for_gen && self.playback_restarted_for_gen)
+                .then(|| Ticks::from_secs_f64(self.snapshot.position)),
+        )
     }
 
     pub fn update_video_params(&mut self, val: Option<JsonValue>) {
@@ -1137,17 +1305,32 @@ impl SessionTracker {
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false);
 
+                let is_image = mapped_kind == "subtitle"
+                    && is_image_subtitle_codec(
+                        codec.as_deref(),
+                        obj.get("external-filename").and_then(JsonValue::as_str),
+                    );
+                let is_forced = obj
+                    .get("forced")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let sample_rate = obj
+                    .get("demux-samplerate")
+                    .and_then(JsonValue::as_u64)
+                    .and_then(|n| u32::try_from(n).ok());
                 if is_selected {
                     match mapped_kind.as_str() {
                         "video" => selected.video_id = Some(id),
                         "audio" => selected.audio_id = Some(id),
-                        "subtitle" => {
-                            if selected.primary_subtitle_id.is_none() {
-                                selected.primary_subtitle_id = Some(id);
-                            } else if selected.secondary_subtitle_id.is_none() {
-                                selected.secondary_subtitle_id = Some(id);
+                        "subtitle" => match obj.get("main-selection") {
+                            Some(v) if v.as_i64() == Some(0) || v.as_bool() == Some(true) => {
+                                selected.primary_subtitle_id = Some(id)
                             }
-                        }
+                            Some(v) if v.as_i64() == Some(1) => {
+                                selected.secondary_subtitle_id = Some(id)
+                            }
+                            _ => {}
+                        },
                         _ => {}
                     }
                 }
@@ -1161,11 +1344,19 @@ impl SessionTracker {
                     channels,
                     is_default,
                     is_external,
+                    is_forced,
+                    is_image,
+                    sample_rate,
                 });
             }
         }
 
         self.snapshot.tracks = tracks;
+        selected.audio_id = self.observed_tracks[0].unwrap_or(selected.audio_id);
+        selected.primary_subtitle_id =
+            self.observed_tracks[1].unwrap_or(selected.primary_subtitle_id);
+        selected.secondary_subtitle_id =
+            self.observed_tracks[2].unwrap_or(selected.secondary_subtitle_id);
         self.snapshot.selected_tracks = selected;
         self.rebuild_media_spec();
     }
@@ -1200,7 +1391,10 @@ impl SessionTracker {
 
     pub fn update_demuxer_cache_state(&mut self, val: Option<JsonValue>) {
         let mut ranges = Vec::new();
+        self.snapshot.demuxer_cache_bytes = None;
         if let Some(JsonValue::Object(obj)) = val {
+            self.snapshot.demuxer_cache_bytes =
+                obj.get("fw-bytes").and_then(JsonValue::as_u64).map(Bytes);
             if let Some(JsonValue::Array(arr)) = obj.get("seekable-ranges") {
                 for item in arr {
                     if let Some(ro) = item.as_object() {
@@ -1230,7 +1424,15 @@ impl SessionTracker {
             .and_then(JsonValue::as_object);
         let ap = self.audio_params.as_ref().and_then(JsonValue::as_object);
 
-        if vp.is_none() && ap.is_none() && self.snapshot.tracks.is_empty() {
+        self.snapshot.capabilities.hdr_output_active = vtp
+            .and_then(|m| m.get("gamma"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(is_hdr_transfer);
+        if vp.is_none()
+            && ap.is_none()
+            && self.snapshot.tracks.is_empty()
+            && self.file_format.is_none()
+        {
             self.snapshot.media_spec = None;
             return;
         }
@@ -1265,19 +1467,18 @@ impl SessionTracker {
             .and_then(JsonValue::as_str)
             .unwrap_or("");
 
-        let (dynamic_range, dolby_vision_profile) = if colormatrix
-            .eq_ignore_ascii_case("dolbyvision")
-        {
-            (Some("DV".to_string()), Some("DV".to_string()))
-        } else if gamma.eq_ignore_ascii_case("pq") || target_gamma.eq_ignore_ascii_case("pq") {
-            (Some("HDR10".to_string()), None)
-        } else if gamma.eq_ignore_ascii_case("hlg") || target_gamma.eq_ignore_ascii_case("hlg") {
-            (Some("HLG".to_string()), None)
-        } else if vp.is_some() {
-            (Some("SDR".to_string()), None)
-        } else {
-            (None, None)
-        };
+        let (dynamic_range, dolby_vision_profile) =
+            if colormatrix.eq_ignore_ascii_case("dolbyvision") {
+                (Some("DV".to_string()), Some("DV".to_string()))
+            } else if gamma.eq_ignore_ascii_case("pq") {
+                (Some("HDR10".to_string()), None)
+            } else if gamma.eq_ignore_ascii_case("hlg") {
+                (Some("HLG".to_string()), None)
+            } else if vp.is_some() {
+                (Some("SDR".to_string()), None)
+            } else {
+                (None, None)
+            };
 
         let selected_video = self.snapshot.selected_tracks.video_id.and_then(|id| {
             self.snapshot
@@ -1331,14 +1532,319 @@ impl SessionTracker {
             dolby_vision_profile,
             video_codec,
             bit_depth,
-            fps: None,
+            fps: self.container_fps.or(self.estimated_fps),
             bitrate_kbps,
             audio_codec,
-            audio_channels,
+            audio_channels: audio_channels.clone(),
             is_atmos,
             hwdec: self.snapshot.hwdec_current.clone(),
+            container: self.file_format.as_deref().map(container_label),
+            pixel_format: vp
+                .and_then(|m| m.get("hw-pixelformat").or_else(|| m.get("pixelformat")))
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+            color_primaries: vp
+                .and_then(|m| m.get("primaries"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+            color_transfer: (!gamma.is_empty()).then(|| gamma.to_owned()),
+            target_transfer: (!target_gamma.is_empty()).then(|| target_gamma.to_owned()),
+            hdr_output_active: self.snapshot.capabilities.hdr_output_active,
+            tone_mapping_active: (is_hdr_transfer(gamma)
+                && !target_gamma.is_empty()
+                && !is_hdr_transfer(target_gamma))
+            .then(|| self.snapshot.tone_mapping.clone()),
+            audio_sample_rate: ap
+                .and_then(|m| m.get("samplerate"))
+                .and_then(JsonValue::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| selected_audio.and_then(|t| t.sample_rate)),
+            audio_channel_layout: audio_channels,
+            audio_bitrate_kbps: self
+                .audio_bitrate
+                .filter(|bps| *bps > 0.0)
+                .map(|bps| (bps / 1000.0).round() as u32),
         });
     }
+}
+
+fn ready_for_control(tracker: &SessionTracker, expected_gen: u64) -> AppResult<()> {
+    if tracker.snapshot.generation != expected_gen {
+        return Err(tuning::stale_generation());
+    }
+    if !tracker.file_loaded_for_gen || !tracker.is_active_gen_current() {
+        return Err(AppError::non_retryable(
+            "player.notReady",
+            "Media is not ready",
+        ));
+    }
+    Ok(())
+}
+
+fn is_hdr_transfer(value: &str) -> bool {
+    matches!(value, "pq" | "hlg")
+}
+
+fn container_label(value: &str) -> String {
+    match value.split(',').next().unwrap_or(value) {
+        "matroska" => "MKV".into(),
+        "mov" | "mp4" => "MP4".into(),
+        "mpegts" => "TS".into(),
+        "hls" | "applehttp" => "HLS".into(),
+        value => value.to_ascii_uppercase(),
+    }
+}
+
+pub fn is_image_subtitle_codec(codec: Option<&str>, external_path: Option<&str>) -> bool {
+    if let Some(codec) = codec.filter(|codec| !codec.is_empty() && *codec != "unknown") {
+        return matches!(
+            codec.to_ascii_lowercase().as_str(),
+            "hdmv_pgs_subtitle"
+                | "pgssub"
+                | "pgs"
+                | "dvd_subtitle"
+                | "dvdsub"
+                | "vobsub"
+                | "dvb_subtitle"
+                | "dvbsub"
+                | "xsub"
+                | "hdmv_pgs"
+        );
+    }
+    external_path
+        .and_then(|p| p.rsplit_once('.'))
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("sup") || ext.eq_ignore_ascii_case("idx"))
+}
+
+impl SessionTracker {
+    fn observe_track_slot(&mut self, slot: usize, value: Option<&str>) {
+        let value = match value {
+            Some("no") => Some(None),
+            Some(value) => value.parse::<i64>().ok().map(Some),
+            None => None,
+        };
+        self.observed_tracks[slot] = value;
+        if let Some(id) = value {
+            let targets = &mut self.snapshot.selected_tracks;
+            match slot {
+                0 => targets.audio_id = id,
+                1 => targets.primary_subtitle_id = id,
+                _ => targets.secondary_subtitle_id = id,
+            }
+        }
+        self.rebuild_media_spec();
+    }
+
+    fn refresh_track_slots(&mut self, mpv: &MpvProperties<'_>) {
+        for (slot, name) in ["aid", "sid", "secondary-sid"].into_iter().enumerate() {
+            self.observe_track_slot(slot, mpv.string(name).as_deref());
+        }
+    }
+
+    fn refresh_file_format(&mut self, mpv: &MpvProperties<'_>) {
+        let positive = |key| mpv.value(key).and_then(|v| v.as_f64()).filter(|v| *v > 0.0);
+        self.file_format = mpv.string("file-format");
+        self.container_fps = positive("container-fps");
+        self.estimated_fps = positive("estimated-vf-fps");
+        self.audio_bitrate = positive("audio-bitrate");
+        self.rebuild_media_spec();
+    }
+
+    fn refresh_capabilities(&mut self, mpv: &MpvProperties<'_>, prefs: &PlayerRuntimePrefs) {
+        self.snapshot.current_vo = mpv.string("current-vo");
+        self.snapshot.capabilities.current_ao = mpv.string("current-ao");
+        self.snapshot.capabilities.audio_exclusive_active = self.wasapi_exclusive
+            && self.snapshot.capabilities.current_ao.as_deref() == Some("wasapi");
+        let gpu = matches!(
+            self.snapshot.current_vo.as_deref(),
+            Some("gpu" | "gpu-next")
+        );
+        self.snapshot.capabilities.supports_hdr_hint =
+            gpu && mpv.string("target-colorspace-hint").is_some();
+        self.snapshot.capabilities.supports_inverse_tone_mapping =
+            self.snapshot.current_vo.as_deref() == Some("gpu-next")
+                && mpv.string("inverse-tone-mapping").is_some();
+        self.snapshot.capabilities.supports_secondary_sub = mpv.string("secondary-sid").is_some();
+        self.update_hwdec_current(mpv.string("hwdec-current"));
+        self.update_video_target_params(mpv.value("video-target-params"));
+        prefs.apply_enhancement(mpv, &mut self.snapshot);
+    }
+
+    fn set_delay(&mut self, mpv: &MpvProperties<'_>, value: f64, audio: bool) -> AppResult<()> {
+        let property = if audio { "audio-delay" } else { "sub-delay" };
+        if !mpv.set(property, &value.to_string()) {
+            return Err(AppError::non_retryable(
+                "player.controlFailed",
+                "The selected delay could not be applied",
+            ));
+        }
+        let effective = mpv
+            .value(property)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(value);
+        if audio {
+            self.snapshot.audio_delay_sec = effective;
+        } else {
+            self.snapshot.sub_delay_sec = effective;
+        }
+        Ok(())
+    }
+
+    fn set_tracks(
+        &mut self,
+        mpv: &MpvProperties<'_>,
+        patch: TrackPatch,
+    ) -> AppResult<TrackSelectionPatch> {
+        let current = &self.snapshot.selected_tracks;
+        let old = [
+            current.audio_id,
+            current.primary_subtitle_id,
+            current.secondary_subtitle_id,
+        ];
+        let find = |id, kind| {
+            self.snapshot
+                .tracks
+                .iter()
+                .find(|t| t.id == id && t.kind == kind)
+        };
+        for (choice, kind) in [
+            (patch.audio, "audio"),
+            (patch.primary, "subtitle"),
+            (patch.secondary, "subtitle"),
+        ] {
+            if let TrackChoice::Id(id) = choice {
+                if find(id, kind).is_none() {
+                    return Err(AppError::invalid_arg(
+                        "Unknown track ID or mismatched track type",
+                    ));
+                }
+            }
+        }
+        let mut target = [
+            patch.audio.resolve(old[0]),
+            patch.primary.resolve(old[1]),
+            patch.secondary.resolve(old[2]),
+        ];
+        let primary = target[1].and_then(|id| find(id, "subtitle"));
+        let secondary = target[2].and_then(|id| find(id, "subtitle"));
+        let conflict = subtitle_conflict(primary, secondary);
+        if let Some(conflict) = &conflict {
+            if patch.secondary.changes() || !patch.primary.changes() {
+                let code = if conflict.kind == "dual_image_overlap" {
+                    "player.dualImageSubConflict"
+                } else {
+                    "player.secondaryImageSubUnsupported"
+                };
+                let details = serde_json::json!({
+                    "primaryId": target[1], "secondaryId": conflict.secondary_track_id,
+                    "primaryCodec": conflict.primary_codec, "secondaryCodec": conflict.secondary_codec,
+                });
+                self.snapshot.subtitle_conflict = Some(conflict.clone());
+                return Err(AppError::new(
+                    code,
+                    "This bitmap subtitle cannot be selected as secondary",
+                    false,
+                    Some(details),
+                ));
+            }
+            target[2] = None;
+        }
+        if target[1].is_some() && target[1] == target[2] {
+            if patch.secondary.changes() {
+                return Err(AppError::invalid_arg(
+                    "Primary and secondary subtitles must be different",
+                ));
+            }
+            target[2] = None;
+        }
+        let make_signature = |id, kind| -> Option<TrackSignature> {
+            if let Some(id) = id {
+                let t = find(id, kind)?;
+                // An unnamed, unlabelled track has no stable identity across
+                // sources, so let mpv choose a default on the next load.
+                (t.lang.is_some() || t.title.is_some()).then(|| TrackSignature {
+                    lang: t.lang.clone(),
+                    title: t.title.clone(),
+                })
+            } else {
+                Some(TrackSignature::off())
+            }
+        };
+        let remembered = TrackSelectionPatch {
+            audio: patch
+                .audio
+                .changes()
+                .then(|| make_signature(target[0], "audio"))
+                .flatten(),
+            primary: patch
+                .primary
+                .changes()
+                .then(|| make_signature(target[1], "subtitle"))
+                .flatten(),
+            secondary: (patch.secondary.changes() || old[2] != target[2])
+                .then(|| make_signature(target[2], "subtitle"))
+                .flatten(),
+            ..Default::default()
+        };
+        let names = ["aid", "sid", "secondary-sid"];
+        let set = |slot: usize, id: Option<i64>| {
+            mpv.set(
+                names[slot],
+                &id.map_or_else(|| "no".into(), |id| id.to_string()),
+            )
+        };
+        // Clear the old secondary before swapping subtitle slots.
+        let clear_secondary = old[2].is_some() && (target[1] == old[2] || target[2].is_none());
+        if clear_secondary && !set(2, None) {
+            return Err(AppError::non_retryable(
+                "player.controlFailed",
+                "Could not clear the secondary subtitle",
+            ));
+        }
+        for slot in 0..3 {
+            if old[slot] == target[slot]
+                && !(slot == 2 && clear_secondary && target[slot].is_some())
+            {
+                continue;
+            }
+            if slot == 2 && clear_secondary && target[2].is_none() {
+                continue;
+            }
+            if !set(slot, target[slot]) {
+                for (restore, id) in old.into_iter().enumerate() {
+                    set(restore, id);
+                }
+                self.refresh_track_slots(mpv);
+                return Err(AppError::non_retryable(
+                    "player.controlFailed",
+                    "Could not select the requested tracks",
+                ));
+            }
+        }
+        self.snapshot.subtitle_conflict = conflict;
+        self.refresh_track_slots(mpv);
+        Ok(remembered)
+    }
+}
+
+fn subtitle_conflict(
+    primary: Option<&TrackInfo>,
+    secondary: Option<&TrackInfo>,
+) -> Option<SubtitleConflictInfo> {
+    let secondary = secondary.filter(|track| track.is_image)?;
+    let dual = primary.is_some_and(|track| track.is_image);
+    Some(SubtitleConflictInfo {
+        kind: if dual {
+            "dual_image_overlap"
+        } else {
+            "secondary_image_unsupported"
+        }
+        .into(),
+        primary_track_id: primary.map_or(0, |track| track.id),
+        secondary_track_id: secondary.id,
+        primary_codec: primary.and_then(|track| track.codec.clone()),
+        secondary_codec: secondary.codec.clone(),
+    })
 }
 
 fn format_channel_count(count: u64) -> String {
@@ -1530,6 +2036,7 @@ fn run_actor_thread(
     terminated: Arc<AtomicBool>,
     terminated_tx: tokio::sync::watch::Sender<bool>,
     inject_init_panic: bool,
+    mut prefs: PlayerRuntimePrefs,
 ) {
     let api = match MpvApi::load(resource_dir.as_deref()) {
         Ok(api) => api,
@@ -1602,13 +2109,16 @@ fn run_actor_thread(
         }
     }
 
+    let mut tracker = SessionTracker::default();
+    let mpv = MpvProperties::new(api, handle);
+    prefs.prepare_shaders(resource_dir.as_deref());
+    prefs.apply_all(&mpv, &mut tracker.snapshot, cfg!(test) && wid == 0);
     if init_tx.send(Ok(wake)).is_err() {
         drop(lifecycle_guard);
         return;
     }
 
     let mut shutdown_reply: Option<oneshot::Sender<()>> = None;
-    let mut tracker = SessionTracker::default();
 
     let loop_res = catch_unwind(AssertUnwindSafe(|| {
         run_actor_event_loop(
@@ -1620,6 +2130,7 @@ fn run_actor_thread(
             &title_callback,
             &lifecycle_tx,
             &mut tracker,
+            &mut prefs,
             &mut shutdown_reply,
         );
     }));
@@ -1668,6 +2179,7 @@ fn run_actor_event_loop(
     title_callback: &Arc<dyn Fn(String) + Send + Sync>,
     lifecycle_tx: &Option<tokio::sync::mpsc::Sender<PlayerLifecycle>>,
     tracker: &mut SessionTracker,
+    prefs: &mut PlayerRuntimePrefs,
     shutdown_reply: &mut Option<oneshot::Sender<()>>,
 ) {
     let now = Instant::now();
@@ -1682,6 +2194,7 @@ fn run_actor_event_loop(
     let mut lifecycle_progress_immediate = false;
     let mut should_exit = false;
 
+    let mpv = MpvProperties::new(api, handle);
     info!(wid, "mpv-actor loop started");
 
     while !should_exit {
@@ -1705,8 +2218,22 @@ fn run_actor_event_loop(
                     headers,
                     start_secs,
                     sub_files,
+                    options,
                     reply,
                 } => {
+                    if !tracker.accepts_command(options.expected_gen)
+                        || options.expected_gen.is_some()
+                            && tracker.snapshot.phase == PlayerPhase::Idle
+                    {
+                        let _ = reply.send(Err("The playback generation changed".into()));
+                        continue;
+                    }
+                    if matches!(origin, MediaOrigin::UserExternalSubtitle { .. }) {
+                        let _ = reply.send(Err(
+                            "External subtitle origin is only valid for subtitles".into(),
+                        ));
+                        continue;
+                    }
                     let validated_main = match validate_media_target(&url, &origin) {
                         Ok(v) => v,
                         Err(err) => {
@@ -1754,6 +2281,20 @@ fn run_actor_event_loop(
                                 title,
                                 entry_id,
                             );
+                            tracker.snapshot.load_reason = options.reason;
+                            tracker.snapshot.suppress_startup_feedback =
+                                options.reason == LoadReason::Relink;
+                            tracker.remembered_tracks = options.tracks;
+                            for key in prefs.clear_session().keys() {
+                                prefs.apply(key, &mpv, &mut tracker.snapshot);
+                            }
+                            mpv.set("aid", "auto");
+                            mpv.set("sid", "auto");
+                            mpv.set("secondary-sid", "no");
+                            mpv.number("audio-delay", 0.0);
+                            mpv.number("sub-delay", 0.0);
+                            tracker.snapshot.audio_delay_sec = 0.0;
+                            tracker.snapshot.sub_delay_sec = 0.0;
                             if let Some(ended) = prev_ended {
                                 emit_lifecycle(lifecycle_tx, ended);
                             }
@@ -1901,6 +2442,7 @@ fn run_actor_event_loop(
                     match unsafe { api.set_property_f64(handle, "speed", clamped) } {
                         Ok(()) => {
                             tracker.snapshot.rate = clamped;
+                            prefs.session_override("controls.defaultRate", clamped);
                             snapshot_dirty = true;
                             snapshot_force_immediate = true;
                             let _ = reply.send(Ok(tracker.snapshot.clone()));
@@ -1916,33 +2458,183 @@ fn run_actor_event_loop(
                     origin,
                     title,
                     lang,
+                    select_primary,
                     reply,
                 } => {
-                    if tracker.snapshot.generation != expected_gen || tracker.snapshot.phase == PlayerPhase::Idle {
-                        let _ = reply.send(Err(
-                            "Playback generation changed before subtitle could be attached".into(),
-                        ));
+                    if tracker.snapshot.generation != expected_gen
+                        || tracker.snapshot.phase == PlayerPhase::Idle
+                    {
+                        let _ = reply.send(Err(tuning::stale_generation()));
                         continue;
                     }
                     let validated = match validate_media_target(&path, &origin) {
                         Ok(v) => v,
                         Err(e) => {
-                            let _ = reply.send(Err(e));
+                            let _ = reply
+                                .send(Err(AppError::non_retryable("player.subtitleInvalid", e)));
                             continue;
                         }
                     };
                     let title_s = title.unwrap_or_default();
                     let lang_s = lang.unwrap_or_default();
-                    let mut args: Vec<&str> = vec!["sub-add", validated.as_str(), "select"];
+                    // Leave both slots intact when the caller intends to use the secondary slot.
+                    let select = if select_primary { "select" } else { "auto" };
+                    let mut args: Vec<&str> = vec!["sub-add", validated.as_str(), select];
                     if !title_s.is_empty() || !lang_s.is_empty() {
                         args.push(title_s.as_str());
                     }
                     if !lang_s.is_empty() {
                         args.push(lang_s.as_str());
                     }
+                    tracker.update_track_list(mpv.value("track-list"));
+                    let previous_ids: Vec<_> = tracker
+                        .snapshot
+                        .tracks
+                        .iter()
+                        .filter(|track| track.kind == "subtitle")
+                        .map(|track| track.id)
+                        .collect();
                     let res = unsafe { api.command(handle, &args) }
-                        .map_err(|e| format!("libmpv sub-add failed: {e}"));
+                        .map_err(|e| {
+                            AppError::non_retryable(
+                                "player.subtitleInvalid",
+                                format!("libmpv sub-add failed: {e}"),
+                            )
+                        })
+                        .and_then(|()| {
+                            tracker.update_track_list(mpv.value("track-list"));
+                            tracker.refresh_track_slots(&mpv);
+                            prefs.apply("subtitle.imageScale", &mpv, &mut tracker.snapshot);
+                            snapshot_dirty = true;
+                            snapshot_force_immediate = true;
+                            let track_id = tracker
+                                .snapshot
+                                .tracks
+                                .iter()
+                                .find(|track| {
+                                    track.kind == "subtitle"
+                                        && track.is_external
+                                        && !previous_ids.contains(&track.id)
+                                })
+                                .map(|track| track.id)
+                                .ok_or_else(|| {
+                                    AppError::non_retryable(
+                                        "player.subtitleInvalid",
+                                        "libmpv did not report a new external subtitle track",
+                                    )
+                                })?;
+                            Ok(SubtitleAttachment {
+                                track_id,
+                                snapshot: tracker.snapshot.clone(),
+                            })
+                        });
                     let _ = reply.send(res);
+                }
+                ActorCommand::SetTracks {
+                    expected_gen,
+                    patch,
+                    reply,
+                } => {
+                    let result = ready_for_control(tracker, expected_gen).and_then(|()| {
+                        tracker.refresh_track_slots(&mpv);
+                        let remembered = tracker.set_tracks(&mpv, patch)?;
+                        prefs.apply("subtitle.imageScale", &mpv, &mut tracker.snapshot);
+                        Ok((tracker.snapshot.clone(), remembered))
+                    });
+                    snapshot_dirty = true;
+                    snapshot_force_immediate = true;
+                    let _ = reply.send(result);
+                }
+                ActorCommand::SetAudioDelay {
+                    expected_gen,
+                    delay,
+                    reply,
+                } => {
+                    let result = ready_for_control(tracker, expected_gen)
+                        .and_then(|()| tracker.set_delay(&mpv, delay, true))
+                        .map(|()| tracker.snapshot.clone());
+                    snapshot_dirty = true;
+                    let _ = reply.send(result);
+                }
+                ActorCommand::SetSubDelay {
+                    expected_gen,
+                    delay,
+                    reply,
+                } => {
+                    let result = ready_for_control(tracker, expected_gen)
+                        .and_then(|()| tracker.set_delay(&mpv, delay, false))
+                        .map(|()| tracker.snapshot.clone());
+                    snapshot_dirty = true;
+                    let _ = reply.send(result);
+                }
+                ActorCommand::ApplySubtitleStyle {
+                    expected_gen,
+                    patch,
+                    reply,
+                }
+                | ActorCommand::SetVideoTuning {
+                    expected_gen,
+                    patch,
+                    reply,
+                } => {
+                    let result = ready_for_control(tracker, expected_gen).map(|()| {
+                        let keys: Vec<_> = patch.keys().cloned().collect();
+                        prefs.session_patch(patch);
+                        for key in keys {
+                            prefs.apply(&key, &mpv, &mut tracker.snapshot);
+                        }
+                        tracker.refresh_capabilities(&mpv, prefs);
+                        tracker.snapshot.clone()
+                    });
+                    snapshot_dirty = true;
+                    snapshot_force_immediate = true;
+                    let _ = reply.send(result);
+                }
+                ActorCommand::ApplyRuntimePrefs { record, force } => {
+                    let key = record.key.clone();
+                    if prefs.update(record, force) {
+                        prefs.apply(&key, &mpv, &mut tracker.snapshot);
+                        tracker.refresh_capabilities(&mpv, prefs);
+                        snapshot_dirty = true;
+                    }
+                }
+                ActorCommand::SetSegments {
+                    expected_gen,
+                    segments,
+                } => {
+                    if ready_for_control(tracker, expected_gen).is_ok() {
+                        tracker.snapshot.segments = segments;
+                        snapshot_dirty = true;
+                        snapshot_force_immediate = true;
+                    }
+                }
+                ActorCommand::Screenshot {
+                    expected_gen,
+                    data_dir,
+                    mode,
+                    reply,
+                } => {
+                    let result = ready_for_control(tracker, expected_gen).and_then(|()| {
+                        if !tracker.snapshot.vo_configured {
+                            return Err(AppError::non_retryable(
+                                "player.notReady",
+                                "The video output is not configured",
+                            ));
+                        }
+                        let position = mpv
+                            .value("time-pos")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(tracker.snapshot.position);
+                        local_media::write_screenshot(
+                            &data_dir,
+                            tracker.snapshot.title.as_deref().unwrap_or("video"),
+                            position,
+                            |path| unsafe {
+                                api.command(handle, &["screenshot-to-file", path, mode.as_str()])
+                            },
+                        )
+                    });
+                    let _ = reply.send(result);
                 }
                 ActorCommand::Stop { reply } => {
                     let res = unsafe { api.command(handle, &["stop"]) };
@@ -1965,6 +2657,12 @@ fn run_actor_event_loop(
                 }
                 ActorCommand::GetSnapshot { reply } => {
                     let _ = reply.send(tracker.snapshot.clone());
+                }
+                ActorCommand::GetRetryPosition {
+                    expected_gen,
+                    reply,
+                } => {
+                    let _ = reply.send(tracker.retry_position(expected_gen));
                 }
                 ActorCommand::Attach {
                     channel,
@@ -2034,6 +2732,7 @@ fn run_actor_event_loop(
                 paused: tracker.snapshot.paused,
                 paused_for_cache: tracker.snapshot.paused_for_cache,
                 cache_duration: tracker.snapshot.cache_duration,
+                cache_speed_kbps: tracker.snapshot.cache_speed_kbps,
             });
         }
 
@@ -2093,7 +2792,36 @@ fn run_actor_event_loop(
                 }
                 MPV_EVENT_LOG_MESSAGE => {
                     if !ev.data.is_null() {
-                        handle_log_message(unsafe { &*(ev.data.cast::<MpvEventLogMessage>()) });
+                        let message = unsafe { &*(ev.data.cast::<MpvEventLogMessage>()) };
+                        handle_log_message(message);
+                        if tracker.is_active_gen_current()
+                            && !message.prefix.is_null()
+                            && !message.text.is_null()
+                        {
+                            let prefix = unsafe { std::ffi::CStr::from_ptr(message.prefix) }
+                                .to_string_lossy();
+                            let text =
+                                unsafe { std::ffi::CStr::from_ptr(message.text) }.to_string_lossy();
+                            if prefix.ends_with("/wasapi") && text.starts_with("Accepted as ") {
+                                tracker.wasapi_exclusive = text.trim_end().ends_with("(exclusive)");
+                                tracker.refresh_capabilities(&mpv, prefs);
+                                snapshot_dirty = true;
+                            } else if text.contains("Failed to initialize audio driver 'wasapi'")
+                                && mpv.string("audio-exclusive").as_deref() == Some("yes")
+                            {
+                                tracker.wasapi_exclusive = false;
+                                mpv.set("audio-exclusive", "no");
+                                let _ = unsafe { api.command(handle, &["ao-reload"]) };
+                                snapshot_dirty = true;
+                            } else if message.log_level <= 20
+                                && prefix.starts_with("vo/")
+                                && text.to_ascii_lowercase().contains("shader")
+                            {
+                                prefs.reject_active_shader(&mut tracker.snapshot);
+                                prefs.apply_enhancement(&mpv, &mut tracker.snapshot);
+                                snapshot_dirty = true;
+                            }
+                        }
                     }
                 }
                 MPV_EVENT_START_FILE => {
@@ -2146,6 +2874,27 @@ fn run_actor_event_loop(
                         {
                             tracker.update_audio_params(ap);
                         }
+                        tracker.refresh_track_slots(&mpv);
+                        tracker.update_chapter_list(mpv.value("chapter-list"));
+                        tracker.refresh_file_format(&mpv);
+                        let remembered = tracker.remembered_tracks.take();
+                        let auto_tracks =
+                            prefs.automatic_tracks(&tracker.snapshot, remembered.as_ref());
+                        let _ = tracker.set_tracks(&mpv, auto_tracks);
+                        if let Some(remembered) = remembered {
+                            let _ = tracker.set_delay(
+                                &mpv,
+                                remembered.audio_delay_ms.unwrap_or(0) as f64 / 1000.0,
+                                true,
+                            );
+                            let _ = tracker.set_delay(
+                                &mpv,
+                                remembered.subtitle_delay_ms.unwrap_or(0) as f64 / 1000.0,
+                                false,
+                            );
+                        }
+                        prefs.apply("subtitle.imageScale", &mpv, &mut tracker.snapshot);
+                        tracker.refresh_capabilities(&mpv, prefs);
                         emit_lifecycle(
                             lifecycle_tx,
                             PlayerLifecycle::FileLoaded {
@@ -2247,6 +2996,18 @@ fn run_actor_event_loop(
                         &mut lifecycle_progress_dirty,
                         &mut lifecycle_progress_immediate,
                     );
+                    if tracker.is_active_gen_current() {
+                        match ev.reply_userdata {
+                            PROP_TRACK_LIST | PROP_AID | PROP_SID | PROP_SECONDARY_SID => {
+                                tracker.refresh_track_slots(&mpv);
+                                prefs.apply("subtitle.imageScale", &mpv, &mut tracker.snapshot);
+                            }
+                            PROP_CURRENT_VO | PROP_CURRENT_AO => {
+                                tracker.refresh_capabilities(&mpv, prefs)
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -2279,7 +3040,7 @@ fn configure_and_initialize(
             api.set_option_string(handle, "hwdec", "no")?;
         }
         api.initialize(handle)?;
-        api.request_log_messages(handle, "info")?;
+        api.request_log_messages(handle, "v")?;
 
         // Observe playback, buffering, capability, and track properties.
         api.observe_property(handle, PROP_TIME_POS, "time-pos", MPV_FORMAT_DOUBLE)?;
@@ -2333,8 +3094,9 @@ fn configure_and_initialize(
         )?;
         api.observe_property(handle, PROP_EOF_REACHED, "eof-reached", MPV_FORMAT_FLAG)?;
 
-        // Default initial volume 80% matching snapshot contract.
-        let _ = api.set_property_f64(handle, "volume", 80.0);
+        for &(id, name, format) in PHASE5_OBSERVERS {
+            api.observe_property(handle, id, name, format)?;
+        }
     }
     Ok(())
 }
@@ -2512,6 +3274,51 @@ fn handle_property_change(
     }
 
     match prop_id {
+        PROP_AID | PROP_SID | PROP_SECONDARY_SID => {
+            tracker.observe_track_slot(
+                (prop_id - PROP_AID) as usize,
+                read_prop_string(prop).as_deref(),
+            );
+            *snapshot_dirty = true;
+        }
+        PROP_AUDIO_DELAY | PROP_SUB_DELAY => {
+            if let Some(delay) = read_prop_f64(prop).filter(|v| v.is_finite()) {
+                if prop_id == PROP_AUDIO_DELAY {
+                    tracker.snapshot.audio_delay_sec = delay;
+                } else {
+                    tracker.snapshot.sub_delay_sec = delay;
+                }
+                *snapshot_dirty = true;
+            }
+        }
+        PROP_FILE_FORMAT | PROP_CONTAINER_FPS | PROP_ESTIMATED_FPS | PROP_AUDIO_BITRATE => {
+            let number = || read_prop_f64(prop).filter(|v| v.is_finite() && *v > 0.0);
+            match prop_id {
+                PROP_FILE_FORMAT => tracker.file_format = read_prop_string(prop),
+                PROP_CONTAINER_FPS => tracker.container_fps = number(),
+                PROP_ESTIMATED_FPS => tracker.estimated_fps = number(),
+                _ => tracker.audio_bitrate = number(),
+            }
+            tracker.rebuild_media_spec();
+            *snapshot_dirty = true;
+        }
+        PROP_CACHE_SPEED => {
+            tracker.snapshot.cache_speed_kbps =
+                if prop.format == MPV_FORMAT_INT64 && !prop.data.is_null() {
+                    let bytes = unsafe { *prop.data.cast::<i64>() };
+                    const BYTES_PER_KILOBIT: u64 = 1_000 / 8;
+                    u64::try_from(bytes)
+                        .ok()
+                        .and_then(|n| (n / BYTES_PER_KILOBIT).try_into().ok())
+                } else {
+                    None
+                };
+            *tick_dirty = true;
+        }
+        PROP_CURRENT_AO => {
+            tracker.snapshot.capabilities.current_ao = read_prop_string(prop);
+            *snapshot_dirty = true;
+        }
         PROP_TIME_POS => {
             if let Some(pos) = read_prop_f64(prop) {
                 tracker.snapshot.position = pos.max(0.0);
@@ -2521,7 +3328,17 @@ fn handle_property_change(
         }
         PROP_DURATION => {
             if let Some(dur) = read_prop_f64(prop) {
+                let duration_became_known = tracker.snapshot.duration <= 0.0 && dur > 0.0;
                 tracker.snapshot.duration = dur.max(0.0);
+                if tracker.file_loaded_for_gen && duration_became_known {
+                    emit_lifecycle(
+                        lifecycle_tx,
+                        PlayerLifecycle::TimelineChanged {
+                            gen: tracker.snapshot.generation,
+                            duration_became_known,
+                        },
+                    );
+                }
                 *tick_dirty = true;
                 *snapshot_dirty = true;
                 *snapshot_force_immediate = true;
@@ -2615,7 +3432,17 @@ fn handle_property_change(
             *snapshot_force_immediate = true;
         }
         PROP_CHAPTER_LIST => {
+            let previous = std::mem::take(&mut tracker.snapshot.chapters);
             tracker.update_chapter_list(read_prop_node(prop));
+            if tracker.file_loaded_for_gen && previous != tracker.snapshot.chapters {
+                emit_lifecycle(
+                    lifecycle_tx,
+                    PlayerLifecycle::TimelineChanged {
+                        gen: tracker.snapshot.generation,
+                        duration_became_known: false,
+                    },
+                );
+            }
             *snapshot_dirty = true;
             *snapshot_force_immediate = true;
         }
@@ -2631,6 +3458,140 @@ fn handle_property_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_shader_resets_requested_and_active_presets() {
+        use super::super::VideoEnhancement::{Anime4kFast, Cas, Off};
+        let mut prefs = PlayerRuntimePrefs::default();
+        let mut snapshot = PlayerSnapshot {
+            video_enhancement: Anime4kFast,
+            active_video_enhancement: Anime4kFast,
+            ..Default::default()
+        };
+        snapshot.capabilities.available_enhancements = vec![Off, Cas, Anime4kFast];
+        prefs.reject_active_shader(&mut snapshot);
+        assert_eq!(snapshot.video_enhancement, Off);
+        assert_eq!(snapshot.active_video_enhancement, Off);
+        assert_eq!(snapshot.rejected_video_enhancement, Some(Anime4kFast));
+        assert_eq!(snapshot.capabilities.available_enhancements, vec![Off, Cas]);
+    }
+
+    #[test]
+    fn retry_position_is_current_only_after_the_initial_seek_completes() {
+        let mut tracker = SessionTracker::default();
+        let (gen, _) = tracker.begin_load("demo.mp4".into(), None, 1);
+        tracker.snapshot.position = 82.5;
+        assert_eq!(
+            tracker.retry_position(gen).unwrap_err().code,
+            "player.notReady"
+        );
+        tracker.snapshot.phase = PlayerPhase::Error;
+        assert_eq!(tracker.retry_position(gen).unwrap(), None);
+        tracker.file_loaded_for_gen = true;
+        assert_eq!(tracker.retry_position(gen).unwrap(), None);
+        tracker.playback_restarted_for_gen = true;
+        assert_eq!(
+            tracker.retry_position(gen).unwrap(),
+            Some(Ticks(825_000_000))
+        );
+        assert_eq!(
+            tracker.retry_position(gen + 1).unwrap_err().code,
+            "player.staleGeneration"
+        );
+    }
+
+    #[test]
+    fn stopping_clears_session_tuning_and_timeline_state() {
+        let mut tracker = SessionTracker::default();
+        tracker.begin_load("demo.mp4".into(), None, 1);
+        tracker.snapshot.segments.push(SegmentInfo {
+            id: "intro".into(),
+            kind: "intro".into(),
+            start: 10.0,
+            end: 22.0,
+            source: "manual".into(),
+        });
+        tracker.snapshot.subtitle_conflict = Some(SubtitleConflictInfo {
+            kind: "dual_image_overlap".into(),
+            primary_track_id: 1,
+            secondary_track_id: 2,
+            primary_codec: None,
+            secondary_codec: None,
+        });
+        tracker.snapshot.cache_speed_kbps = Some(640);
+        tracker.snapshot.demuxer_cache_bytes = Some(Bytes(2000));
+        tracker.snapshot.audio_delay_sec = 1.0;
+        tracker.snapshot.sub_delay_sec = -0.5;
+        assert!(tracker.on_stop_requested().is_some());
+        assert_eq!(tracker.snapshot.phase, PlayerPhase::Idle);
+        assert!(tracker.snapshot.segments.is_empty());
+        assert_eq!(tracker.snapshot.subtitle_conflict, None);
+        assert_eq!(tracker.snapshot.cache_speed_kbps, None);
+        assert_eq!(tracker.snapshot.demuxer_cache_bytes, None);
+        assert_eq!(tracker.snapshot.audio_delay_sec, 0.0);
+        assert_eq!(tracker.snapshot.sub_delay_sec, 0.0);
+    }
+
+    #[test]
+    fn cache_telemetry_serializes_kilobits_per_second_and_decimal_bytes() {
+        let mut tracker = SessionTracker::default();
+        tracker.begin_load("movie.mp4".into(), None, 1);
+        assert!(tracker.on_start_file(1));
+
+        let mut bytes_per_second = 1_000_000_i64;
+        let property = MpvEventProperty {
+            name: std::ptr::null(),
+            format: MPV_FORMAT_INT64,
+            data: std::ptr::from_mut(&mut bytes_per_second).cast(),
+        };
+        let mut tick_dirty = false;
+        handle_property_change(
+            PROP_CACHE_SPEED,
+            &property,
+            &mut tracker,
+            &None,
+            &mut tick_dirty,
+            &mut false,
+            &mut false,
+            &mut false,
+            &mut false,
+            &mut false,
+        );
+        assert!(tick_dirty);
+        tracker.update_demuxer_cache_state(Some(serde_json::json!({
+            "fw-bytes": 9_007_199_254_740_993_u64,
+        })));
+        let wire = serde_json::to_value(tracker.snapshot).unwrap();
+        assert_eq!(wire["cacheSpeedKbps"], 8_000);
+        assert_eq!(wire["demuxerCacheBytes"], "9007199254740993");
+    }
+
+    #[test]
+    fn direct_subtitle_slots_override_track_array_order() {
+        let mut tracker = SessionTracker::default();
+        tracker.observe_track_slot(1, Some("9"));
+        tracker.observe_track_slot(2, Some("2"));
+        tracker.update_track_list(Some(serde_json::json!([
+            {"id": 2, "type": "sub", "selected": true, "codec": "ass"},
+            {"id": 9, "type": "sub", "selected": true, "codec": "hdmv_pgs_subtitle"}
+        ])));
+        let selected = &tracker.snapshot.selected_tracks;
+        assert_eq!(selected.primary_subtitle_id, Some(9));
+        assert_eq!(selected.secondary_subtitle_id, Some(2));
+        assert!(is_image_subtitle_codec(None, Some("test.SUP")));
+        assert!(!is_image_subtitle_codec(Some("microdvd"), Some("test.sub")));
+        let image = &tracker.snapshot.tracks[1];
+        let text = &tracker.snapshot.tracks[0];
+        assert_eq!(
+            subtitle_conflict(Some(image), Some(image)).unwrap().kind,
+            "dual_image_overlap"
+        );
+        assert_eq!(
+            subtitle_conflict(Some(text), Some(image)).unwrap().kind,
+            "secondary_image_unsupported"
+        );
+        assert!(subtitle_conflict(Some(image), Some(text)).is_none());
+    }
 
     #[test]
     fn test_generation_isolation_and_end_file_semantics() {

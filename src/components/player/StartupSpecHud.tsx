@@ -1,95 +1,57 @@
-import type { MediaSpec } from "@/types/player";
+import { useEffect, useRef, useState } from "react";
+import type { PlayerSnapshot } from "@/types/player";
 
-interface StartupSpecHudProps {
-  visible: boolean;
-  spec: MediaSpec | null | undefined;
-  currentVo?: string | null;
-  hwdecCurrent?: string | null;
-  generation: number;
-  titleLabel: string;
-  emptyLabel: string;
+export function formatKbps(value?: number | null) {
+  if (!value || value < 0) return "";
+  return value < 1000 ? `${value} kbps` : `${(value / 1000).toFixed(1)} Mbps`;
 }
 
-export function StartupSpecHud({
-  visible,
-  spec,
-  currentVo,
-  hwdecCurrent,
-  generation,
-  titleLabel,
-  emptyLabel,
-}: StartupSpecHudProps) {
-  if (!visible) return null;
+export function startupSpecs(snapshot: PlayerSnapshot) {
+  const { mediaSpec: spec } = snapshot;
+  const range = spec?.dynamicRange?.toUpperCase() === "SDR" ? null : spec?.dynamicRange;
+  const audio = spec?.audioCodec;
+  const badges = [...new Set([
+    spec?.resolutionLabel, spec?.dolbyVisionProfile || range,
+    spec?.isAtmos ? "Atmos" : null,
+    /truehd|dts|flac|^dd/i.test(audio ?? "") ? audio : null,
+  ].filter((entry): entry is string => Boolean(entry)))];
+  const secondary = [
+    [spec?.videoCodec, spec?.bitDepth ? `${spec.bitDepth}-bit` : ""].filter(Boolean).join(" "),
+    spec?.fps && spec.fps > 0 ? `${Number(spec.fps.toFixed(3))} fps` : "",
+    formatKbps(spec?.bitrateKbps),
+    [audio, spec?.audioChannels].filter(Boolean).join(" "),
+    [snapshot.hwdecCurrent ?? spec?.hwdec, snapshot.currentVo].filter(Boolean).join("/"),
+  ].filter(Boolean).join(" · ");
+  return { badges, secondary };
+}
 
-  const primaryBadges: string[] = [];
-  if (spec?.resolutionLabel) primaryBadges.push(spec.resolutionLabel);
-  if (spec?.dynamicRange) primaryBadges.push(spec.dynamicRange);
-  if (spec?.dolbyVisionProfile && spec.dolbyVisionProfile !== spec.dynamicRange) {
-    primaryBadges.push(spec.dolbyVisionProfile);
-  }
-  if (spec?.isAtmos) primaryBadges.push("Atmos");
-
-  const secondaryParts: string[] = [];
-  if (spec?.videoCodec) {
-    secondaryParts.push(
-      spec.bitDepth ? `${spec.videoCodec} ${spec.bitDepth}-bit` : spec.videoCodec,
-    );
-  }
-  if (spec?.fps) {
-    secondaryParts.push(`${spec.fps.toFixed(3).replace(/\.000$/, "")} fps`);
-  }
-  if (spec?.bitrateKbps) {
-    secondaryParts.push(`${(spec.bitrateKbps / 1000).toFixed(1)} Mbps`);
-  }
-  if (spec?.audioCodec) {
-    secondaryParts.push(
-      spec.audioChannels
-        ? `${spec.audioCodec} ${spec.audioChannels}`
-        : spec.audioCodec,
-    );
-  }
-  const effectiveHwdec = hwdecCurrent ?? spec?.hwdec;
-  if (effectiveHwdec) secondaryParts.push(`hw:${effectiveHwdec}`);
-  if (currentVo) secondaryParts.push(`vo:${currentVo}`);
-
-  const hasContent = Boolean(spec || currentVo || hwdecCurrent);
-
-  return (
-    <div
-      className="rex-player-glass pointer-events-auto w-[290px] max-w-[360px] rounded-[14px] px-3.5 py-2.5 text-white transition-opacity duration-150"
-      role="status"
-      aria-live="polite"
-    >
-      <div className="flex items-center justify-between text-[11px] text-white/60">
-        <span className="font-medium tracking-wide">{titleLabel}</span>
-        <span className="tabular-nums">gen #{generation}</span>
-      </div>
-
-      {hasContent ? (
-        <div className="mt-2 space-y-1.5">
-          {primaryBadges.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {primaryBadges.map((badge) => (
-                <span
-                  key={badge}
-                  className="rounded-[6px] border border-white/20 bg-white/12 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-white"
-                >
-                  {badge}
-                </span>
-              ))}
-            </div>
-          )}
-          {secondaryParts.length > 0 && (
-            <div className="truncate text-[11px] text-white/75 tabular-nums">
-              {secondaryParts.join(" · ")}
-            </div>
-          )}
-        </div>
-      ) : (
-        <p className="mt-1.5 text-[11px] leading-relaxed text-white/65">
-          {emptyLabel}
-        </p>
-      )}
-    </div>
-  );
+export function StartupSpecHud({ snapshot, enabled, pinned, suppressed, emptyLabel }: {
+  snapshot: PlayerSnapshot; enabled: boolean; pinned: boolean; suppressed: boolean; emptyLabel: string;
+}) {
+  const { badges, secondary } = startupSpecs(snapshot);
+  const hasContent = badges.length > 0 || Boolean(secondary);
+  const seen = useRef(0);
+  const [phase, setPhase] = useState<{ generation: number; value: "shown" | "leaving" } | null>(null);
+  const { generation, hudShown, suppressStartupFeedback, loadReason } = snapshot;
+  useEffect(() => {
+    if (!enabled || !hasContent || !hudShown || generation <= 0 || suppressStartupFeedback || loadReason === "relink" || seen.current === generation) return;
+    seen.current = generation;
+    setPhase({ generation, value: "shown" });
+  }, [enabled, generation, hasContent, hudShown, suppressStartupFeedback, loadReason]);
+  useEffect(() => {
+    if (!phase) return;
+    const timer = window.setTimeout(() => setPhase(
+      phase.value === "shown" ? { ...phase, value: "leaving" } : null,
+    ), phase.value === "shown" ? 2760 : 180);
+    return () => window.clearTimeout(timer);
+  }, [phase]);
+  if (suppressed || (!pinned && (!enabled || phase?.generation !== generation))) return null;
+  return <div className="player-hud rex-player-glass tabular-nums" data-testid="startup-spec-hud"
+    data-phase={pinned ? "pinned" : phase?.value} role="status" aria-live="polite">
+    {badges.length > 0 && <div data-testid="startup-spec-badges" className="player-hud-badges">
+      {badges.map((badge) => <span key={badge} data-accent={/4k|hdr|^dv|hlg|atmos|dts:x/i.test(badge)}>{badge}</span>)}
+    </div>}
+    {secondary && <div data-testid="startup-spec-secondary" title={secondary} className="truncate">{secondary}</div>}
+    {!hasContent && pinned && <span>{emptyLabel}</span>}
+  </div>;
 }

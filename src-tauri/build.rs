@@ -73,6 +73,26 @@ fn main() {
         "rexscript_get_danmu_comments",
         "rexscript_list_subtitles",
         "rexscript_apply_subtitle",
+        // Phase 5 Player
+        "player_set_tracks",
+        "player_set_audio_delay",
+        "player_set_sub_delay",
+        "player_apply_subtitle_style",
+        "player_set_video_tuning",
+        "player_capture_screenshot",
+        "player_pick_and_add_subtitle",
+        "player_import_local_danmu",
+        "player_get_session_context",
+        "player_list_season_episodes",
+        "player_switch_source",
+        "player_switch_episode",
+        "player_retry_current",
+        "player_skip_list",
+        "player_skip_upsert_manual",
+        "player_skip_delete_manual",
+        "player_list_media_modules",
+        "player_update_preference",
+        "player_update_preferences",
         // Phase 4 Window, About & Settings batch/reset
         "window_get_state",
         "window_save_settings_pane",
@@ -142,6 +162,12 @@ fn main() {
         "drivemby_get_genres",
     ]);
 
-    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(app_manifest))
-        .expect("failed to run tauri-build");
+    tauri_build::try_build(
+        tauri_build::Attributes::new()
+            .app_manifest(app_manifest)
+            .windows_attributes(
+                tauri_build::WindowsAttributes::new().app_manifest(include_str!("rex.manifest")),
+            ),
+    )
+    .expect("failed to run tauri-build");
 }

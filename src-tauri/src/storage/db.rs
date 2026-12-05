@@ -31,9 +31,9 @@ pub const MAIN_DB_APPLICATION_ID: i32 = 0x5245_5831;
 pub const CACHE_DB_APPLICATION_ID: i32 = 0x5245_5843;
 
 /// Current schema version for `rex.db`.
-pub const LATEST_MAIN_SCHEMA_VERSION: u32 = 4;
+pub const LATEST_MAIN_SCHEMA_VERSION: u32 = 5;
 /// Current schema version for `cache.db`.
-pub const LATEST_CACHE_SCHEMA_VERSION: u32 = 3;
+pub const LATEST_CACHE_SCHEMA_VERSION: u32 = 4;
 
 const READ_POOL_SIZE: usize = 2;
 
@@ -521,7 +521,57 @@ CREATE TABLE service_configs (
 CREATE INDEX idx_service_configs_kind
     ON service_configs(service_kind);
 "#,
+    },
+    Migration {
+        version: 5,
+        sql: r#"
+ALTER TABLE track_selections ADD COLUMN audio_delay_ms INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE skip_segments RENAME TO skip_segments_v4;
+
+CREATE TABLE skip_segments (
+    id TEXT PRIMARY KEY,
+    catalog_id TEXT REFERENCES catalogs(id) ON DELETE CASCADE,
+    media_key TEXT NOT NULL CHECK(length(trim(media_key)) > 0 AND length(media_key) <= 256),
+    season INTEGER,
+    episode INTEGER,
+    kind TEXT NOT NULL CHECK(kind IN ('intro','credits','recap','preview','clips','custom')),
+    anchor TEXT NOT NULL DEFAULT 'absolute' CHECK(anchor IN ('absolute','fromEnd')),
+    start_ticks INTEGER NOT NULL,
+    end_ticks INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT 'manual' CHECK(source = 'manual'),
+    title TEXT,
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL,
+    CHECK(start_ticks >= 0 AND end_ticks > start_ticks)
+);
+
+INSERT INTO skip_segments (
+    id, catalog_id, media_key, season, episode, kind, anchor,
+    start_ticks, end_ticks, source, title, created_at, modified_at
+)
+SELECT id, catalog_id, media_key, season, NULL, kind, anchor,
+       start_ticks, end_ticks, 'manual', title, created_at, modified_at
+FROM skip_segments_v4;
+
+DROP TABLE skip_segments_v4;
+
+CREATE INDEX idx_skip_segments_lookup ON skip_segments(catalog_id, media_key, season, episode);
+CREATE INDEX idx_skip_segments_media_key ON skip_segments(media_key, season, episode);
+"#,
 }];
+
+const CACHE_V4_MIGRATION_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS skip_provider_cache (
+    cache_key TEXT PRIMARY KEY,
+    provider TEXT NOT NULL CHECK(provider IN ('emby','theintrodb','introdb','publicmetadb')),
+    media_key TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    stored_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skip_provider_cache_exp ON skip_provider_cache(expires_at);
+"#;
 
 const CACHE_V3_MIGRATION_SQL: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_cache_image_lru
@@ -1252,37 +1302,7 @@ fn try_open_cache(path: &Path) -> AppResult<Connection> {
     if current_version == LATEST_CACHE_SCHEMA_VERSION {
         return Ok(conn);
     }
-    if current_version == 1 {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sqlite_err)?;
-        tx.execute_batch(CACHE_V2_MIGRATION_SQL)
-            .map_err(map_sqlite_err)?;
-        tx.execute_batch(CACHE_V3_MIGRATION_SQL)
-            .map_err(map_sqlite_err)?;
-        tx.execute_batch(&format!(
-            "PRAGMA user_version = {LATEST_CACHE_SCHEMA_VERSION};"
-        ))
-        .map_err(map_sqlite_err)?;
-        tx.commit().map_err(map_sqlite_err)?;
-        info!("Upgraded cache.db in place from v1 to v3 (preserved media/image caches)");
-        return Ok(conn);
-    }
-    if current_version == 2 {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sqlite_err)?;
-        tx.execute_batch(CACHE_V3_MIGRATION_SQL)
-            .map_err(map_sqlite_err)?;
-        tx.execute_batch(&format!(
-            "PRAGMA user_version = {LATEST_CACHE_SCHEMA_VERSION};"
-        ))
-        .map_err(map_sqlite_err)?;
-        tx.commit().map_err(map_sqlite_err)?;
-        info!("Upgraded cache.db in place from v2 to v3 (preserved media/image/script caches)");
-        return Ok(conn);
-    }
-    if current_version != 0 {
+    if current_version > LATEST_CACHE_SCHEMA_VERSION {
         return Err(AppError::non_retryable(
             "storage.cacheVersionMismatch",
             format!("cache.db version v{current_version} != v{LATEST_CACHE_SCHEMA_VERSION}"),
@@ -1292,11 +1312,16 @@ fn try_open_cache(path: &Path) -> AppResult<Connection> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sqlite_err)?;
-    tx.execute_batch(CACHE_SCHEMA_SQL).map_err(map_sqlite_err)?;
-    tx.execute_batch(CACHE_V2_MIGRATION_SQL)
-        .map_err(map_sqlite_err)?;
-    tx.execute_batch(CACHE_V3_MIGRATION_SQL)
-        .map_err(map_sqlite_err)?;
+    for (version, sql) in [
+        (1, CACHE_SCHEMA_SQL),
+        (2, CACHE_V2_MIGRATION_SQL),
+        (3, CACHE_V3_MIGRATION_SQL),
+        (4, CACHE_V4_MIGRATION_SQL),
+    ] {
+        if current_version < version {
+            tx.execute_batch(sql).map_err(map_sqlite_err)?;
+        }
+    }
     tx.execute_batch(&format!("PRAGMA user_version = {LATEST_CACHE_SCHEMA_VERSION};"))
         .map_err(map_sqlite_err)?;
     tx.commit().map_err(map_sqlite_err)?;
@@ -2434,6 +2459,112 @@ mod tests {
         assert_eq!(fk_err.code, "storage.constraint");
 
         db.close().await;
+    }
+
+    #[test]
+    fn phase5_upgrades_v4_business_data_and_v3_cache_in_place() {
+        let dir = TempDir::new("phase5-v4");
+        let main = dir.0.join("rex.db");
+        let fresh = dir.0.join("fresh.db");
+        let old = open_and_migrate_main(&main, &MAIN_MIGRATIONS[..4]).unwrap();
+        old.execute_batch(
+            "INSERT INTO catalogs (id, kind, name, server_url, latest_server_url, user_name, device_id, created_at, modified_at)
+             VALUES ('cat', 'drivemby', 'Catalog', 'https://example.invalid', 'https://example.invalid', 'user', 'device', 1, 1);
+             INSERT INTO skip_segments VALUES ('intro', 'cat', 'drivemby:cat:item:1', 1, 'intro', 'fromEnd', 0, 30000000, 'Intro', 10, 20);
+             INSERT INTO track_selections (catalog_id, item_id, media_source_id, audio_lang, subtitle_delay_ms, updated_at)
+             VALUES ('cat', '1', 'source', 'zho', -400, 20);",
+        ).unwrap();
+        drop(old);
+        let db = open_and_migrate_main(&main, MAIN_MIGRATIONS).unwrap();
+        let new = open_and_migrate_main(&fresh, MAIN_MIGRATIONS).unwrap();
+        let schema = |conn: &Connection| {
+            let mut stmt = conn
+                .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")
+                .unwrap();
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        assert_eq!(schema(&db), schema(&new));
+        let backup = open_readonly_connection(&dir.0.join("rex.db.bak-v4")).unwrap();
+        assert_eq!(
+            backup
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            4
+        );
+        let segment = db.query_row("SELECT source, episode, anchor, start_ticks, end_ticks, title, modified_at FROM skip_segments", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i32>>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, i64>(6)?))
+        }).unwrap();
+        assert_eq!(
+            segment,
+            (
+                "manual".into(),
+                None,
+                "fromEnd".into(),
+                0,
+                30000000,
+                "Intro".into(),
+                20
+            )
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT audio_delay_ms, subtitle_delay_ms FROM track_selections",
+                [],
+                |r| { Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)) }
+            )
+            .unwrap(),
+            (0, -400)
+        );
+        db.execute(
+            "UPDATE skip_segments SET kind = 'recap', episode = 2 WHERE id = 'intro'",
+            [],
+        )
+        .unwrap();
+        assert!(db
+            .execute("UPDATE skip_segments SET source = 'emby'", [])
+            .is_err());
+
+        let cache = dir.0.join("cache.db");
+        let old = Connection::open(&cache).unwrap();
+        for sql in [
+            CACHE_SCHEMA_SQL,
+            CACHE_V2_MIGRATION_SQL,
+            CACHE_V3_MIGRATION_SQL,
+            "PRAGMA user_version = 3;
+             INSERT INTO api_response_cache VALUES ('key', 'cat', 'genres', '{}', 100, 200);",
+        ] {
+            old.execute_batch(sql).unwrap();
+        }
+        drop(old);
+        let db = try_open_cache(&cache).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM api_response_cache", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM skip_provider_cache", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

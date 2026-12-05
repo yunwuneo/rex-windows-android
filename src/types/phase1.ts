@@ -335,8 +335,8 @@ export interface OpenLocalRequest {
 export interface StartPlaybackResponse {
   sessionUuid: string;
   generation: number;
-  playSessionId?: string | null;
-  mediaSourceId?: string | null;
+  playSessionId: string | null;
+  mediaSourceId: string | null;
   transport: "http" | "smb-proxy" | "smb-direct-unc" | "local" | string;
   snapshot: PlayerSnapshot;
 }

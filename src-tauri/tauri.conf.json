@@ -1,6 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Rex",
+  "mainBinaryName": "Rex",
   "version": "0.1.0",
   "identifier": "com.rex.windows",
   "build": {
@@ -25,14 +26,32 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' rex-img: http://rex-img.localhost https://rex-img.localhost data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost rex-img: http://rex-img.localhost https://rex-img.localhost; script-src 'self'; object-src 'none'; base-uri 'self'",
+      "devCsp": "default-src 'self'; img-src 'self' rex-img: http://rex-img.localhost https://rex-img.localhost data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost rex-img: http://rex-img.localhost https://rex-img.localhost ws://localhost:1420; script-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "msi"],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "nsis": {
+        "installMode": "currentUser",
+        "compression": "lzma",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": true,
+        "installerIcon": "icons/icon.ico"
+      },
+      "wix": { "language": ["en-US"] }
+    },
     "resources": [
-      "resources/libmpv-2.dll"
+      "resources/libmpv-2.dll",
+      "resources/libmpv.LICENSE.txt",
+      "resources/cheerio.LICENSE.txt",
+      "resources/shaders/cas.glsl",
+      "resources/shaders/anime4k-fast.glsl",
+      "resources/shaders/anime4k-hq.glsl",
+      "resources/shaders/Anime4K.LICENSE.txt"
     ],
     "icon": [
       "icons/32x32.png",

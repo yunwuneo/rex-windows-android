@@ -1,6 +1,8 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { parseAppError } from "@/lib/errors";
+import { sourcePrefKey } from "@/lib/playbackSourcePreference";
 import type {
   AllowedSettingKey,
   AuthStateEvent,
@@ -22,6 +24,7 @@ import type {
   SetSettingRequest,
   SettingChangedEvent,
   SettingRecord,
+  SmbBindPrefill,
   SmbShareUpsertInput,
   SmbShareView,
   SmbTestResult,
@@ -31,8 +34,21 @@ import type {
   UserDataDto,
 } from "@/types/phase1";
 import type {
+  LocalDanmuImportResultDto,
+  ManualSkipInput,
   PlayerEvent,
+  PlayerEpisodeSummary,
+  PlayerMediaModuleView,
+  PlayerPreferenceRequest,
+  PlayerSessionContextDto,
   PlayerSnapshot,
+  ScreenshotResultDto,
+  SkipSessionStateDto,
+  SourceFallbackEvent,
+  SubtitleAttachment,
+  SubtitleStylePatch,
+  TrackSelectionPatch,
+  VideoTuningPatch,
   WindowStatePayload,
 } from "@/types/player";
 import type {
@@ -156,6 +172,27 @@ export async function focusMainWindow(): Promise<void> {
   await invoke("focus_main_window");
 }
 
+export async function requestPlayerDebugLoad(): Promise<void> {
+  if (!import.meta.env.DEV) return;
+  await focusMainWindow();
+  if (isTauriRuntime()) await emitTo("main", "dev://quick-play-requested");
+}
+
+export function listenPlayerDebugLoad(handler: () => void): Promise<UnlistenFn> {
+  if (!import.meta.env.DEV || !isTauriRuntime()) return Promise.resolve(() => {});
+  return listen("dev://quick-play-requested", handler);
+}
+
+export async function requestPlayerSmbBinding(prefill: SmbBindPrefill | null): Promise<void> {
+  await focusMainWindow();
+  if (isTauriRuntime()) await emitTo("main", "player://bind-smb-requested", prefill);
+}
+
+export function listenPlayerSmbBinding(handler: (prefill: SmbBindPrefill | null) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return Promise.resolve(() => {});
+  return listen<SmbBindPrefill | null>("player://bind-smb-requested", ({ payload }) => handler(payload));
+}
+
 // ---------------------------------------------------------------------------
 // Phase 0 + Phase 1 Player Commands
 // ---------------------------------------------------------------------------
@@ -240,10 +277,108 @@ export async function playerSetTopmost(
   return invoke<WindowStatePayload>("player_set_topmost", { topmost });
 }
 
+export function playerGetSessionContext(expectedGen: number) {
+  return invoke<PlayerSessionContextDto>("player_get_session_context", { expectedGen });
+}
+
+export function playerListSeasonEpisodes(expectedGen: number, seasonId: string) {
+  return invoke<PlayerEpisodeSummary[]>("player_list_season_episodes", { expectedGen, seasonId });
+}
+
+export function playerSwitchSource(expectedGen: number, mediaSourceId?: string, serverLineIndex?: number) {
+  return invoke<StartPlaybackResponse>("player_switch_source", { expectedGen, mediaSourceId, serverLineIndex });
+}
+
+export function playerSwitchEpisode(expectedGen: number, target: { direction?: "previous" | "next"; targetItemId?: string; autoPlay?: boolean }) {
+  return invoke<StartPlaybackResponse>("player_switch_episode", { expectedGen, ...target });
+}
+
+export function playerRetryCurrent(expectedGen?: number) {
+  return invoke<StartPlaybackResponse>("player_retry_current", { expectedGen });
+}
+
+export function playerSetTracks(expectedGen: number, tracks: TrackSelectionPatch) {
+  return invoke<PlayerSnapshot>("player_set_tracks", { expectedGen, ...tracks });
+}
+
+export function playerSetAudioDelay(expectedGen: number, delaySec: number) {
+  return invoke<PlayerSnapshot>("player_set_audio_delay", { expectedGen, delaySec });
+}
+
+export function playerSetSubDelay(expectedGen: number, delaySec: number) {
+  return invoke<PlayerSnapshot>("player_set_sub_delay", { expectedGen, delaySec });
+}
+
+export function playerApplySubtitleStyle(expectedGen: number, style: SubtitleStylePatch, persist = false) {
+  return invoke<PlayerSnapshot>("player_apply_subtitle_style", { expectedGen, style, persist });
+}
+
+export function playerSetVideoTuning(expectedGen: number, tuning: VideoTuningPatch, persist = false) {
+  return invoke<PlayerSnapshot>("player_set_video_tuning", { expectedGen, ...tuning, persist });
+}
+
+export function playerCaptureScreenshot(expectedGen: number, mode?: "subtitles" | "video") {
+  return invoke<ScreenshotResultDto>("player_capture_screenshot", { expectedGen, mode });
+}
+
+export function playerPickAndAddSubtitle(expectedGen: number, selectPrimary = true) {
+  return invoke<SubtitleAttachment>("player_pick_and_add_subtitle", selectPrimary ? { expectedGen } : { expectedGen, selectPrimary });
+}
+
+export function playerImportLocalDanmu(expectedGen: number) {
+  return invoke<LocalDanmuImportResultDto>("player_import_local_danmu", { expectedGen });
+}
+
+export function playerListMediaModules(capability: "danmu" | "subtitle") {
+  return invoke<PlayerMediaModuleView[]>("player_list_media_modules", { capability });
+}
+
+export function playerSkipList(expectedGen: number) {
+  return invoke<SkipSessionStateDto>("player_skip_list", { expectedGen });
+}
+
+export function playerSkipUpsertManual(expectedGen: number, input: ManualSkipInput) {
+  return invoke<SkipSessionStateDto>("player_skip_upsert_manual", { expectedGen, ...input });
+}
+
+export function playerSkipDeleteManual(expectedGen: number, segmentId: string) {
+  return invoke<SkipSessionStateDto>("player_skip_delete_manual", { expectedGen, segmentId });
+}
+
+export function playerUpdatePreference(item: PlayerPreferenceRequest) {
+  return invoke<SettingRecord>("player_update_preference", { ...item });
+}
+
+export function playerUpdatePreferences(items: PlayerPreferenceRequest[]) {
+  return invoke<SettingRecord[]>("player_update_preferences", { items });
+}
+
+export function listenPlayerContextChanged(handler: (context: PlayerSessionContextDto) => void) {
+  if (!isTauriRuntime()) return Promise.resolve(() => {});
+  return listen<PlayerSessionContextDto>("player://context-changed", ({ payload }) => handler(payload));
+}
+
+export function listenPlayerSourceFallback(handler: (event: SourceFallbackEvent) => void) {
+  if (!isTauriRuntime()) return Promise.resolve(() => {});
+  return listen<SourceFallbackEvent>("player://source-fallback", ({ payload }) => handler(payload));
+}
+
 /** Phase 1 Rust-orchestrated Drivemby item playback (B1). */
 export async function playbackStartItem(
   request: StartItemRequest,
 ): Promise<StartPlaybackResponse> {
+  const key = sourcePrefKey(request.catalogId, request.itemId);
+  const preferred = request.mediaSourceId == null ? window.localStorage.getItem(key) : null;
+  if (preferred) {
+    try {
+      return await invoke<StartPlaybackResponse>("playback_start_item", {
+        request: { ...request, mediaSourceId: preferred },
+      });
+    } catch (error) {
+      if (parseAppError(error).code !== "playback.noMediaSources") throw error;
+      if (window.localStorage.getItem(key) === preferred) window.localStorage.removeItem(key);
+    }
+  }
   return invoke<StartPlaybackResponse>("playback_start_item", { request });
 }
 
@@ -549,22 +684,6 @@ export async function listenLibraryUserDataChanged(
   );
 }
 
-export async function emitPlayerRetryRequested(
-  generation: number,
-): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await emitTo("main", "player://retry-requested", { generation });
-}
-
-export async function listenPlayerRetryRequested(
-  handler: (payload: { generation: number }) => void,
-): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) return () => {};
-  return listen<{ generation: number }>("player://retry-requested", (ev) =>
-    handler(ev.payload),
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Phase 3 RexScript v0.0.6 IPC Commands (B9)
 // ---------------------------------------------------------------------------
@@ -787,9 +906,10 @@ export async function rexscriptApplySubtitle(
   candidateId: string,
   expectedGeneration: number,
   languageHint?: string,
-): Promise<{ displayName: string; language?: string; generation: number }> {
+  selectPrimary = true,
+): Promise<SubtitleAttachment & { displayName: string; language?: string; generation: number }> {
   return invoke("rexscript_apply_subtitle", {
-    request: { candidateId, expectedGeneration, languageHint },
+    request: { candidateId, expectedGeneration, languageHint, selectPrimary },
   });
 }
 

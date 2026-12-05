@@ -120,6 +120,49 @@ fn real_mpv_ffi_properties_and_end_file_stop() {
     let _handle_guard = HandleGuard(api, handle);
     configure_and_initialize(api, handle, 0).unwrap();
 
+    let mpv = MpvProperties::new(api, handle);
+    let mut tracks = SessionTracker::default();
+    tracks.update_track_list(Some(serde_json::json!([
+        {"id": 2, "type": "sub", "codec": "ass"},
+        {"id": 4, "type": "sub", "codec": "dvd_subtitle"},
+        {"id": 9, "type": "sub", "codec": "hdmv_pgs_subtitle"}
+    ])));
+    for (primary, code) in [
+        (9, "player.dualImageSubConflict"),
+        (2, "player.secondaryImageSubUnsupported"),
+    ] {
+        let error = tracks
+            .set_tracks(
+                &mpv,
+                TrackPatch {
+                    primary: TrackChoice::Id(primary),
+                    secondary: TrackChoice::Id(4),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.code, code);
+    }
+
+    let mut prefs = PlayerRuntimePrefs::default();
+    prefs.session_patch(BTreeMap::from([
+        ("subtitle.imageScale".into(), serde_json::json!(1.75)),
+        ("subtitle.hdrSubtitlePeakNits".into(), serde_json::json!(300)),
+    ]));
+    let number = |name| mpv.value(name).and_then(|value| value.as_f64()).unwrap();
+    let font_size = number("sub-font-size");
+    for (id, scale) in [(9, 1.75), (2, 1.0)] {
+        tracks.observe_track_slot(1, Some(&id.to_string()));
+        prefs.apply("subtitle.imageScale", &mpv, &mut tracks.snapshot);
+        assert_eq!(number("sub-scale"), scale);
+        assert_eq!(number("secondary-sub-scale"), 1.0);
+        assert_eq!(number("sub-font-size"), font_size);
+    }
+    let target_peak = mpv.value("target-peak").unwrap();
+    prefs.apply("subtitle.hdrSubtitlePeakNits", &mpv, &mut tracks.snapshot);
+    assert_eq!(number("sub-hdr-peak"), 300.0);
+    assert_eq!(mpv.value("target-peak"), Some(target_peak));
+
     let validated = validate_media_target(path.to_str().unwrap(), &MediaOrigin::UserProvided).unwrap();
     let entry_id = unsafe {
         api.loadfile(
@@ -195,6 +238,7 @@ fn load_with_origin(
     reply: oneshot::Sender<Result<PlayerSnapshot, String>>,
 ) -> ActorCommand {
     ActorCommand::LoadMedia {
+        options: Default::default(),
         url: source.into(),
         origin,
         title: None,
@@ -265,6 +309,137 @@ async fn shutdown(mut actor: MpvActorHandle) {
     }
     thread.join().expect("actor thread panicked");
     assert!(started.elapsed() < COMMAND_DEADLINE);
+}
+
+#[tokio::test]
+async fn phase5_real_mpv_reads_technical_metadata_and_rejects_stale_commands() {
+    let media = TestMedia::new();
+    let path = media.generate("phase5.mp4", "320x180");
+    let subtitle = media.0.join("chosen.srt");
+    fs::write(&subtitle, "1\n00:00:00,000 --> 00:00:00,900\nHello\n").unwrap();
+    let subtitle = fs::canonicalize(subtitle).unwrap();
+    let actor = start_actor();
+    let result = actor
+        .client
+        .request(|reply| load(path.to_string_lossy(), None, None, &[], reply))
+        .await
+        .unwrap()
+        .unwrap();
+    let gen = result.generation;
+    let snapshot = wait_for(&actor.client, "technical metadata", |snapshot| {
+        snapshot.media_spec.as_ref().is_some_and(|spec| {
+            spec.width == Some(320) && spec.fps.is_some() && spec.audio_sample_rate == Some(48000)
+        })
+    })
+    .await;
+    let spec = snapshot.media_spec.unwrap();
+    assert_eq!(spec.container.as_deref(), Some("MP4"));
+    assert!((spec.fps.unwrap() - 25.0).abs() < 0.1);
+    assert!(spec.audio_channel_layout.is_some());
+    assert!(!spec.hdr_output_active);
+    let stale = actor
+        .client
+        .request(|reply| ActorCommand::SetAudioDelay {
+            expected_gen: gen + 1,
+            delay: 1.0,
+            reply,
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(stale.code, "player.staleGeneration");
+    let result = actor
+        .client
+        .request(|reply| ActorCommand::SetAudioDelay {
+            expected_gen: gen,
+            delay: -0.25,
+            reply,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.audio_delay_sec, -0.25);
+    let origin = MediaOrigin::UserExternalSubtitle {
+        canonical_path: subtitle.clone(),
+    };
+    assert!(validate_media_target(subtitle.to_str().unwrap(), &origin).is_ok());
+    assert!(validate_media_target(path.to_str().unwrap(), &origin).is_err());
+    let stale = actor
+        .client
+        .request(|reply| ActorCommand::AddSubtitle {
+            expected_gen: gen + 1,
+            path: subtitle.to_string_lossy().into_owned(),
+            origin,
+            title: None,
+            lang: None,
+            select_primary: true,
+            reply,
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(stale.code, "player.staleGeneration");
+    shutdown(actor).await;
+}
+
+#[tokio::test]
+async fn real_mpv_add_subtitle_refreshes_the_snapshot_before_replying() {
+    let media = TestMedia::new();
+    let path = media.generate("subtitle-attachment.mp4", "96x64");
+    let subtitle = media.0.join("chosen.srt");
+    fs::write(&subtitle, "1\n00:00:00,000 --> 00:00:00,900\nHello\n").unwrap();
+    let subtitle = fs::canonicalize(subtitle).unwrap();
+    let actor = start_actor();
+    let started = actor
+        .client
+        .request(|reply| load(path.to_string_lossy(), None, None, &[], reply))
+        .await
+        .unwrap()
+        .unwrap();
+    let before = wait_for(&actor.client, "audio track available", |snapshot| {
+        snapshot.selected_tracks.audio_id.is_some()
+    })
+    .await;
+    let added = actor
+        .client
+        .request(|reply| ActorCommand::AddSubtitle {
+            expected_gen: started.generation,
+            path: subtitle.to_string_lossy().into_owned(),
+            origin: MediaOrigin::UserExternalSubtitle {
+                canonical_path: subtitle.clone(),
+            },
+            title: Some("Chosen subtitle".to_string()),
+            lang: Some("en".to_string()),
+            select_primary: true,
+            reply,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let immediate = actor
+        .client
+        .request(|reply| ActorCommand::GetSnapshot { reply })
+        .await
+        .unwrap();
+    for snapshot in [&added.snapshot, &immediate] {
+        assert_eq!(
+            snapshot.selected_tracks.primary_subtitle_id,
+            Some(added.track_id)
+        );
+        assert_eq!(snapshot.selected_tracks.secondary_subtitle_id, None);
+        assert_eq!(
+            snapshot.selected_tracks.audio_id,
+            before.selected_tracks.audio_id
+        );
+        assert!(snapshot
+            .tracks
+            .iter()
+            .any(|track| track.id == added.track_id
+                && track.is_external
+                && track.kind == "subtitle"
+                && track.title.as_deref() == Some("Chosen subtitle")));
+    }
+    shutdown(actor).await;
 }
 
 #[tokio::test]
@@ -350,6 +525,7 @@ async fn real_mpv_plays_seeks_and_loads_subtitles_through_revocable_loopback() {
     let client = &actor.client;
     let first = client
         .request(|reply| ActorCommand::LoadMedia {
+            options: Default::default(),
             url: video_url,
             origin: MediaOrigin::LocalProxy { port },
             title: None,
@@ -1106,6 +1282,7 @@ async fn real_mpv_plays_plugin_proxy_hls_and_attaches_plugin_subtitles() {
     let client = &actor.client;
     let loaded = client
         .request(|reply| ActorCommand::LoadMedia {
+            options: Default::default(),
             url: hls_url,
             origin: MediaOrigin::PluginProxy { port },
             title: Some("Plugin HLS Test".to_string()),
@@ -1147,7 +1324,7 @@ async fn real_mpv_plays_plugin_proxy_hls_and_attaches_plugin_subtitles() {
     );
 
     // Blocker 2: live `ActorCommand::AddSubtitle` must mount a second subtitle track in libmpv!
-    client
+    let added = client
         .request(|reply| ActorCommand::AddSubtitle {
             expected_gen: loaded.generation,
             path: dynamic_sub.to_string_lossy().into_owned(),
@@ -1156,20 +1333,42 @@ async fn real_mpv_plays_plugin_proxy_hls_and_attaches_plugin_subtitles() {
             },
             title: Some("ZH-Dynamic".to_string()),
             lang: Some("zh".to_string()),
+            select_primary: false,
             reply,
         })
         .await
         .unwrap()
         .expect("AddSubtitle must succeed for valid materialized file and matching generation");
 
-    wait_for(client, "dynamic AddSubtitle track mounted", |s| {
-        s.tracks
-            .iter()
-            .filter(|t| t.kind == "subtitle" && t.is_external)
-            .count()
-            >= 2
-    })
-    .await;
+    let immediate = client
+        .request(|reply| ActorCommand::GetSnapshot { reply })
+        .await
+        .unwrap();
+    assert_eq!(immediate.selected_tracks, snap.selected_tracks);
+    assert!(immediate.tracks.iter().any(|track| track.kind == "subtitle"
+        && track.is_external
+        && track.id == added.track_id
+        && track.title.as_deref() == Some("ZH-Dynamic")));
+    let (moved, _) = client
+        .request(|reply| ActorCommand::SetTracks {
+            expected_gen: loaded.generation,
+            patch: TrackPatch {
+                secondary: TrackChoice::Id(added.track_id),
+                ..Default::default()
+            },
+            reply,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        moved.selected_tracks.primary_subtitle_id,
+        snap.selected_tracks.primary_subtitle_id
+    );
+    assert_eq!(
+        moved.selected_tracks.secondary_subtitle_id,
+        Some(added.track_id)
+    );
 
     // Stale generation MUST be rejected
     let stale_res = client
@@ -1181,6 +1380,7 @@ async fn real_mpv_plays_plugin_proxy_hls_and_attaches_plugin_subtitles() {
             },
             title: None,
             lang: None,
+            select_primary: true,
             reply,
         })
         .await
@@ -1197,6 +1397,7 @@ async fn real_mpv_plays_plugin_proxy_hls_and_attaches_plugin_subtitles() {
             },
             title: None,
             lang: None,
+            select_primary: true,
             reply,
         })
         .await

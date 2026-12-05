@@ -36,6 +36,13 @@ pub enum RexImgRoute {
     External {
         url: String,
     },
+    Trickplay {
+        catalog_id: String,
+        item_id: String,
+        width: u32,
+        tile_index: u32,
+        media_source_id: Option<String>,
+    },
     Catalog {
         catalog_id: String,
         item_id: String,
@@ -95,6 +102,39 @@ pub fn parse_rex_img_route(raw: &str) -> AppResult<RexImgRoute> {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| AppError::invalid_arg("Missing 'url' query parameter for rex-img ext"))?;
         return Ok(RexImgRoute::External { url: ext_url });
+    }
+
+    if segs.first().is_some_and(|segment| segment == "trickplay") && segs.len() == 5 {
+        let [_, catalog_id, item_id, width, tile_index] = segs.as_slice() else {
+            unreachable!()
+        };
+        validate_emby_path_segment("catalog_id", catalog_id)?;
+        validate_emby_path_segment("item_id", item_id)?;
+        let width = width
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (64..=1920).contains(n))
+            .ok_or_else(|| AppError::invalid_arg("Invalid Trickplay width"))?;
+        let tile_index = tile_index
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n <= 10_000)
+            .ok_or_else(|| AppError::invalid_arg("Invalid Trickplay tile index"))?;
+        let mut media_source_id = None;
+        for (key, value) in url.query_pairs() {
+            if key != "msid" || media_source_id.is_some() {
+                return Err(AppError::invalid_arg("Invalid Trickplay query"));
+            }
+            validate_emby_path_segment("media_source_id", &value)?;
+            media_source_id = Some(value.into_owned());
+        }
+        return Ok(RexImgRoute::Trickplay {
+            catalog_id: catalog_id.clone(),
+            item_id: item_id.clone(),
+            width,
+            tile_index,
+            media_source_id,
+        });
     }
 
     // Route 3: Existing Drivemby catalog image proxy
@@ -347,13 +387,11 @@ pub fn run() {
                             }
                         }
                     }
-                    RexImgRoute::Catalog {
-                        catalog_id,
-                        item_id,
-                        image_type,
-                        index,
-                        tag,
-                    } => {
+                    route @ (RexImgRoute::Catalog { .. } | RexImgRoute::Trickplay { .. }) => {
+                        let catalog_id = match &route {
+                            RexImgRoute::Catalog { catalog_id, .. } | RexImgRoute::Trickplay { catalog_id, .. } => catalog_id,
+                            _ => unreachable!(),
+                        };
                         let (Some(registry), Some(img_proxy)) = (
                             app_handle.try_state::<DrivembyRegistry>(),
                             app_handle.try_state::<DrivembyImageProxy>(),
@@ -366,7 +404,7 @@ pub fn run() {
                             return;
                         };
 
-                        let session = match registry.get_or_load_session(&catalog_id).await {
+                        let session = match registry.get_or_load_session(catalog_id).await {
                             Ok(Some(s)) => s,
                             Ok(None) => {
                                 responder.respond(build_error_img_response(
@@ -386,12 +424,20 @@ pub fn run() {
                             }
                         };
 
-                        match img_proxy
-                            .get_or_fetch(&session, &item_id, &image_type, index, tag.as_deref())
-                            .await
-                        {
+                        let (fetch, immutable) = match route {
+                            RexImgRoute::Catalog { item_id, image_type, index, tag, .. } => (
+                                img_proxy.get_or_fetch(&session, &item_id, &image_type, index, tag.as_deref()).await,
+                                tag.is_some(),
+                            ),
+                            RexImgRoute::Trickplay { item_id, width, tile_index, media_source_id, .. } => (
+                                img_proxy.get_or_fetch_trickplay(&session, &item_id, width, tile_index, media_source_id.as_deref()).await,
+                                false,
+                            ),
+                            _ => unreachable!(),
+                        };
+                        match fetch {
                             Ok((bytes, content_type)) => {
-                                let cache_hdr = if tag.is_some() {
+                                let cache_hdr = if immutable {
                                     "private, max-age=31536000, immutable"
                                 } else {
                                     "private, max-age=600"
@@ -571,6 +617,25 @@ pub fn run() {
             player::player_toggle_fullscreen,
             player::player_set_topmost,
             player::player_get_status,
+            player::tuning::player_set_tracks,
+            player::tuning::player_set_audio_delay,
+            player::tuning::player_set_sub_delay,
+            player::tuning::player_apply_subtitle_style,
+            player::tuning::player_set_video_tuning,
+            player::tuning::player_capture_screenshot,
+            player::local_media::player_pick_and_add_subtitle,
+            player::local_media::player_import_local_danmu,
+            player::coordinator::session::player_get_session_context,
+            player::coordinator::session::player_list_season_episodes,
+            player::coordinator::session::player_switch_source,
+            player::coordinator::session::player_switch_episode,
+            player::coordinator::session::player_retry_current,
+            player::coordinator::segments::player_skip_list,
+            player::coordinator::segments::player_skip_upsert_manual,
+            player::coordinator::segments::player_skip_delete_manual,
+            rexscript::player_list_media_modules,
+            storage::player_update_preference,
+            storage::player_update_preferences,
             // Phase 1 PlaybackCoordinator commands (B1)
             player::coordinator::playback_start_item,
             player::coordinator::playback_open_local,
@@ -804,6 +869,34 @@ mod tests {
         assert_eq!(
             sanitize_image_content_type("image/png\r\nX-Injected: 1"),
             "image/jpeg"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn thumbnail_routes_validate_tile_bounds_and_identifiers() {
+    assert!(matches!(
+        parse_rex_img_route("https://rex-img.localhost/trickplay/cat/item/320/7?msid=source"),
+        Ok(RexImgRoute::Trickplay {
+            width: 320,
+            tile_index: 7,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_rex_img_route("rex-img://localhost/cat/item/Chapter/2?tag=abc"),
+        Ok(RexImgRoute::Catalog { image_type, index: 2, .. }) if image_type == "Chapter"
+    ));
+    for path in [
+        "320/10001",
+        "63/0",
+        "1921/0",
+        "320/0?msid=bad%2Fsegment",
+        "320/0?unexpected=value",
+    ] {
+        assert!(
+            parse_rex_img_route(&format!("rex-img://localhost/trickplay/cat/item/{path}")).is_err()
         );
     }
 }

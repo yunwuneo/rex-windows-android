@@ -133,6 +133,41 @@ pub struct ChapterWire {
     pub start_position_ticks: Option<i64>,
     pub name: Option<String>,
     pub marker_type: Option<String>,
+    pub image_tag: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct TrickplayInfoWire {
+    pub width: u32,
+    pub height: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub thumbnail_count: u32,
+    pub interval: u32,
+}
+
+fn deserialize_trickplay<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<HashMap<String, HashMap<String, TrickplayInfoWire>>, D::Error> {
+    let raw = JsonValue::deserialize(d)?;
+    Ok(raw
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(source, widths)| {
+            let widths = widths
+                .as_object()?
+                .iter()
+                .filter_map(|(width, value)| {
+                    serde_json::from_value(value.clone())
+                        .ok()
+                        .map(|info| (width.clone(), info))
+                })
+                .collect();
+            Some((source.clone(), widths))
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -251,6 +286,8 @@ pub struct ItemWire {
     pub community_rating: Option<f64>,
     pub people: Vec<PersonWire>,
     pub chapters: Vec<ChapterWire>,
+    #[serde(deserialize_with = "deserialize_trickplay")]
+    pub trickplay: HashMap<String, HashMap<String, TrickplayInfoWire>>,
 }
 
 /// Decode a JSON array item-by-item, logging and skipping malformed entries instead of failing the page.
@@ -598,6 +635,8 @@ pub struct ChapterDto {
     pub start_position_ticks: Ticks,
     pub name: Option<String>,
     pub marker_type: Option<String>,
+    #[serde(default)]
+    pub image_tag: Option<String>,
 }
 
 /// Token-free image URLs using the custom `rex-img://` Tauri protocol (B8).
@@ -617,9 +656,15 @@ pub fn build_rex_img_url(
     index: u32,
     tag: Option<&str>,
 ) -> String {
+    let base = format!("rex-img://localhost/{catalog_id}/{item_id}/{image_type}/{index}");
     match tag.filter(|t| !t.is_empty()) {
-        Some(t) => format!("rex-img://localhost/{catalog_id}/{item_id}/{image_type}/{index}?tag={t}"),
-        None => format!("rex-img://localhost/{catalog_id}/{item_id}/{image_type}/{index}"),
+        Some(tag) => {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("tag", tag)
+                .finish();
+            format!("{base}?{query}")
+        }
+        None => base,
     }
 }
 
@@ -657,6 +702,8 @@ pub struct ItemDto {
     pub community_rating: Option<f64>,
     pub people: Vec<PersonDto>,
     pub chapters: Vec<ChapterDto>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub trickplay: HashMap<String, HashMap<String, TrickplayInfoWire>>,
 }
 
 impl ItemDto {
@@ -748,6 +795,7 @@ impl ItemDto {
                     }
                 })
                 .collect(),
+            trickplay: w.trickplay,
             chapters: w
                 .chapters
                 .into_iter()
@@ -755,6 +803,7 @@ impl ItemDto {
                     start_position_ticks: Ticks(c.start_position_ticks.unwrap_or(0)),
                     name: c.name,
                     marker_type: c.marker_type,
+                    image_tag: c.image_tag,
                 })
                 .collect(),
         }

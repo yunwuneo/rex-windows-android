@@ -66,6 +66,12 @@ mod imp {
 
     use crate::player::{EventBroadcaster, PlayerEvent, WindowStatePayload};
 
+    use crate::storage::db::Db;
+    use crate::workspace::window::{
+        clamp_window_rect_to_monitors, enumerate_monitor_work_areas, get_window_state_db,
+        SavedWindowRect, WindowGeometryManager,
+    };
+
     const HOST_CLASS_NAME: PCWSTR = w!("RexVideoHost");
     const OVERLAY_SUBCLASS_ID: usize = 0x5245_5801;
 
@@ -119,9 +125,34 @@ mod imp {
         live_resizing: Cell<bool>,
         minimized: Cell<bool>,
         dpi: Cell<u32>,
+        geometry: Option<WindowGeometryManager>,
     }
 
     impl HostWindowState {
+        unsafe fn record_geometry(&self, host: HWND) {
+            if self.is_fullscreen.get()
+                || IsIconic(host).as_bool()
+                || IsZoomed(host).as_bool()
+                || !IsWindowVisible(host).as_bool()
+            {
+                return;
+            }
+            let mut rect = RECT::default();
+            if let Some(geometry) = &self.geometry {
+                if GetWindowRect(host, &mut rect).is_ok() {
+                    geometry.record_player_geometry(
+                        (
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                        ),
+                        self.dpi.get(),
+                    );
+                }
+            }
+        }
+
         fn publish_window_state(&self, fullscreen_phase: Option<&str>) {
             let payload = WindowStatePayload {
                 fullscreen: self.is_fullscreen.get(),
@@ -181,11 +212,30 @@ mod imp {
             broadcaster: Arc<EventBroadcaster>,
             on_close_requested: Arc<dyn Fn() + Send + Sync>,
         ) -> Result<Self, String> {
+            let saved = match app.try_state::<Db>() {
+                Some(db) => get_window_state_db(&db, "player")
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|rect| SavedWindowRect {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        maximized: false,
+                    }),
+                None => None,
+            };
             let (tx, rx) = oneshot::channel();
             let app_clone = app.clone();
 
             app.run_on_main_thread(move || {
-                let res = create_host_and_overlay_sync(&app_clone, broadcaster, on_close_requested);
+                let res = create_host_and_overlay_sync(
+                    &app_clone,
+                    broadcaster,
+                    on_close_requested,
+                    saved,
+                );
                 let _ = tx.send(res);
             })
             .map_err(|e| {
@@ -271,6 +321,7 @@ mod imp {
                     let overlay = HWND(overlay_raw as *mut c_void);
                     // Exit fullscreen cleanly if hidden while fullscreen so next open starts clean.
                     if let Some(state) = get_host_state(host) {
+                        state.record_geometry(host);
                         if state.is_fullscreen.get() {
                             apply_fullscreen_sync(host, &state, false);
                         }
@@ -283,6 +334,9 @@ mod imp {
             .map_err(|e| format!("Failed to hide player windows: {e}"))?;
 
             let _ = rx.await;
+            if let Some(geometry) = app.try_state::<WindowGeometryManager>() {
+                geometry.flush_window("player").await;
+            }
             Ok(())
         }
 
@@ -406,6 +460,21 @@ mod imp {
         /// 1. Destroy Tauri `player` overlay first and await `WindowEvent::Destroyed`.
         /// 2. Destroy native `RexVideoHost` HWND.
         pub async fn destroy_in_order(&self, app: &AppHandle) {
+            let host_raw = self.host_hwnd;
+            let (geometry_tx, geometry_rx) = oneshot::channel();
+            let _ = app.run_on_main_thread(move || {
+                unsafe {
+                    let host = HWND(host_raw as *mut c_void);
+                    if let Some(state) = get_host_state(host) {
+                        state.record_geometry(host);
+                    }
+                }
+                let _ = geometry_tx.send(());
+            });
+            let _ = geometry_rx.await;
+            if let Some(geometry) = app.try_state::<WindowGeometryManager>() {
+                geometry.flush_window("player").await;
+            }
             let destroyed_rx = self
                 .overlay_destroyed_rx
                 .lock()
@@ -447,6 +516,7 @@ mod imp {
         app: &AppHandle,
         broadcaster: Arc<EventBroadcaster>,
         on_close_requested: Arc<dyn Fn() + Send + Sync>,
+        saved: Option<SavedWindowRect>,
     ) -> Result<Win32PlayerWindows, String> {
         unsafe {
             let hmodule =
@@ -487,16 +557,22 @@ mod imp {
             let ex_style = WINDOW_EX_STYLE(0);
             let sys_dpi = GetDpiForSystem().max(96);
             let (win_w, win_h) = compute_window_size_for_dpi(style, ex_style, sys_dpi);
+            let work_areas = enumerate_monitor_work_areas();
+            let clamped = clamp_window_rect_to_monitors("player", saved.as_ref(), &work_areas);
+            let (x, y, w, h) = clamped
+                .map_or((CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h), |rect| {
+                    (rect.x, rect.y, rect.width, rect.height)
+                });
 
             let host_hwnd = CreateWindowExW(
                 ex_style,
                 HOST_CLASS_NAME,
                 w!("Rex Player"),
                 style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                win_w,
-                win_h,
+                x,
+                y,
+                w,
+                h,
                 None,
                 None,
                 Some(hmodule.into()),
@@ -505,7 +581,7 @@ mod imp {
             .map_err(|e| format!("CreateWindowExW(RexVideoHost) failed: {e}"))?;
 
             let actual_dpi = GetDpiForWindow(host_hwnd).max(96);
-            if actual_dpi != sys_dpi {
+            if clamped.is_none() && actual_dpi != sys_dpi {
                 let (adj_w, adj_h) = compute_window_size_for_dpi(style, ex_style, actual_dpi);
                 let _ = SetWindowPos(
                     host_hwnd,
@@ -636,6 +712,9 @@ mod imp {
                 live_resizing: Cell::new(false),
                 minimized: Cell::new(false),
                 dpi: Cell::new(actual_dpi),
+                geometry: app
+                    .try_state::<WindowGeometryManager>()
+                    .map(|manager| manager.inner().clone()),
             });
             let state_ptr = Rc::into_raw(host_state);
             SetWindowLongPtrW(host_hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -966,6 +1045,7 @@ mod imp {
             WM_EXITSIZEMOVE => {
                 if let Some(state) = get_host_state(hwnd) {
                     state.live_resizing.set(false);
+                    state.record_geometry(hwnd);
                     sync_overlay_geometry(hwnd, &state);
                     state.publish_window_state(None);
                 }

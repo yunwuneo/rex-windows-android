@@ -1,4 +1,5 @@
 import type { CatalogView, ItemDto } from "@/types/phase1";
+import type { MediaSpec } from "@/types/player";
 import type { BoardSectionConfig, EnvironmentDto, HomeBoardDto, SubscriptionDto } from "@/types/phase4";
 import type { InstalledModuleDto } from "@/types/rexscript";
 
@@ -57,3 +58,12 @@ export const installedModule: InstalledModuleDto = {
     modules: [{ id: "trending", title: "Trending cinema", functionName: "loadTrending" }],
   },
 };
+export function mediaSpec(patch: Partial<MediaSpec> = {}): MediaSpec {
+  return {
+    resolutionLabel: null, width: null, height: null, dynamicRange: null, dolbyVisionProfile: null,
+    videoCodec: null, bitDepth: null, fps: null, bitrateKbps: null, audioCodec: null, audioChannels: null,
+    isAtmos: false, hwdec: null, container: null, pixelFormat: null, colorPrimaries: null, colorTransfer: null,
+    targetTransfer: null, hdrOutputActive: false, toneMappingActive: null, audioSampleRate: null,
+    audioChannelLayout: null, audioBitrateKbps: null, ...patch,
+  };
+}

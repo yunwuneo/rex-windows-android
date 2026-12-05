@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-player-list-media-modules"
+description = "Enables the player_list_media_modules command without any pre-configured scope."
+commands.allow = ["player_list_media_modules"]
+
+[[permission]]
+identifier = "deny-player-list-media-modules"
+description = "Denies the player_list_media_modules command without any pre-configured scope."
+commands.deny = ["player_list_media_modules"]

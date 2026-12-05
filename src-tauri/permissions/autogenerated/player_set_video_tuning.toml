@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-player-set-video-tuning"
+description = "Enables the player_set_video_tuning command without any pre-configured scope."
+commands.allow = ["player_set_video_tuning"]
+
+[[permission]]
+identifier = "deny-player-set-video-tuning"
+description = "Denies the player_set_video_tuning command without any pre-configured scope."
+commands.deny = ["player_set_video_tuning"]

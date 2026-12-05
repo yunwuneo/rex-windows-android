@@ -2,7 +2,6 @@ import { useEffect, useRef } from "react";
 import { queryClient } from "@/data/queryClient";
 import { qk } from "@/data/keys";
 import { computeProgressPercent } from "@/lib/format";
-import { getLocalizedErrorMessage, parseAppError } from "@/lib/errors";
 import {
   appGetAboutInfo,
   boardList,
@@ -15,18 +14,15 @@ import {
   listenLibrarySourcesChanged,
   listenLibraryUserDataChanged,
   listenPlaybackSessionEnded,
-  listenPlayerRetryRequested,
   listenRexScriptModulesChanged,
   listenRexScriptTmdbChanged,
   listenServiceConfigChanged,
   listenSettingsChanged,
-  playbackStartItem,
   settingsGetAll,
 } from "@/lib/tauri";
 import { useAppStore } from "@/stores/appStore";
 import { useEnvironmentStore } from "@/stores/environmentStore";
 import { useNavStore } from "@/stores/navStore";
-import { useToastStore } from "@/stores/toastStore";
 import type { AboutInfoDto } from "@/types/phase4";
 import type {
   CatalogView,
@@ -585,36 +581,6 @@ export function usePhase1EventBridge(windowKind: "main" | "settings" | "player")
           return;
         }
 
-        // Retry requested from least-privilege player overlay window (M8)
-        await register(() =>
-          listenPlayerRetryRequested(() => {
-            const { activePlayback, lastPlayback } = useAppStore.getState();
-            const target = activePlayback ?? lastPlayback;
-            if (!target?.catalogId || !target.itemId) return;
-            void playbackStartItem({
-              catalogId: target.catalogId,
-              itemId: target.itemId,
-              mediaSourceId: target.mediaSourceId ?? undefined,
-              title: target.title ?? undefined,
-            })
-              .then((res) => {
-                setActivePlayback({
-                  catalogId: target.catalogId,
-                  itemId: target.itemId,
-                  title: target.title,
-                  transport: res.transport,
-                  mediaSourceId: res.mediaSourceId ?? target.mediaSourceId,
-                });
-              })
-              .catch((err) => {
-                const locale = useAppStore.getState().locale;
-                useToastStore.getState().push({
-                  message: getLocalizedErrorMessage(parseAppError(err), locale),
-                  tone: "danger",
-                });
-              });
-          }),
-        );
       }
     };
 

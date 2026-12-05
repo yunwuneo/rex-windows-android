@@ -358,14 +358,17 @@ pub fn resolve_libmpv_path(resource_dir: Option<&Path>) -> Result<PathBuf, MpvEr
         }
     }
 
-    // Priority 3: Development fallback relative to CARGO_MANIFEST_DIR.
-    let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("resources")
-        .join("libmpv-2.dll");
-    if manifest_candidate.is_file() {
-        return Ok(canonicalize_or_keep(manifest_candidate));
+    #[cfg(any(debug_assertions, test))]
+    {
+        // Priority 3: Development fallback relative to CARGO_MANIFEST_DIR.
+        let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("libmpv-2.dll");
+        if manifest_candidate.is_file() {
+            return Ok(canonicalize_or_keep(manifest_candidate));
+        }
+        searched.push(manifest_candidate);
     }
-    searched.push(manifest_candidate);
 
     // Priority 4: Executable sibling directory.
     if let Ok(exe) = std::env::current_exe() {

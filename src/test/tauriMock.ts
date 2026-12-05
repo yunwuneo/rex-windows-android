@@ -4,6 +4,7 @@ import mainSettings from "../../src-tauri/capabilities/main-settings.json";
 import player from "../../src-tauri/capabilities/player.json";
 import { vi } from "vitest";
 import type { Event, EventCallback, EventName } from "@tauri-apps/api/event";
+import type { PlayerEvent } from "@/types/player";
 
 type Command = (args: Record<string, unknown>) => unknown;
 type Listener = EventCallback<unknown>;
@@ -14,6 +15,15 @@ type WindowLabel = "main" | "settings" | "player";
 const capabilities = [main, settings, mainSettings, player];
 let windowLabel: WindowLabel = "main";
 let nextId = 0;
+let playerChannel: MockChannel<PlayerEvent> | undefined;
+
+export class MockChannel<T> {
+  onmessage: (payload: T) => void = () => {};
+}
+
+export function emitPlayerEvent(event: PlayerEvent) {
+  playerChannel?.onmessage(event);
+}
 
 export const invokeMock = vi.fn(async (command: string, args: Record<string, unknown> = {}) => {
   const permission = "allow-" + command.replaceAll("_", "-");
@@ -24,6 +34,7 @@ export const invokeMock = vi.fn(async (command: string, args: Record<string, unk
   }
   const handler = commands.get(command);
   if (!handler) throw new Error(`Unstubbed Tauri command: ${command}`);
+  if (command === "player_attach" && args.onEvent instanceof MockChannel) playerChannel = args.onEvent;
   return handler(args);
 });
 
@@ -33,6 +44,10 @@ export const listenMock = vi.fn(async (event: EventName, callback: Listener) => 
   listeners.set(event, group);
   group.set(id, callback);
   return () => { group.delete(id); };
+});
+
+export const emitToMock = vi.fn(async (target: string, event: EventName, payload?: unknown) => {
+  if (target === windowLabel) emitEvent(event, payload);
 });
 
 export function stubCommand(command: string, handler: Command): void {
@@ -54,8 +69,10 @@ export function enableTauri(label: WindowLabel = "main"): void {
 export function resetTauriMock(): void {
   Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
   windowLabel = "main";
+  playerChannel = undefined;
   commands.clear();
   listeners.clear();
   invokeMock.mockClear();
   listenMock.mockClear();
+  emitToMock.mockClear();
 }
