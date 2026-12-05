@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-environment-update"
+description = "Enables the environment_update command without any pre-configured scope."
+commands.allow = ["environment_update"]
+
+[[permission]]
+identifier = "deny-environment-update"
+description = "Denies the environment_update command without any pre-configured scope."
+commands.deny = ["environment_update"]

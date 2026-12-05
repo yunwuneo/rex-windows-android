@@ -658,6 +658,11 @@ impl PlayerState {
             // Step 4: Tear down mpv-actor + Win32 windows (<=3s).
             let code = self.teardown_player(&app, Duration::from_secs(3)).await;
 
+            // Step 4.5 (Phase 4 §3.6): Flush debounced window geometry BEFORE closing DB.
+            if let Some(geom) = app.try_state::<crate::workspace::window::WindowGeometryManager>() {
+                geom.flush_all().await;
+            }
+
             // Step 5: Checkpoint and close SQLite database writers.
             if let Some(db) = app.try_state::<crate::storage::db::Db>() {
                 db.close().await;

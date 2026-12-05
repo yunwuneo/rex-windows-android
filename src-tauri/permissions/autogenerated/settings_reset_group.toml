@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-settings-reset-group"
+description = "Enables the settings_reset_group command without any pre-configured scope."
+commands.allow = ["settings_reset_group"]
+
+[[permission]]
+identifier = "deny-settings-reset-group"
+description = "Denies the settings_reset_group command without any pre-configured scope."
+commands.deny = ["settings_reset_group"]

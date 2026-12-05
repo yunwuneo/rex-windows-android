@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-board-subscribe-url"
+description = "Enables the board_subscribe_url command without any pre-configured scope."
+commands.allow = ["board_subscribe_url"]
+
+[[permission]]
+identifier = "deny-board-subscribe-url"
+description = "Denies the board_subscribe_url command without any pre-configured scope."
+commands.deny = ["board_subscribe_url"]

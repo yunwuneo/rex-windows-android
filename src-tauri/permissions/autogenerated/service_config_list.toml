@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-service-config-list"
+description = "Enables the service_config_list command without any pre-configured scope."
+commands.allow = ["service_config_list"]
+
+[[permission]]
+identifier = "deny-service-config-list"
+description = "Denies the service_config_list command without any pre-configured scope."
+commands.deny = ["service_config_list"]

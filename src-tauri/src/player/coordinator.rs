@@ -533,6 +533,226 @@ impl PlaybackCoordinator {
         })
     }
 
+    /// Returns `true` if there is currently an active tracked playback session.
+    pub async fn has_active_session(&self) -> bool {
+        !self.inner.sessions_by_gen.lock().await.is_empty()
+    }
+
+    /// Start controlled playback of a validated video inside a registered `local_folders` root (§3.2).
+    pub async fn start_raw_file_local(
+        &self,
+        folder_id: String,
+        canonical_root: std::path::PathBuf,
+        file_path: std::path::PathBuf,
+        title: Option<String>,
+        start_ticks: Option<Ticks>,
+    ) -> AppResult<StartPlaybackResponse> {
+        let start_ticks_raw = start_ticks.map(|t| t.raw().max(0)).unwrap_or(0);
+        let start_secs = if start_ticks_raw > 0 {
+            Some(Ticks(start_ticks_raw).as_secs_f64())
+        } else {
+            None
+        };
+        let session_uuid = Uuid::new_v4().to_string();
+        let origin = MediaOrigin::LocalFolder {
+            folder_id,
+            canonical_root,
+            app_data_dir: self.inner.db.data_dir().to_path_buf(),
+        };
+        let target_str = file_path.to_string_lossy().into_owned();
+        // Pre-validate before locking coordinator/launching window.
+        validate_media_target(&target_str, &origin)
+            .map_err(|e| AppError::non_retryable("rawFiles.outsideRoot", e))?;
+
+        let app_handle = self
+            .inner
+            .app_handle
+            .as_ref()
+            .ok_or_else(|| AppError::internal("AppHandle unavailable in PlaybackCoordinator"))?;
+        let mut sessions = self.inner.sessions_by_gen.lock().await;
+        let player_state = app_handle.state::<PlayerState>();
+        let snapshot = player_state
+            .load_coordinated(
+                app_handle,
+                target_str,
+                origin,
+                title.clone(),
+                None,
+                None,
+                Vec::new(),
+                start_secs,
+                Vec::new(),
+            )
+            .await
+            .map_err(|e| AppError::non_retryable("playback.loadFailed", e))?;
+
+        let gen = snapshot.generation;
+        let now_inst = Instant::now();
+        sessions.insert(
+            gen,
+            ActivePlaybackSession {
+                session_uuid: session_uuid.clone(),
+                catalog_id: None,
+                item_id: None,
+                media_source_id: None,
+                play_session_id: None,
+                title,
+                is_drivemby_http: false,
+                retried_signed_url: false,
+                started_at: now_unix_ms(),
+                start_ticks: start_ticks_raw,
+                last_pos_ticks: start_ticks_raw,
+                runtime_ticks: 0,
+                reached_file_loaded: false,
+                playback_restarted: false,
+                paused: false,
+                last_server_progress: now_inst,
+                last_local_persist: now_inst,
+                last_pause_ping: now_inst,
+                pending_seek_since: None,
+            },
+        );
+
+        Ok(StartPlaybackResponse {
+            session_uuid,
+            generation: gen,
+            play_session_id: None,
+            media_source_id: None,
+            transport: "local-folder".to_string(),
+            snapshot,
+        })
+    }
+
+    /// Start controlled playback of a raw SMB video via `SmbResolver::authorize_video` + `127.0.0.1` LoopbackProxy (§3.2).
+    pub async fn start_raw_file_smb(
+        &self,
+        smb_url: crate::sources::smb::SmbUrl,
+        title: Option<String>,
+        start_ticks: Option<Ticks>,
+    ) -> AppResult<StartPlaybackResponse> {
+        let shares = self.inner.db.list_smb_shares().await?;
+        let matched = SmbResolver::match_share(&smb_url, &shares)?;
+        self.inner
+            .smb_sessions
+            .ensure_connected(&matched.share, &self.inner.secrets)
+            .await?;
+
+        let smb_url_clone = smb_url.clone();
+        let matched_clone = matched.clone();
+        let auth_video = tokio::task::spawn_blocking(move || {
+            SmbResolver::authorize_video(&smb_url_clone, &matched_clone)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("SMB authorize task panicked: {e}")))??;
+
+        let session_uuid = Uuid::new_v4().to_string();
+        let direct_unc = is_smb_direct_unc_fallback_enabled(&self.inner.db).await;
+        let (target_url, origin, transport) = if direct_unc {
+            let origin = MediaOrigin::SmbMatched {
+                share_id: matched.share.id.clone(),
+                host_norm: matched.share.host_norm.clone(),
+                share_norm: matched.share.share_norm.clone(),
+            };
+            (
+                auth_video.unc_path().to_string_lossy().into_owned(),
+                origin,
+                "smb-direct-unc".to_string(),
+            )
+        } else {
+            let (_, video_proxy_url) = self
+                .inner
+                .proxy
+                .create_lease(auth_video, session_uuid.clone())
+                .await?;
+            let port = self
+                .inner
+                .proxy
+                .port()
+                .ok_or_else(|| AppError::internal("Loopback proxy port missing"))?;
+            (
+                video_proxy_url,
+                MediaOrigin::LocalProxy { port },
+                "smb-proxy".to_string(),
+            )
+        };
+
+        let start_ticks_raw = start_ticks.map(|t| t.raw().max(0)).unwrap_or(0);
+        let start_secs = if start_ticks_raw > 0 {
+            Some(Ticks(start_ticks_raw).as_secs_f64())
+        } else {
+            None
+        };
+
+        let app_handle = self
+            .inner
+            .app_handle
+            .as_ref()
+            .ok_or_else(|| AppError::internal("AppHandle unavailable in PlaybackCoordinator"))?;
+        let mut sessions = self.inner.sessions_by_gen.lock().await;
+        let player_state = app_handle.state::<PlayerState>();
+        let load_res = player_state
+            .load_coordinated(
+                app_handle,
+                target_url,
+                origin,
+                title.clone(),
+                None,
+                None,
+                Vec::new(),
+                start_secs,
+                Vec::new(),
+            )
+            .await;
+
+        let snapshot = match load_res {
+            Ok(snap) => snap,
+            Err(err) => {
+                self.inner.proxy.revoke_session(&session_uuid);
+                return Err(AppError::non_retryable(
+                    "playback.loadFailed",
+                    format!("Failed loading SMB raw file: {err}"),
+                ));
+            }
+        };
+
+        let gen = snapshot.generation;
+        self.inner.proxy.bind_generation(&session_uuid, gen);
+        let now_inst = Instant::now();
+        sessions.insert(
+            gen,
+            ActivePlaybackSession {
+                session_uuid: session_uuid.clone(),
+                catalog_id: None,
+                item_id: None,
+                media_source_id: None,
+                play_session_id: None,
+                title,
+                is_drivemby_http: false,
+                retried_signed_url: false,
+                started_at: now_unix_ms(),
+                start_ticks: start_ticks_raw,
+                last_pos_ticks: start_ticks_raw,
+                runtime_ticks: 0,
+                reached_file_loaded: false,
+                playback_restarted: false,
+                paused: false,
+                last_server_progress: now_inst,
+                last_local_persist: now_inst,
+                last_pause_ping: now_inst,
+                pending_seek_since: None,
+            },
+        );
+
+        Ok(StartPlaybackResponse {
+            session_uuid,
+            generation: gen,
+            play_session_id: None,
+            media_source_id: None,
+            transport,
+            snapshot,
+        })
+    }
+
     /// Verify that `expected_generation` is currently active and return Rust-owned media context (B9).
     pub async fn active_session_context(
         &self,

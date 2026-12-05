@@ -1,6 +1,7 @@
 import {
   forwardRef,
   useEffect,
+  useId,
   useRef,
   useState,
   type ButtonHTMLAttributes,
@@ -54,7 +55,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
   ) => {
     const sizeCls =
       size === "sm"
-        ? "h-8 px-3 text-[13px] gap-1.5"
+        ? "h-8 px-3 text-[14px] gap-1.5"
         : "h-10 px-5 text-[14px] gap-2";
 
     const variantCls =
@@ -149,68 +150,14 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(
 IconButton.displayName = "IconButton";
 
 // ---------------------------------------------------------------------------
-// SegmentedControl
+// SegmentedControl (re-exported from enhanced Phase 4 component)
 // ---------------------------------------------------------------------------
 
-export interface SegmentedOption<T extends string> {
-  value: T;
-  label: string;
-}
-
-export function SegmentedControl<T extends string>({
-  options,
-  value,
-  onChange,
-  className = "",
-  ariaLabel,
-}: {
-  options: Array<SegmentedOption<T>>;
-  value: T;
-  onChange: (value: T) => void;
-  className?: string;
-  ariaLabel?: string;
-}) {
-  const handleKeyDown = (e: React.KeyboardEvent, idx: number) => {
-    if (e.key === "ArrowRight") {
-      e.preventDefault();
-      const next = options[(idx + 1) % options.length];
-      if (next) onChange(next.value);
-    } else if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      const prev = options[(idx - 1 + options.length) % options.length];
-      if (prev) onChange(prev.value);
-    }
-  };
-
-  return (
-    <div
-      role="radiogroup"
-      aria-label={ariaLabel}
-      className={`inline-flex h-9 items-center rounded-[10px] bg-group p-[3px] ${className}`}
-    >
-      {options.map((opt, idx) => {
-        const active = opt.value === value;
-        return (
-          <button
-            key={opt.value}
-            type="button"
-            role="radio"
-            aria-checked={active}
-            onClick={() => onChange(opt.value)}
-            onKeyDown={(e) => handleKeyDown(e, idx)}
-            className={`h-[30px] cursor-pointer rounded-control px-3.5 text-[14px] font-medium transition-all duration-[180ms] ${
-              active
-                ? "bg-surface text-fg shadow-[0_1px_2px_rgb(0_0_0/0.12)]"
-                : "text-fg-muted hover:text-fg"
-            }`}
-          >
-            {opt.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
+export {
+  SegmentedControl,
+  type SegmentedControlProps,
+  type SegmentedOption,
+} from "@/components/ui/SegmentedControl";
 
 // ---------------------------------------------------------------------------
 // Chip
@@ -233,7 +180,7 @@ export function Chip({
     <button
       type="button"
       onClick={onClick}
-      className={`inline-flex h-[30px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[13px] font-medium transition-colors duration-[140ms] ${
+      className={`inline-flex h-[30px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[14px] font-medium transition-colors duration-[140ms] ${
         active
           ? "bg-accent-soft text-accent"
           : "border border-line text-fg-muted hover:bg-group hover:text-fg"
@@ -271,13 +218,15 @@ export const TextField = forwardRef<HTMLInputElement, TextFieldProps>(
     },
     ref,
   ) => {
+    const generatedId = useId();
+    const inputId = id ?? generatedId;
     return (
       <div className="space-y-1.5">
         {label && (
           <div className="flex items-center justify-between gap-2">
             <label
-              htmlFor={id}
-              className="text-[13px] font-medium text-fg"
+              htmlFor={inputId}
+              className="text-[14px] font-medium text-fg"
             >
               {label}
             </label>
@@ -287,7 +236,7 @@ export const TextField = forwardRef<HTMLInputElement, TextFieldProps>(
         <div className="relative flex items-center">
           <input
             ref={ref}
-            id={id}
+            id={inputId}
             className={`h-9 w-full rounded-control border bg-surface px-3 text-[14px] text-fg placeholder:text-fg-subtle transition-all duration-[140ms] focus:outline-none ${
               error
                 ? "border-danger focus:border-danger focus:shadow-[0_0_0_3px_var(--danger-soft)]"
@@ -506,7 +455,7 @@ export function SpecBadge({
 
   return (
     <span
-      className={`inline-flex h-5 shrink-0 items-center rounded-[6px] px-1.5 text-[11px] font-semibold leading-none tabular-nums ${cls} ${className}`}
+      className={`inline-flex h-5 shrink-0 items-center rounded-[6px] px-1.5 text-[12px] font-semibold leading-none tabular-nums ${cls} ${className}`}
     >
       {children}
     </span>
@@ -629,7 +578,7 @@ export function InlineBanner({
 
   return (
     <div
-      className={`flex items-center justify-between gap-3 rounded-card border px-4 py-3 text-[13px] ${styleCls} ${className}`}
+      className={`flex items-center justify-between gap-3 rounded-card border px-4 py-3 text-[14px] ${styleCls} ${className}`}
     >
       <div className="flex min-w-0 items-center gap-2.5">
         <span className="shrink-0">{icon ?? defaultIcon}</span>
@@ -658,7 +607,7 @@ export function SourceMonogram({
       ? "h-5 w-5 rounded-[6px] text-[10px]"
       : size === "lg"
         ? "h-10 w-10 rounded-[10px] text-[14px]"
-        : "h-9 w-9 rounded-control text-[13px]";
+        : "h-9 w-9 rounded-control text-[14px]";
 
   const iconSz = size === "sm" ? 12 : size === "lg" ? 20 : 18;
 

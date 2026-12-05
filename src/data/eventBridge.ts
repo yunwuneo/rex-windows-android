@@ -3,18 +3,31 @@ import { queryClient } from "@/data/queryClient";
 import { qk } from "@/data/keys";
 import { computeProgressPercent } from "@/lib/format";
 import { getLocalizedErrorMessage, parseAppError } from "@/lib/errors";
-import { useToastStore } from "@/stores/toastStore";
 import {
+  appGetAboutInfo,
+  boardList,
+  environmentList,
   isTauriRuntime,
+  listenBoardChanged,
+  listenCacheCleared,
   listenDrivembyAuthState,
+  listenEnvironmentChanged,
+  listenLibrarySourcesChanged,
   listenLibraryUserDataChanged,
   listenPlaybackSessionEnded,
   listenPlayerRetryRequested,
+  listenRexScriptModulesChanged,
+  listenRexScriptTmdbChanged,
+  listenServiceConfigChanged,
   listenSettingsChanged,
   playbackStartItem,
   settingsGetAll,
 } from "@/lib/tauri";
 import { useAppStore } from "@/stores/appStore";
+import { useEnvironmentStore } from "@/stores/environmentStore";
+import { useNavStore } from "@/stores/navStore";
+import { useToastStore } from "@/stores/toastStore";
+import type { AboutInfoDto } from "@/types/phase4";
 import type {
   CatalogView,
   ItemDto,
@@ -133,9 +146,8 @@ export function patchCachedItemUserData(
 }
 
 /**
- * Subscribe to Rust Phase 1 events (`settings://changed`, `drivemby://auth-state`,
- * `playback://session-ended`, `library://user-data-changed`) and coordinate
- * Step 1 immediate local cache patching + Step 2 debounced silent background refresh.
+ * Subscribe to all Rust Phase 1–4 cross-window events and hydrate authoritative
+ * SQLite state on startup with strict monotonic `rev` anti-loop guards (P4-B10).
  */
 export function usePhase1EventBridge(windowKind: "main" | "settings" | "player") {
   const dirtyCatalogsRef = useRef<Set<string>>(new Set());
@@ -146,13 +158,67 @@ export function usePhase1EventBridge(windowKind: "main" | "settings" | "player")
     const hydrateSettings = useAppStore.getState().hydrateSettings;
     const applySettingEvent = useAppStore.getState().applySettingEvent;
     const setActivePlayback = useAppStore.getState().setActivePlayback;
+    const setSidebarCollapsed = useAppStore.getState().setSidebarCollapsed;
 
-    // Hydrate Rust app_settings as single source of truth on startup
+    let cancelled = false;
+    let receivedServiceState = false;
+
+    const hydrateEnvsAndActiveBoards = async () => {
+      if (windowKind !== "main" || !isTauriRuntime()) return;
+      try {
+        const envs = await environmentList();
+        if (cancelled || envs.length === 0) return;
+
+        const settingsMap = useAppStore.getState().settingsMap;
+        const activeFromSettings =
+          typeof settingsMap["interface.activeEnvironmentId"]?.value === "string"
+            ? (settingsMap["interface.activeEnvironmentId"].value as string)
+            : undefined;
+        useEnvironmentStore
+          .getState()
+          .hydrateEnvironments(envs, activeFromSettings);
+
+        const activeEnv = useEnvironmentStore.getState().getActiveEnvironment();
+        if (typeof activeEnv.sidebarConfig?.collapsed === "boolean") {
+          setSidebarCollapsed(activeEnv.sidebarConfig.collapsed);
+        }
+
+        if (windowKind === "main") {
+          const restoreLastTab =
+            settingsMap["interface.restoreLastTab"]?.value !== false;
+          useNavStore.getState().switchEnvironment(activeEnv.id, {
+            lastRouteJson: activeEnv.lastRouteJson,
+            restoreLastTab,
+          });
+        }
+
+        const boards = await boardList(activeEnv.id).catch(() => []);
+        if (!cancelled) {
+          useEnvironmentStore.getState().hydrateBoards(activeEnv.id, boards);
+        }
+      } catch {
+        // Backend may still be initializing or running Phase 3 subset
+      }
+    };
+
+    // Hydrate Rust app_settings & environments as single source of truth on startup
     if (isTauriRuntime()) {
-      void settingsGetAll()
-        .then((records) => hydrateSettings(records))
+      if (windowKind === "main") {
+        void appGetAboutInfo().then((info) => {
+          if (cancelled || receivedServiceState) return;
+          useEnvironmentStore.getState().setSidebarVisibilityHints({
+            selfHostedSubConfigured: Boolean(info.selfHostedSubActive),
+          });
+        }).catch(() => {});
+      }
+      if (windowKind !== "settings") void settingsGetAll()
+        .then((records) => {
+          if (cancelled) return;
+          hydrateSettings(records);
+          return hydrateEnvsAndActiveBoards();
+        })
         .catch(() => {
-          // Ignore if unavailable during startup
+          void hydrateEnvsAndActiveBoards();
         });
     }
 
@@ -215,10 +281,13 @@ export function usePhase1EventBridge(windowKind: "main" | "settings" | "player")
         lastFocusRefreshRef.current = Date.now();
         return;
       }
-      // Refresh resume & nextUp silently if > 30s since last window focus refresh
-      if (windowKind === "main" && Date.now() - lastFocusRefreshRef.current > 30_000) {
+      if (
+        windowKind === "main" &&
+        Date.now() - lastFocusRefreshRef.current > 30_000
+      ) {
         lastFocusRefreshRef.current = Date.now();
-        const catalogs = queryClient.getQueryData<CatalogView[]>(qk.catalogs()) ?? [];
+        const catalogs =
+          queryClient.getQueryData<CatalogView[]>(qk.catalogs()) ?? [];
         for (const c of catalogs) {
           void queryClient.invalidateQueries({
             queryKey: ["resume", c.id],
@@ -236,110 +305,316 @@ export function usePhase1EventBridge(windowKind: "main" | "settings" | "player")
     document.addEventListener("visibilitychange", onFocusOrVisible);
 
     const unlisteners: Array<() => void> = [];
-    let cancelled = false;
+
+    const register = async (factory: () => Promise<() => void>) => {
+      const fn = await factory();
+      if (cancelled) {
+        fn();
+        return false;
+      }
+      unlisteners.push(fn);
+      return true;
+    };
 
     const attach = async () => {
-      const u1 = await listenSettingsChanged((ev) => {
-        applySettingEvent(ev.key, ev.value, ev.rev);
-      });
-      if (cancelled) {
-        u1();
+      // 1. settings://changed (all windows; monotonic rev guard inside applySettingEvent)
+      if (
+        !(await register(() =>
+          listenSettingsChanged((ev) => {
+            applySettingEvent(ev.key, ev.value, ev.rev);
+          }),
+        ))
+      ) {
         return;
       }
-      unlisteners.push(u1);
 
       if (windowKind === "main" || windowKind === "settings") {
-        const u2 = await listenDrivembyAuthState((ev) => {
-          queryClient.setQueryData<CatalogView[]>(qk.catalogs(), (prev) =>
-            prev?.map((c) =>
-              c.id === ev.catalogId ? { ...c, authState: ev.state } : c,
-            ),
-          );
-          void queryClient.invalidateQueries({
-            queryKey: qk.catalogs(),
-            refetchType: "active",
-          });
-        });
-        if (cancelled) {
-          u2();
+        // 2. drivemby://auth-state
+        if (
+          !(await register(() =>
+            listenDrivembyAuthState((ev) => {
+              queryClient.setQueryData<CatalogView[]>(qk.catalogs(), (prev) =>
+                prev?.map((c) =>
+                  c.id === ev.catalogId ? { ...c, authState: ev.state } : c,
+                ),
+              );
+              void queryClient.invalidateQueries({
+                queryKey: qk.catalogs(),
+                refetchType: "active",
+              });
+            }),
+          ))
+        ) {
           return;
         }
-        unlisteners.push(u2);
+
+        // 3. service-config://changed
+        if (
+          !(await register(() =>
+            listenServiceConfigChanged((ev) => {
+              if (ev.serviceKind === "self_hosted_sub") {
+                receivedServiceState = true;
+                useEnvironmentStore
+                  .getState()
+                  .setSidebarVisibilityHints({
+                    selfHostedSubConfigured: ev.active ?? ev.hasSecret,
+                  });
+              }
+              void queryClient.invalidateQueries({
+                queryKey: ["serviceConfigs"],
+                refetchType: "active",
+              });
+              void queryClient.invalidateQueries({
+                queryKey: qk.serviceConfig(ev.serviceId),
+                refetchType: "active",
+              });
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        // 4. environment://changed (monotonic rev guard)
+        if (
+          !(await register(() =>
+            listenEnvironmentChanged((ev) => {
+              const store = useEnvironmentStore.getState();
+              const localRev = store.envRevs[ev.environmentId] ?? 0;
+              if (ev.action === "updated" && ev.rev <= localRev) {
+                return;
+              }
+              if (windowKind === "main") void environmentList()
+                .then((list) => {
+                  if (!cancelled && list.length > 0) {
+                    const store = useEnvironmentStore.getState();
+                    store.hydrateEnvironments(list, ev.activeEnvironmentId);
+                    const collapsed = store.getActiveEnvironment().sidebarConfig?.collapsed;
+                    if (typeof collapsed === "boolean") setSidebarCollapsed(collapsed);
+                  }
+                })
+                .catch(() => {});
+              void queryClient.invalidateQueries({
+                queryKey: qk.environments(),
+                refetchType: "active",
+              });
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        // 5. board://changed (monotonic rev guard)
+        if (
+          !(await register(() =>
+            listenBoardChanged((ev) => {
+              const store = useEnvironmentStore.getState();
+              const localRev = store.boardRevs[ev.boardId] ?? 0;
+              if (ev.action === "updated" && ev.rev <= localRev) {
+                return;
+              }
+              if (windowKind === "main") void boardList(ev.environmentId)
+                .then((boards) => {
+                  if (!cancelled && windowKind === "main") {
+                    useEnvironmentStore
+                      .getState()
+                      .hydrateBoards(ev.environmentId, boards);
+                  }
+                })
+                .catch(() => {});
+              void queryClient.invalidateQueries({
+                queryKey: qk.boards(ev.environmentId),
+                refetchType: "active",
+              });
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        // 6. rexscript://modules-changed & rexscript://tmdb-changed
+        if (
+          !(await register(() =>
+            listenRexScriptModulesChanged(() => {
+              void queryClient.invalidateQueries({
+                queryKey: ["rexscript"],
+                refetchType: "active",
+              });
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        if (
+          !(await register(() =>
+            listenRexScriptTmdbChanged((ev) => {
+              queryClient.setQueryData<AboutInfoDto>(qk.aboutInfo(), (info) =>
+                info ? { ...info, tmdbKeyConfigured: ev.apiKeyIsSet } : info,
+              );
+              void queryClient.invalidateQueries({ queryKey: qk.aboutInfo() });
+              void queryClient.invalidateQueries({
+                queryKey: qk.rexscriptTmdb(),
+                refetchType: "active",
+              });
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        // 7. cache://cleared
+        if (
+          !(await register(() =>
+            listenCacheCleared((ev) => {
+              void queryClient.invalidateQueries({
+                queryKey: qk.cacheStats(),
+                refetchType: "active",
+              });
+              if (
+                ev.category === "scriptResults" ||
+                ev.category === "scriptSharedCache" ||
+                ev.category === "allSafe"
+              ) {
+                void queryClient.invalidateQueries({
+                  queryKey: ["rexscript", "list"],
+                  refetchType: "active",
+                });
+                void queryClient.invalidateQueries({
+                  queryKey: ["rexscript", "search"],
+                  refetchType: "active",
+                });
+              }
+              if (
+                ev.category === "mediaMetadata" ||
+                ev.category === "allSafe"
+              ) {
+                void queryClient.invalidateQueries({
+                  queryKey: ["similar"],
+                  refetchType: "active",
+                });
+                void queryClient.invalidateQueries({
+                  queryKey: ["upcoming"],
+                  refetchType: "active",
+                });
+                void queryClient.invalidateQueries({
+                  queryKey: ["genres"],
+                  refetchType: "active",
+                });
+              }
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        // 8. library://sources-changed
+        if (
+          !(await register(() =>
+            listenLibrarySourcesChanged((ev) => {
+              if (ev.kind === "catalog") {
+                void queryClient.invalidateQueries({
+                  queryKey: qk.catalogs(),
+                  refetchType: "active",
+                });
+              } else if (ev.kind === "smb") {
+                void queryClient.invalidateQueries({
+                  queryKey: qk.smbShares(),
+                  refetchType: "active",
+                });
+              } else if (ev.kind === "local_folder") {
+                void queryClient.invalidateQueries({
+                  queryKey: qk.localFolders(),
+                  refetchType: "active",
+                });
+              }
+            }),
+          ))
+        ) {
+          return;
+        }
       }
 
       if (windowKind === "main") {
-        // Step 1: Immediate local cache patch on playback://session-ended (DB already committed)
-        const u3 = await listenPlaybackSessionEnded((ev) => {
-          setActivePlayback(null);
-          if (!ev.catalogId || !ev.itemId) return;
-          patchCachedItemUserData(ev.catalogId, ev.itemId, (prev, item) => {
-            const nextPos = ev.completed ? ("0" as TicksStr) : ev.positionTicks;
-            const pct = ev.completed
-              ? 100
-              : computeProgressPercent(nextPos, item.runTimeTicks, prev.playedPercentage);
-            return {
-              ...prev,
-              played: ev.completed ? true : prev.played,
-              playbackPositionTicks: nextPos,
-              playedPercentage: pct,
-              lastPlayedDate: new Date().toISOString(),
-            };
-          });
-          // Mark dirty so if user-data-changed is offline/delayed, focus refresh still catches up
-          dirtyCatalogsRef.current.add(ev.catalogId);
-        });
-        if (cancelled) {
-          u3();
-          return;
-        }
-        unlisteners.push(u3);
-
-        // Step 2: Authoritative server confirmation via SyncOutbox -> library://user-data-changed
-        const u4 = await listenLibraryUserDataChanged((ev) => {
-          if (ev.userData) {
-            patchCachedItemUserData(ev.catalogId, ev.itemId, () => ev.userData!);
-          }
-          scheduleBackgroundRefresh(ev.catalogId);
-        });
-        if (cancelled) {
-          u4();
-          return;
-        }
-        unlisteners.push(u4);
-
-        // Retry requested from the least-privilege player overlay window (M8)
-        const u5 = await listenPlayerRetryRequested(() => {
-          const { activePlayback, lastPlayback } = useAppStore.getState();
-          const target = activePlayback ?? lastPlayback;
-          if (!target?.catalogId || !target.itemId) return;
-          void playbackStartItem({
-            catalogId: target.catalogId,
-            itemId: target.itemId,
-            mediaSourceId: target.mediaSourceId ?? undefined,
-            title: target.title ?? undefined,
-          })
-            .then((res) => {
-              setActivePlayback({
-                catalogId: target.catalogId,
-                itemId: target.itemId,
-                title: target.title,
-                transport: res.transport,
-                mediaSourceId: res.mediaSourceId ?? target.mediaSourceId,
+        // Step 1: Immediate local cache patch on playback://session-ended
+        if (
+          !(await register(() =>
+            listenPlaybackSessionEnded((ev) => {
+              setActivePlayback(null);
+              if (!ev.catalogId || !ev.itemId) return;
+              patchCachedItemUserData(ev.catalogId, ev.itemId, (prev, item) => {
+                const nextPos = ev.completed
+                  ? ("0" as TicksStr)
+                  : ev.positionTicks;
+                const pct = ev.completed
+                  ? 100
+                  : computeProgressPercent(
+                      nextPos,
+                      item.runTimeTicks,
+                      prev.playedPercentage,
+                    );
+                return {
+                  ...prev,
+                  played: ev.completed ? true : prev.played,
+                  playbackPositionTicks: nextPos,
+                  playedPercentage: pct,
+                  lastPlayedDate: new Date().toISOString(),
+                };
               });
+              dirtyCatalogsRef.current.add(ev.catalogId);
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        // Step 2: Authoritative server confirmation via library://user-data-changed
+        if (
+          !(await register(() =>
+            listenLibraryUserDataChanged((ev) => {
+              if (ev.userData) {
+                patchCachedItemUserData(
+                  ev.catalogId,
+                  ev.itemId,
+                  () => ev.userData!,
+                );
+              }
+              scheduleBackgroundRefresh(ev.catalogId);
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        // Retry requested from least-privilege player overlay window (M8)
+        await register(() =>
+          listenPlayerRetryRequested(() => {
+            const { activePlayback, lastPlayback } = useAppStore.getState();
+            const target = activePlayback ?? lastPlayback;
+            if (!target?.catalogId || !target.itemId) return;
+            void playbackStartItem({
+              catalogId: target.catalogId,
+              itemId: target.itemId,
+              mediaSourceId: target.mediaSourceId ?? undefined,
+              title: target.title ?? undefined,
             })
-            .catch((err) => {
-              const locale = useAppStore.getState().locale;
-              useToastStore.getState().push({
-                message: getLocalizedErrorMessage(parseAppError(err), locale),
-                tone: "danger",
+              .then((res) => {
+                setActivePlayback({
+                  catalogId: target.catalogId,
+                  itemId: target.itemId,
+                  title: target.title,
+                  transport: res.transport,
+                  mediaSourceId: res.mediaSourceId ?? target.mediaSourceId,
+                });
+              })
+              .catch((err) => {
+                const locale = useAppStore.getState().locale;
+                useToastStore.getState().push({
+                  message: getLocalizedErrorMessage(parseAppError(err), locale),
+                  tone: "danger",
+                });
               });
-            });
-        });
-        if (cancelled) {
-          u5();
-          return;
-        }
-        unlisteners.push(u5);
+          }),
+        );
       }
     };
 
@@ -356,3 +631,5 @@ export function usePhase1EventBridge(windowKind: "main" | "settings" | "player")
     };
   }, [windowKind]);
 }
+
+export const useAppEventBridge = usePhase1EventBridge;

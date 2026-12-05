@@ -192,6 +192,8 @@ html.window-player #root {
   container-name: main;
 }
 
+/* @container/main 4-tier responsive padding:
+   <660px: 20px | 660-919px: 28px | 920-1219px: 28px | >=1220px: 36px */
 .rex-page-pad {
   padding-inline: 28px;
 }
@@ -199,6 +201,18 @@ html.window-player #root {
 @container main (max-width: 659px) {
   .rex-page-pad {
     padding-inline: 20px;
+  }
+}
+
+@container main (min-width: 660px) and (max-width: 919px) {
+  .rex-page-pad {
+    padding-inline: 28px;
+  }
+}
+
+@container main (min-width: 920px) and (max-width: 1219px) {
+  .rex-page-pad {
+    padding-inline: 28px;
   }
 }
 
@@ -486,23 +500,75 @@ html.window-player #root {
   display: none;
 }
 
+/* Hand-drawn calendar day underline draw-in */
+@keyframes rex-day-underline-draw {
+  from {
+    stroke-dashoffset: 48;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.rex-day-underline path {
+  stroke-dasharray: 48;
+  stroke-dashoffset: 0;
+  animation: rex-day-underline-draw 180ms var(--ease-standard) both;
+}
+
+/* In-app reduced motion toggle: mirrors @media (prefers-reduced-motion: reduce) */
+:root[data-reduced-motion="true"] *,
+:root[data-reduced-motion="true"] *::before,
+:root[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 100ms !important;
+  scroll-behavior: auto !important;
+}
+
+:root[data-reduced-motion="true"] .rex-skeleton,
+:root[data-reduced-motion="true"] .rex-cloud-float,
+:root[data-reduced-motion="true"] .rex-eq-bar,
+:root[data-reduced-motion="true"] .rex-day-underline path {
+  animation: none !important;
+}
+
+:root[data-reduced-motion="true"] .rex-poster-card:hover,
+:root[data-reduced-motion="true"] .rex-poster-card:focus-visible,
+:root[data-reduced-motion="true"] .rex-card:hover,
+:root[data-reduced-motion="true"] .rex-popover-in {
+  transform: none !important;
+}
+
+/* In-app reduced transparency toggle: flatten glass surfaces to solid */
+:root[data-reduced-transparency="true"] .rex-glass {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background-color: var(--surface) !important;
+  border-color: var(--line-strong) !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 120ms !important;
+    transition-duration: 100ms !important;
+    scroll-behavior: auto !important;
   }
 
   .rex-skeleton,
   .rex-cloud-float,
-  .rex-eq-bar {
+  .rex-eq-bar,
+  .rex-day-underline path {
     animation: none !important;
   }
 
   .rex-poster-card:hover,
-  .rex-poster-card:focus-visible {
+  .rex-poster-card:focus-visible,
+  .rex-card:hover,
+  .rex-popover-in {
     transform: none !important;
   }
 }

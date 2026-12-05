@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-board-export"
+description = "Enables the board_export command without any pre-configured scope."
+commands.allow = ["board_export"]
+
+[[permission]]
+identifier = "deny-board-export"
+description = "Denies the board_export command without any pre-configured scope."
+commands.deny = ["board_export"]

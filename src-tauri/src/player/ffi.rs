@@ -1237,7 +1237,12 @@ fn sanitize_single_line(line: &str) -> String {
     // 3. Mask sensitive HTTP headers anywhere on the line.
     for header in [
         "authorization:",
+        "proxy-authorization:",
         "x-emby-authorization:",
+        "x-api-key:",
+        "api-key:",
+        "proxy_auth:",
+        "proxy-auth:",
         "cookie:",
         "set-cookie:",
         "x-emby-token:",
@@ -1262,8 +1267,8 @@ fn sanitize_single_line(line: &str) -> String {
 fn redact_inline_tokens_and_passwords(input: &str) -> String {
     let mut out = input.to_string();
 
-    // 1. Key-equals-quoted patterns: `token="..."`, `pw="..."`
-    for needle in ["token=\"", "pw=\""] {
+    // 1. Key-equals-quoted patterns: `token="..."`, `pw="..."`, `proxy_auth="..."`, `api_key="..."`
+    for needle in ["token=\"", "pw=\"", "proxy_auth=\"", "api_key=\"", "apikey=\""] {
         let mut cursor = 0usize;
         while cursor < out.len() {
             let lower = out[cursor..].to_ascii_lowercase();
@@ -1280,8 +1285,21 @@ fn redact_inline_tokens_and_passwords(input: &str) -> String {
         }
     }
 
-    // 2. JSON string-key patterns: `"pw": "..."`, `"password": "..."` (with optional whitespace around `:`)
-    for key in ["\"pw\"", "\"password\""] {
+    // 2. JSON string-key patterns: `"pw": "..."`, `"password": "..."`, etc. (matched against lowercase)
+    for key in [
+        "\"pw\"",
+        "\"password\"",
+        "\"proxy_auth\"",
+        "\"proxyauth\"",
+        "\"api_key\"",
+        "\"apikey\"",
+        "\"access_token\"",
+        "\"accesstoken\"",
+        "\"refresh_token\"",
+        "\"refreshtoken\"",
+        "\"secretvalue\"",
+        "\"secondarysecretvalue\"",
+    ] {
         let mut cursor = 0usize;
         while cursor < out.len() {
             let lower = out[cursor..].to_ascii_lowercase();

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-environment-set-active"
+description = "Enables the environment_set_active command without any pre-configured scope."
+commands.allow = ["environment_set_active"]
+
+[[permission]]
+identifier = "deny-environment-set-active"
+description = "Denies the environment_set_active command without any pre-configured scope."
+commands.deny = ["environment_set_active"]

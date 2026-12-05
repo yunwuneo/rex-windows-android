@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-subscription-upsert"
+description = "Enables the subscription_upsert command without any pre-configured scope."
+commands.allow = ["subscription_upsert"]
+
+[[permission]]
+identifier = "deny-subscription-upsert"
+description = "Denies the subscription_upsert command without any pre-configured scope."
+commands.deny = ["subscription_upsert"]

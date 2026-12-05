@@ -152,6 +152,12 @@ pub enum MediaOrigin {
     },
     /// Reserved for Phase 3 RexScript plugins (remote http/https only, no loopback/local/UNC).
     Plugin { module_id: String },
+    /// Phase 4 explicitly user-authorized local media folder (strictly contained, `access-references=no`).
+    LocalFolder {
+        folder_id: String,
+        canonical_root: std::path::PathBuf,
+        app_data_dir: std::path::PathBuf,
+    },
 }
 
 /// Type-safe wrapper around a validated & trimmed media/subtitle target (L4).
@@ -569,6 +575,9 @@ pub fn validate_media_target(target: &str, origin: &MediaOrigin) -> Result<Valid
                 MediaOrigin::SmbMatched { .. } => {
                     Err("SmbMatched origin cannot load HTTP/HTTPS URLs".into())
                 }
+                MediaOrigin::LocalFolder { .. } => {
+                    Err("LocalFolder origin cannot load HTTP/HTTPS URLs".into())
+                }
             };
         }
     }
@@ -593,11 +602,12 @@ pub fn validate_media_target(target: &str, origin: &MediaOrigin) -> Result<Valid
         }
     }
 
-    // Only `UserProvided`, `SmbMatched`, and `PluginSubtitle` may load filesystem / UNC paths.
+    // Only `UserProvided`, `SmbMatched`, `PluginSubtitle`, and `LocalFolder` may load filesystem / UNC paths.
     match origin {
         MediaOrigin::UserProvided
         | MediaOrigin::SmbMatched { .. }
-        | MediaOrigin::PluginSubtitle { .. } => {}
+        | MediaOrigin::PluginSubtitle { .. }
+        | MediaOrigin::LocalFolder { .. } => {}
         _ => {
             return Err(format!(
                 "Origin {origin:?} is not permitted to access local or UNC filesystem paths"
@@ -675,7 +685,18 @@ fn validate_windows_fs_path(trimmed: &str, origin: &MediaOrigin) -> Result<(), S
                         );
                     }
                 }
-                _ => return Err("Only UserProvided or PluginSubtitle origin may load local disk paths".into()),
+                MediaOrigin::LocalFolder { canonical_root, app_data_dir, .. } => {
+                    let relative = path.strip_prefix(canonical_root)
+                        .map_err(|_| "LocalFolder target must be inside the authorized folder root")?;
+                    let segments: Vec<String> = relative.components().map(|component| {
+                        component.as_os_str().to_str().map(str::to_owned)
+                            .ok_or("LocalFolder target has an invalid path segment")
+                    }).collect::<Result<_, _>>()?;
+                    crate::sources::raw_files::resolve_local_folder_target(
+                        canonical_root, app_data_dir, &segments, false,
+                    ).map_err(|err| err.message)?;
+                }
+                _ => return Err("Only UserProvided, PluginSubtitle, or LocalFolder origin may load local disk paths".into()),
             }
         }
         Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {

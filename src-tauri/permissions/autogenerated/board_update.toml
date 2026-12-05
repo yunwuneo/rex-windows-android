@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-board-update"
+description = "Enables the board_update command without any pre-configured scope."
+commands.allow = ["board_update"]
+
+[[permission]]
+identifier = "deny-board-update"
+description = "Denies the board_update command without any pre-configured scope."
+commands.deny = ["board_update"]

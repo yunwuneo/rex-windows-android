@@ -1,10 +1,16 @@
 //! Media source adapters & local `127.0.0.1` loopback Range proxy.
 
 pub mod proxy;
+pub mod raw_files;
 pub mod smb;
 
+pub use raw_files::{
+    local_folder_list, local_folder_pick_and_add, local_folder_remove, playback_start_raw_file,
+    raw_files_list,
+};
+
 use serde::{Deserialize, Serialize};
-use tauri::{State, WebviewWindow};
+use tauri::{AppHandle, State, WebviewWindow};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -88,6 +94,7 @@ pub async fn smb_share_list(
 /// Create or update an SMB share configuration with `rev` optimistic locking and Credential Manager storage.
 #[tauri::command]
 pub async fn smb_share_upsert(
+    app: AppHandle,
     window: WebviewWindow,
     db: State<'_, Db>,
     secrets: State<'_, SecretStore>,
@@ -177,7 +184,10 @@ pub async fn smb_share_upsert(
         secret_ref: existing.as_ref().and_then(|e| e.secret_ref.clone()),
         aliases: aliases.clone(),
         rev: existing.as_ref().map(|e| e.rev).unwrap_or(1),
-        created_at: existing.as_ref().map(|e| e.created_at).unwrap_or_else(now_unix_ms),
+        created_at: existing
+            .as_ref()
+            .map(|e| e.created_at)
+            .unwrap_or_else(now_unix_ms),
         modified_at: now_unix_ms(),
     };
     validate_same_host_identity(&provisional, &all_shares)?;
@@ -231,12 +241,19 @@ pub async fn smb_share_upsert(
         }
     }
 
+    raw_files::emit_library_source_changed(
+        &app,
+        "smb",
+        if saved.rev == 1 { "created" } else { "updated" },
+        saved.id.clone(),
+    );
     Ok(SmbShareView::from(saved))
 }
 
 /// Delete an SMB share: delete DB row FIRST, then cancel owned WNet session & delete CredMan secret.
 #[tauri::command]
 pub async fn smb_share_delete(
+    app: AppHandle,
     window: WebviewWindow,
     db: State<'_, Db>,
     secrets: State<'_, SecretStore>,
@@ -246,6 +263,7 @@ pub async fn smb_share_delete(
     require_window_label(&window, &["main", "settings"], "smb_share_delete")?;
     let deleted = db.delete_smb_share(share_id).await?;
     if let Some(row) = deleted {
+        raw_files::emit_library_source_changed(&app, "smb", "deleted", row.id.clone());
         smb_sessions
             .disconnect_share_if_owned(&row.id, &row.host_norm, &row.share)
             .await;

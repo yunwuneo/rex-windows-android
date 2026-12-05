@@ -53,6 +53,7 @@ export function WatchlistTicket({
 
   return createPortal(
     <div
+      data-testid="watchlist-ticket"
       onClick={() => {
         setPhase("exit");
         window.setTimeout(onDone, 160);
@@ -89,10 +90,10 @@ export function WatchlistTicket({
               />
             </div>
             <div className="min-w-0 flex-1">
-              <div className="line-clamp-2 text-[13px] font-semibold leading-[17px] text-fg">
+              <div className="line-clamp-2 text-[14px] font-semibold leading-[17px] text-fg">
                 {item.name}
               </div>
-              <div className="mt-1 flex items-center gap-1 text-[11px] text-fg-muted tabular-nums">
+              <div className="mt-1 flex items-center gap-1 text-[12px] text-fg-muted tabular-nums">
                 {item.productionYear && <span>{item.productionYear}</span>}
                 {item.communityRating != null && item.communityRating > 0 && (
                   <span className="inline-flex items-center gap-0.5">

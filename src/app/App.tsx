@@ -1,16 +1,26 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { useEffect, useMemo } from "react";
+import { lazy, Suspense, useEffect, useMemo } from "react";
 import { usePhase1EventBridge } from "@/data/eventBridge";
 import { queryClient } from "@/data/queryClient";
 import { resolveWindowKind } from "@/lib/tauri";
-import { MainWindow } from "@/pages/MainWindow";
-import { PlayerWindow } from "@/pages/PlayerWindow";
-import { SettingsWindow } from "@/pages/SettingsWindow";
-import { useAppStore } from "@/stores/appStore";
+import { useAppStore, useReducedMotion } from "@/stores/appStore";
+
+const MainWindow = lazy(() => import("@/pages/MainWindow").then((module) => ({ default: module.MainWindow })));
+const SettingsWindow = lazy(() => import("@/pages/SettingsWindow").then((module) => ({ default: module.SettingsWindow })));
+const PlayerWindow = lazy(() => import("@/pages/PlayerWindow").then((module) => ({ default: module.PlayerWindow })));
 
 function AppShell() {
   const windowKind = useMemo(() => resolveWindowKind(), []);
-  const { theme, locale, setTheme, setLocale } = useAppStore();
+  const {
+    theme,
+    locale,
+    reducedTransparency,
+    setTheme,
+    setLocale,
+    setReducedMotion,
+    setReducedTransparency,
+  } = useAppStore();
+  const isReducedMotion = useReducedMotion();
 
   usePhase1EventBridge(windowKind);
 
@@ -30,6 +40,19 @@ function AppShell() {
     return () => media.removeEventListener("change", apply);
   }, [theme]);
 
+  // Apply dual-linked reduced motion & reduced transparency attributes across all 3 windows (§1.3)
+  useEffect(() => {
+    document.documentElement.dataset.reducedMotion = isReducedMotion
+      ? "true"
+      : "false";
+  }, [isReducedMotion]);
+
+  useEffect(() => {
+    document.documentElement.dataset.reducedTransparency = reducedTransparency
+      ? "true"
+      : "false";
+  }, [reducedTransparency]);
+
   // Fallback cross-window localStorage sync for non-Tauri browser preview
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
@@ -45,11 +68,23 @@ function AppShell() {
         (event.newValue === "zh-Hans" || event.newValue === "en")
       ) {
         setLocale(event.newValue, false);
+      } else if (
+        event.key === "rex.reducedMotion" &&
+        (event.newValue === "system" ||
+          event.newValue === "on" ||
+          event.newValue === "off")
+      ) {
+        setReducedMotion(event.newValue, false);
+      } else if (
+        event.key === "rex.reducedTransparency" &&
+        (event.newValue === "true" || event.newValue === "false")
+      ) {
+        setReducedTransparency(event.newValue === "true", false);
       }
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, [setLocale, setTheme]);
+  }, [setLocale, setReducedMotion, setReducedTransparency, setTheme]);
 
   // Keep <html lang> and player transparent class updated
   useEffect(() => {
@@ -66,13 +101,9 @@ function AppShell() {
     return () => root.classList.remove("window-player");
   }, [windowKind]);
 
-  if (windowKind === "settings") {
-    return <SettingsWindow />;
-  }
-  if (windowKind === "player") {
-    return <PlayerWindow />;
-  }
-  return <MainWindow />;
+  const Window = windowKind === "settings" ? SettingsWindow
+    : windowKind === "player" ? PlayerWindow : MainWindow;
+  return <Suspense fallback={null}><Window /></Suspense>;
 }
 
 export function App() {

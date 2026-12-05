@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-raw-files-list"
+description = "Enables the raw_files_list command without any pre-configured scope."
+commands.allow = ["raw_files_list"]
+
+[[permission]]
+identifier = "deny-raw-files-list"
+description = "Denies the raw_files_list command without any pre-configured scope."
+commands.deny = ["raw_files_list"]

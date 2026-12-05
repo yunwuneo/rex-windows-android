@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-board-sync-subscribed"
+description = "Enables the board_sync_subscribed command without any pre-configured scope."
+commands.allow = ["board_sync_subscribed"]
+
+[[permission]]
+identifier = "deny-board-sync-subscribed"
+description = "Denies the board_sync_subscribed command without any pre-configured scope."
+commands.deny = ["board_sync_subscribed"]

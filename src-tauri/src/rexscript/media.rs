@@ -1570,6 +1570,7 @@ where
             &candidate.headers,
             Duration::from_secs(20),
             MAX_SUBTITLE_DOWNLOAD_BYTES,
+            false,
             cancel,
         )
         .await?;

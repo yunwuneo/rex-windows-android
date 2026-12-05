@@ -7,25 +7,50 @@ import {
 import { patchCachedItemUserData } from "@/data/eventBridge";
 import { qk } from "@/data/keys";
 import {
+  appGetAboutInfo,
+  boardList,
+  cacheGetStats,
+  downloadList,
   drivembyCatalogList,
   drivembyGetEpisodes,
+  drivembyGetGenres,
   drivembyGetItem,
   drivembyGetItems,
   drivembyGetLatest,
   drivembyGetNextUp,
+  drivembyGetPersonDetail,
+  drivembyGetPersonItems,
   drivembyGetPlaybackHistory,
   drivembyGetPlaybackInfo,
   drivembyGetResume,
   drivembyGetSeasons,
+  drivembyGetSimilar,
+  drivembyGetUpcoming,
   drivembyGetViews,
   drivembyGetWatchlist,
   drivembyHideFromResume,
   drivembySetFavorite,
   drivembySetPlayed,
   drivembySetWatchlist,
+  environmentList,
+  feedbackList,
+  localFolderList,
+  rawFilesList,
+  reminderList,
+  rexscriptGetTmdbConfig,
+  rexscriptList,
+  rexscriptListModules,
+  rexscriptListSources,
+  rexscriptSearch,
+  searchHistoryList,
+  serviceConfigGet,
+  serviceConfigList,
   smbShareList,
+  subscriptionList,
+  windowGetState,
 } from "@/lib/tauri";
 import { useAppStore } from "@/stores/appStore";
+import { useEnvironmentStore } from "@/stores/environmentStore";
 import type {
   CatalogView,
   ItemDto,
@@ -34,6 +59,12 @@ import type {
   TicksStr,
   UserDataDto,
 } from "@/types/phase1";
+import type {
+  RawFilesListRequest,
+  ReminderStatus,
+  ServiceKind,
+  SubscriptionStatus,
+} from "@/types/phase4";
 
 export function useCatalogs() {
   return useQuery({
@@ -422,5 +453,309 @@ export function useHideFromResume() {
         refetchType: "active",
       });
     },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Environments & Home Boards Hooks
+// ---------------------------------------------------------------------------
+
+export function useEnvironments() {
+  return useQuery({
+    queryKey: qk.environments(),
+    queryFn: async () => {
+      const list = await environmentList();
+      if (list.length > 0) {
+        const activeFromSettings = useAppStore.getState().settingsMap[
+          "interface.activeEnvironmentId"
+        ]?.value;
+        useEnvironmentStore
+          .getState()
+          .hydrateEnvironments(
+            list,
+            typeof activeFromSettings === "string"
+              ? activeFromSettings
+              : undefined,
+          );
+      }
+      return list;
+    },
+    staleTime: 60_000,
+  });
+}
+
+export function useBoards(environmentId?: string) {
+  return useQuery({
+    queryKey: qk.boards(environmentId ?? ""),
+    queryFn: async () => {
+      const list = await boardList(environmentId!);
+      if (list.length > 0) {
+        useEnvironmentStore.getState().hydrateBoards(environmentId!, list);
+      }
+      return list;
+    },
+    enabled: Boolean(environmentId),
+    staleTime: 30_000,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Drivemby Incremental Queries (P4-B9 graceful degradation)
+// ---------------------------------------------------------------------------
+
+export function useDrivembySimilar(
+  catalogId: string | undefined,
+  itemId: string | undefined,
+  limit = 20,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: qk.similar(catalogId ?? "", itemId ?? "", limit),
+    queryFn: () => drivembyGetSimilar(catalogId!, itemId!, limit),
+    enabled: Boolean(catalogId && itemId) && enabled,
+    staleTime: 10 * 60_000,
+  });
+}
+
+export function useDrivembyPersonDetail(
+  catalogId: string | undefined,
+  personId: string | undefined,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: qk.personDetail(catalogId ?? "", personId ?? ""),
+    queryFn: () => drivembyGetPersonDetail(catalogId!, personId!),
+    enabled: Boolean(catalogId && personId) && enabled,
+    staleTime: 30 * 60_000,
+  });
+}
+
+export function useDrivembyPersonItems(
+  catalogId: string | undefined,
+  personId: string | undefined,
+  params?: ItemsQueryParams,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: qk.personItems(catalogId ?? "", personId ?? "", params),
+    queryFn: () => drivembyGetPersonItems(catalogId!, personId!, params),
+    enabled: Boolean(catalogId && personId) && enabled,
+    staleTime: 10 * 60_000,
+  });
+}
+
+export function useDrivembyUpcoming(
+  catalogId: string | undefined,
+  limit = 60,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: qk.upcoming(catalogId ?? ""),
+    queryFn: () => drivembyGetUpcoming(catalogId!, 0, limit),
+    enabled: Boolean(catalogId) && enabled,
+    staleTime: 15 * 60_000,
+  });
+}
+
+export function useDrivembyGenres(
+  catalogId: string | undefined,
+  parentId?: string,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: qk.genres(catalogId ?? "", parentId),
+    queryFn: () => drivembyGetGenres(catalogId!, parentId),
+    enabled: Boolean(catalogId) && enabled,
+    staleTime: 30 * 60_000,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: RexScript Discover, Module List & Search Hooks
+// ---------------------------------------------------------------------------
+
+export function useRexScriptModules() {
+  return useQuery({
+    queryKey: qk.rexscriptModules(),
+    queryFn: rexscriptListModules,
+    staleTime: 60_000,
+  });
+}
+
+export function useRexScriptSources() {
+  return useQuery({
+    queryKey: qk.rexscriptSources(),
+    queryFn: rexscriptListSources,
+    staleTime: 60_000,
+  });
+}
+
+export function useRexScriptTmdbConfig(enabled = true) {
+  return useQuery({
+    queryKey: qk.rexscriptTmdb(),
+    queryFn: rexscriptGetTmdbConfig,
+    enabled,
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useRexScriptList(
+  installId: string | undefined,
+  moduleId: string | undefined,
+  params: Record<string, string> = {},
+  locale?: string,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: qk.rexscriptList(installId ?? "", moduleId ?? "", params),
+    queryFn: () => rexscriptList(installId!, moduleId!, params, locale),
+    enabled: Boolean(installId && moduleId) && enabled,
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useRexScriptSearch(
+  installId: string | undefined,
+  keyword: string,
+  params: Record<string, string> = {},
+  locale?: string,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: qk.rexscriptSearch(installId ?? "", keyword, params),
+    queryFn: () => rexscriptSearch(installId!, keyword, params, locale),
+    enabled: Boolean(installId && keyword.trim()) && enabled,
+    staleTime: 2 * 60_000,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Search History, Subscriptions, Reminders, Downloads, Files, Settings
+// ---------------------------------------------------------------------------
+
+export function useSearchHistory(environmentId?: string, limit = 20) {
+  return useQuery({
+    queryKey: qk.searchHistory(environmentId ?? ""),
+    queryFn: () => searchHistoryList(environmentId!, limit),
+    enabled: Boolean(environmentId),
+    staleTime: 30_000,
+  });
+}
+
+export function useSubscriptions(
+  environmentId?: string,
+  status?: SubscriptionStatus,
+) {
+  return useQuery({
+    queryKey: qk.subscriptions(environmentId ?? "", status),
+    queryFn: async () => {
+      const list = await subscriptionList(environmentId!, status);
+      if (!status) {
+        useEnvironmentStore
+          .getState()
+          .setSidebarVisibilityHints({ subscriptionCount: list.length });
+      }
+      return list;
+    },
+    enabled: Boolean(environmentId),
+    staleTime: 30_000,
+  });
+}
+
+export function useEpisodeReminders(status?: ReminderStatus) {
+  return useQuery({
+    queryKey: qk.reminders(status),
+    queryFn: () => reminderList(status),
+    staleTime: 30_000,
+  });
+}
+
+export function useDownloads(environmentId?: string) {
+  return useQuery({
+    queryKey: qk.downloads(environmentId),
+    queryFn: async () => {
+      const list = await downloadList(environmentId);
+      useEnvironmentStore
+        .getState()
+        .setSidebarVisibilityHints({ downloadCount: list.length });
+      return list;
+    },
+    staleTime: 15_000,
+  });
+}
+
+export function useLocalFolders() {
+  return useQuery({
+    queryKey: qk.localFolders(),
+    queryFn: localFolderList,
+    staleTime: 60_000,
+  });
+}
+
+export function useRawFiles(
+  request: RawFilesListRequest | null,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: request
+      ? qk.rawFiles(request)
+      : (["rawFiles", "disabled"] as const),
+    queryFn: () => rawFilesList(request!),
+    enabled: Boolean(request?.rootId) && enabled,
+    placeholderData: (prev) => prev,
+  });
+}
+
+export function useCacheStats(enabled = true) {
+  return useQuery({
+    queryKey: qk.cacheStats(),
+    queryFn: cacheGetStats,
+    enabled,
+    staleTime: 15_000,
+  });
+}
+
+export function useServiceConfigs<K extends ServiceKind>(kind?: K, enabled = true) {
+  return useQuery({
+    queryKey: qk.serviceConfigs(kind),
+    queryFn: () => serviceConfigList(kind),
+    enabled,
+    staleTime: 30_000,
+  });
+}
+
+export function useServiceConfig<K extends Exclude<ServiceKind, "reverse_proxy">>(serviceId: K, enabled = true) {
+  return useQuery({
+    queryKey: qk.serviceConfig(serviceId),
+    queryFn: () => serviceConfigGet(serviceId),
+    enabled: Boolean(serviceId) && enabled,
+    staleTime: 30_000,
+  });
+}
+
+export function useFeedbackRecords(enabled = true) {
+  return useQuery({
+    queryKey: qk.feedbacks(),
+    queryFn: feedbackList,
+    enabled,
+    staleTime: 30_000,
+  });
+}
+
+export function useAboutInfo(enabled = true) {
+  return useQuery({
+    queryKey: qk.aboutInfo(),
+    queryFn: appGetAboutInfo,
+    enabled,
+    staleTime: 10 * 60_000,
+  });
+}
+
+export function useWindowState(enabled = true) {
+  return useQuery({
+    queryKey: qk.windowState(),
+    queryFn: windowGetState,
+    enabled,
+    staleTime: 60_000,
   });
 }

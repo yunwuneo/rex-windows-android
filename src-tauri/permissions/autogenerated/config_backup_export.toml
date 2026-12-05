@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-config-backup-export"
+description = "Enables the config_backup_export command without any pre-configured scope."
+commands.allow = ["config_backup_export"]
+
+[[permission]]
+identifier = "deny-config-backup-export"
+description = "Denies the config_backup_export command without any pre-configured scope."
+commands.deny = ["config_backup_export"]

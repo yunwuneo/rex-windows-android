@@ -1,3 +1,9 @@
+import {
+  phase4En,
+  phase4ZhHans,
+  type Phase4Dictionary,
+} from "@/i18n/phase4";
+
 export type Locale = "zh-Hans" | "en";
 
 /** Format template string with `{key}` placeholders. */
@@ -25,7 +31,7 @@ export function plural(
   return fmt(tpl, { count: formatted });
 }
 
-export interface Dictionary {
+export interface Dictionary extends Phase4Dictionary {
   appName: string;
   phaseBadge: string;
   nav: {
@@ -623,6 +629,7 @@ export interface Dictionary {
 
 export const dictionaries: Record<Locale, Dictionary> = {
   "zh-Hans": {
+    ...phase4ZhHans,
     appName: "Rex",
     phaseBadge: "Phase 1 · Drivemby",
     nav: {
@@ -1158,7 +1165,7 @@ export const dictionaries: Record<Locale, Dictionary> = {
     settings: {
       windowTitle: "Rex 设置",
       groups: {
-        general: "",
+        general: "通用",
         playbackExperience: "播放体验",
         appPreferences: "使用偏好",
         services: "服务",
@@ -1283,6 +1290,7 @@ export const dictionaries: Record<Locale, Dictionary> = {
     },
   },
   en: {
+    ...phase4En,
     appName: "Rex",
     phaseBadge: "Phase 1 · Drivemby",
     nav: {
@@ -1829,7 +1837,7 @@ export const dictionaries: Record<Locale, Dictionary> = {
     settings: {
       windowTitle: "Rex Settings",
       groups: {
-        general: "",
+        general: "General",
         playbackExperience: "Playback Experience",
         appPreferences: "App Preferences",
         services: "Services",

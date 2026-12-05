@@ -277,6 +277,39 @@ where
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
+pub struct PersonDetailWire {
+    #[serde(deserialize_with = "de_string_or_number")]
+    pub id: String,
+    pub name: String,
+    pub overview: Option<String>,
+    pub premiere_date: Option<String>,
+    pub production_locations: Vec<String>,
+    pub image_tags: HashMap<String, String>,
+    pub provider_ids: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct GenreWire {
+    #[serde(deserialize_with = "de_string_or_number")]
+    pub id: String,
+    pub name: String,
+    #[serde(deserialize_with = "de_opt_i64_loose")]
+    pub child_count: Option<i64>,
+    #[serde(deserialize_with = "de_opt_i64_loose")]
+    pub item_count: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct GenreListWire {
+    #[serde(deserialize_with = "deserialize_lossy_vec")]
+    pub items: Vec<GenreWire>,
+    pub total_record_count: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
 pub struct ItemListWire {
     #[serde(deserialize_with = "deserialize_lossy_vec")]
     pub items: Vec<ItemWire>,
@@ -513,6 +546,50 @@ pub struct PersonDto {
     pub name: String,
     pub role: Option<String>,
     pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonDetailDto {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub birth_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub birth_place: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_url: Option<String>,
+    pub provider_ids: HashMap<String, String>,
+    pub capability_supported: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpcomingListDto {
+    pub items: Vec<ItemDto>,
+    pub total_record_count: i64,
+    pub capability_supported: bool,
+    pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenreDto {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_count: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenreListDto {
+    pub items: Vec<GenreDto>,
+    pub total_record_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -652,11 +729,23 @@ impl ItemDto {
             people: w
                 .people
                 .into_iter()
-                .map(|p| PersonDto {
-                    id: p.id,
-                    name: p.name,
-                    role: p.role,
-                    kind: p.kind,
+                .map(|p| {
+                    let primary_url = match (
+                        p.id.as_deref().filter(|s| !s.is_empty()),
+                        p.primary_image_tag.as_deref().filter(|s| !s.is_empty()),
+                    ) {
+                        (Some(pid), Some(tag)) => {
+                            Some(build_rex_img_url(catalog_id, pid, "Primary", 0, Some(tag)))
+                        }
+                        _ => None,
+                    };
+                    PersonDto {
+                        id: p.id,
+                        name: p.name,
+                        role: p.role,
+                        kind: p.kind,
+                        primary_url,
+                    }
                 })
                 .collect(),
             chapters: w
@@ -752,6 +841,9 @@ pub struct ItemsQueryParams {
     pub group_items_into_collections: Option<bool>,
     pub genres: Option<Vec<String>>,
     pub studios: Option<Vec<String>>,
+    pub person_ids: Option<Vec<String>>,
+    pub years: Option<Vec<i32>>,
+    pub official_ratings: Option<Vec<String>>,
     pub start_item_id: Option<String>,
     pub start_index: Option<i64>,
     pub limit: Option<u32>,
@@ -826,6 +918,38 @@ impl ItemsQueryParams {
         if let Some(ref v) = self.studios {
             if !v.is_empty() {
                 pairs.push(("Studios".into(), v.join(",")));
+            }
+        }
+        if let Some(ref v) = self.person_ids {
+            if !v.is_empty() {
+                let capped: Vec<&str> = v
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .take(50)
+                    .collect();
+                if !capped.is_empty() {
+                    pairs.push(("PersonIds".into(), capped.join(",")));
+                }
+            }
+        }
+        if let Some(ref v) = self.years {
+            if !v.is_empty() {
+                let capped: Vec<String> = v.iter().take(50).map(|y| y.to_string()).collect();
+                pairs.push(("Years".into(), capped.join(",")));
+            }
+        }
+        if let Some(ref v) = self.official_ratings {
+            if !v.is_empty() {
+                let capped: Vec<&str> = v
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .take(50)
+                    .collect();
+                if !capped.is_empty() {
+                    pairs.push(("OfficialRatings".into(), capped.join(",")));
+                }
             }
         }
         if let Some(ref v) = self.start_item_id {

@@ -1,27 +1,42 @@
+import { OnboardingDialog } from "@/components/layout/OnboardingDialog";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Settings } from "lucide-react";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
-  ClockIcon,
+  CommandIcon,
   PlayFillIcon,
   SearchIcon,
+  SettingsIcon,
 } from "@/design-system/icons";
-import { EmptyFilmIllustration } from "@/design-system/illustrations";
+import {
+  ImportBoardDialog,
+  ManageBoardsDialog,
+} from "@/components/board/HomeConfigDialogs";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { DrivembyConnectDialog } from "@/components/library/DrivembyConnectDialog";
 import { SmbShareDialog } from "@/components/library/SmbShareDialog";
-import { Button, EmptyState, IconButton } from "@/components/ui/Primitives";
+import { CommandPalette } from "@/components/ui/CommandPalette";
+import { Button, IconButton } from "@/components/ui/Primitives";
 import { ToastContainer } from "@/components/ui/ToastContainer";
 import { usePrimaryCatalog } from "@/data/hooks";
 import { dictionaries } from "@/i18n";
 import { openSettingsWindow, playerOpenWindow } from "@/lib/tauri";
 import { CalendarPage } from "@/pages/main/CalendarPage";
+import { DiscoverPage } from "@/pages/main/DiscoverPage";
+import { DownloadPage } from "@/pages/main/DownloadPage";
 import { HistoryPage } from "@/pages/main/HistoryPage";
 import { HomePage } from "@/pages/main/HomePage";
 import { LibrariesPage } from "@/pages/main/LibrariesPage";
 import { LibraryBrowsePage } from "@/pages/main/LibraryBrowsePage";
 import { MediaDetailPage } from "@/pages/main/MediaDetailPage";
+import { ModuleBrowserPage } from "@/pages/main/ModuleBrowserPage";
+import { ModuleDetailPage } from "@/pages/main/ModuleDetailPage";
+import { MyPage } from "@/pages/main/MyPage";
+import { PersonDetailPage } from "@/pages/main/PersonDetailPage";
+import { RawFilesPage } from "@/pages/main/RawFilesPage";
+import { SearchPage } from "@/pages/main/SearchPage";
+import { SectionAllPage } from "@/pages/main/SectionAllPage";
+import { SubscriptionPage } from "@/pages/main/SubscriptionPage";
 import {
   FavoritesPage,
   WatchlistPage,
@@ -33,6 +48,10 @@ import type { CatalogView } from "@/types/phase1";
 
 export function MainWindow() {
   const locale = useAppStore((s) => s.locale);
+  const showOnboarding = useAppStore((s) => s.settingsMap["onboarding.completed"]?.value === false);
+  const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
+  const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
+  const toggleCommandPalette = useAppStore((s) => s.toggleCommandPalette);
   const t = dictionaries[locale];
 
   const frame = useNavStore((s) => s.currentFrame());
@@ -40,7 +59,6 @@ export function MainWindow() {
   const canForward = useNavStore((s) => s.canGoForward());
   const goBack = useNavStore((s) => s.goBack);
   const goForward = useNavStore((s) => s.goForward);
-  const push = useNavStore((s) => s.push);
   const navigateRoot = useNavStore((s) => s.navigateRoot);
 
   const { catalog } = usePrimaryCatalog();
@@ -52,6 +70,8 @@ export function MainWindow() {
     catalog?: CatalogView | null;
   }>({ open: false, mode: "connect" });
   const [smbModalOpen, setSmbModalOpen] = useState(false);
+  const [manageBoardsOpen, setManageBoardsOpen] = useState(false);
+  const [importBoardOpen, setImportBoardOpen] = useState(false);
 
   const getScrollTop = useCallback(
     () => mainScrollRef.current?.scrollTop ?? 0,
@@ -84,6 +104,15 @@ export function MainWindow() {
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
           target.isContentEditable);
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        const recording = target?.closest?.('[data-recording="true"]');
+        if (!recording) {
+          e.preventDefault();
+          toggleCommandPalette();
+          return;
+        }
+      }
 
       if (e.altKey && e.key === "ArrowLeft") {
         e.preventDefault();
@@ -129,7 +158,7 @@ export function MainWindow() {
       window.removeEventListener("mouseup", onMouseUp);
       window.removeEventListener("contextmenu", onContextMenu);
     };
-  }, [goBack, goForward, getScrollTop]);
+  }, [goBack, goForward, getScrollTop, toggleCommandPalette]);
 
   const route = frame.route;
   const isDetailRoute = route.name === "detail";
@@ -150,12 +179,26 @@ export function MainWindow() {
         return t.watch.watchlist.title;
       case "favorites":
         return t.watch.favorites.title;
+      case "subscription":
+        return t.watchExtra.subscription.title;
+      case "download":
+        return t.watchExtra.download.title;
       case "history":
         return t.watch.history.title;
       case "libraries":
         return t.library.title;
       case "my":
         return t.nav.my;
+      case "moduleBrowser":
+        return t.discover.browser.title;
+      case "moduleDetail":
+        return route.widgetId;
+      case "person":
+        return route.personName ?? route.nameLabel ?? route.personId;
+      case "rawFiles":
+        return route.sourceName;
+      case "sectionAll":
+        return route.title;
       case "libraryBrowse":
         return route.boxSetName ?? `${catalog?.name ?? "Drivemby"} · ${t.browse.kind[route.kind]}`;
       case "detail":
@@ -200,9 +243,11 @@ export function MainWindow() {
           <MediaDetailPage
             catalogId={route.catalogId}
             itemId={route.itemId}
+            rexscriptItem={route.rexscriptItem}
             initialSeasonId={route.seasonId}
             seedItem={route.seedItem}
             onBack={() => goBack(getScrollTop())}
+            getScrollTop={getScrollTop}
           />
         );
       case "watching":
@@ -234,100 +279,67 @@ export function MainWindow() {
           />
         );
       case "calendar":
-        return <CalendarPage />;
+        return <CalendarPage getScrollTop={getScrollTop} />;
+      case "subscription":
+        return <SubscriptionPage getScrollTop={getScrollTop} />;
+      case "download":
+        return <DownloadPage getScrollTop={getScrollTop} />;
       case "my":
-        return (
-          <div className="rex-page-pad mx-auto max-w-[820px] space-y-6 py-6">
-            <h1 className="text-[28px] font-bold text-fg">{t.nav.my}</h1>
-            <div className="rex-card flex flex-wrap items-center justify-between gap-4 p-5">
-              <div>
-                <div className="text-[16px] font-semibold text-fg">
-                  {catalog ? catalog.userName : t.status.notConnected}
-                </div>
-                <div className="mt-0.5 text-[13px] text-fg-muted">
-                  {catalog
-                    ? `${catalog.name} · ${catalog.latestServerUrl || catalog.serverUrl}`
-                    : t.home.onboarding.desc}
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                {catalog && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    leftIcon={<ClockIcon size={15} />}
-                    onClick={() =>
-                      push(
-                        { name: "history", catalogId: catalog.id },
-                        { scrollTop: getScrollTop() },
-                      )
-                    }
-                  >
-                    {t.watch.watching.history}
-                  </Button>
-                )}
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => navigateRoot("libraries")}
-                >
-                  {t.library.title}
-                </Button>
-              </div>
-            </div>
-          </div>
-        );
+        return <MyPage getScrollTop={getScrollTop} />;
+      case "discover":
+        return <DiscoverPage getScrollTop={getScrollTop} />;
       case "search":
-        if (catalog && catalog.authState === "ok") {
-          return (
-            <LibraryBrowsePage
-              catalogId={catalog.id}
-              initialKind="all"
-              getScrollTop={getScrollTop}
-            />
-          );
-        }
+        return <SearchPage getScrollTop={getScrollTop} />;
+      case "moduleBrowser":
+        return <ModuleBrowserPage getScrollTop={getScrollTop} />;
+      case "moduleDetail":
         return (
-          <div className="rex-page-pad py-12">
-            <EmptyState
-              illustration={<EmptyFilmIllustration />}
-              title={t.nav.search}
-              description={t.home.placeholderNotice}
-              actions={
-                <Button
-                  variant="primary"
-                  onClick={() => navigateRoot("libraries")}
-                >
-                  {t.library.title}
-                </Button>
-              }
-            />
-          </div>
+          <ModuleDetailPage
+            installId={route.installId}
+            widgetId={route.widgetId}
+            getScrollTop={getScrollTop}
+          />
         );
-      default:
+      case "person":
         return (
-          <div className="rex-page-pad py-12">
-            <EmptyState
-              illustration={<EmptyFilmIllustration />}
-              title={topbarTitle}
-              description={t.home.placeholderNotice}
-              actions={
-                <Button
-                  variant="secondary"
-                  onClick={() => navigateRoot("home")}
-                >
-                  {t.nav.home}
-                </Button>
-              }
-            />
-          </div>
+          <PersonDetailPage
+            personId={route.personId}
+            personName={route.personName ?? route.nameLabel}
+            catalogId={route.catalogId}
+            installId={route.installId}
+            roleHint={route.roleHint}
+            avatarUrl={route.avatarUrl}
+            getScrollTop={getScrollTop}
+          />
+        );
+      case "rawFiles":
+        return (
+          <RawFilesPage
+            rootKind={route.rootKind}
+            rootId={route.rootId}
+            sourceName={route.sourceName}
+            relSegments={route.relSegments}
+            getScrollTop={getScrollTop}
+          />
+        );
+      case "sectionAll":
+        return (
+          <SectionAllPage
+            title={route.title}
+            section={route.section}
+            getScrollTop={getScrollTop}
+          />
         );
     }
   };
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-page text-fg">
-      <Sidebar />
+      <Sidebar
+        getScrollTop={getScrollTop}
+        onManageBoards={() => setManageBoardsOpen(true)}
+        onImportBoard={() => setImportBoardOpen(true)}
+      />
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Regular 52px Topbar (hidden on detail route, which owns a transparent Hero topbar) */}
@@ -366,6 +378,18 @@ export function MainWindow() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                onClick={() => setCommandPaletteOpen(true)}
+                className="hidden h-8 cursor-pointer items-center gap-1.5 rounded-control border border-line bg-group px-2.5 text-[12px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg sm:flex"
+              >
+                <CommandIcon size={13} />
+                <span>{t.sidebar.goOpen}</span>
+                <kbd className="rounded bg-surface px-1 py-0.5 font-mono-code text-[12px] text-fg-subtle tabular-nums">
+                  {t.sidebar.goOpenShortcut}
+                </kbd>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => navigateRoot("search")}
                 className="hidden h-8 cursor-pointer items-center gap-2 rounded-control border border-line bg-group px-3 text-[12px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg md:flex"
               >
@@ -376,7 +400,7 @@ export function MainWindow() {
               <Button
                 variant="secondary"
                 size="sm"
-                leftIcon={<Settings size={14} />}
+                leftIcon={<SettingsIcon size={14} />}
                 onClick={() => void openSettingsWindow()}
               >
                 {t.toolbar.openSettings}
@@ -405,6 +429,8 @@ export function MainWindow() {
         </main>
       </div>
 
+      {showOnboarding && <OnboardingDialog />}
+
       {/* Global Dialogs & Toasts */}
       <DrivembyConnectDialog
         open={drivembyModal.open}
@@ -421,6 +447,28 @@ export function MainWindow() {
         open={smbModalOpen}
         mode="add"
         onClose={() => setSmbModalOpen(false)}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        getScrollTop={getScrollTop}
+        onManageBoards={() => setManageBoardsOpen(true)}
+        onImportBoard={() => setImportBoardOpen(true)}
+      />
+
+      <ManageBoardsDialog
+        open={manageBoardsOpen}
+        onClose={() => setManageBoardsOpen(false)}
+        onOpenImport={() => {
+          setManageBoardsOpen(false);
+          setImportBoardOpen(true);
+        }}
+      />
+
+      <ImportBoardDialog
+        open={importBoardOpen}
+        onClose={() => setImportBoardOpen(false)}
       />
 
       <ToastContainer />

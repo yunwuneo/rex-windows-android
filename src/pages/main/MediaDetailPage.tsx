@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { RexScriptMediaDetail } from "@/components/detail/RexScriptMediaDetail";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
+  BellFillIcon,
+  BellIcon,
   BookmarkFillIcon,
   BookmarkIcon,
   CheckCircleFillIcon,
@@ -16,6 +20,7 @@ import {
   MoreHorizontalIcon,
   PlayFillIcon,
   RefreshIcon,
+  RssIcon,
   SpinnerIcon,
   StarFillIcon,
 } from "@/design-system/icons";
@@ -26,8 +31,14 @@ import {
   getThemeAccentFallbackRgb,
   type AmbientPalette,
 } from "@/design-system/ambient";
+import { CastRail } from "@/components/detail/CastRail";
+import { RatingStrip } from "@/components/detail/RatingStrip";
+import { ReminderPopover } from "@/components/detail/ReminderPopover";
+import { TrailerRail, type TrailerItem } from "@/components/detail/TrailerRail";
 import { WatchlistTicket } from "@/components/detail/WatchlistTicket";
 import { SmbShareDialog } from "@/components/library/SmbShareDialog";
+import { PosterCard } from "@/components/media/PosterCard";
+import { Rail } from "@/components/media/Rail";
 import { RexImage } from "@/components/media/RexImage";
 import { Dialog } from "@/components/ui/Dialog";
 import { FloatingMenu, type MenuItemSpec } from "@/components/ui/Menu";
@@ -46,11 +57,15 @@ import {
   useDrivembyNextUp,
   useDrivembyPlaybackInfo,
   useDrivembySeasons,
+  useDrivembySimilar,
+  useEpisodeReminders,
   useSmbShares,
+  useSubscriptions,
   useToggleFavorite,
   useTogglePlayed,
   useToggleWatchlist,
 } from "@/data/hooks";
+import { qk } from "@/data/keys";
 import { dictionaries, fmt, plural } from "@/i18n";
 import { getLocalizedErrorMessage, parseAppError } from "@/lib/errors";
 import {
@@ -69,8 +84,15 @@ import {
   zeroTicks,
 } from "@/lib/format";
 import { resolveRexImageUrl } from "@/lib/rexImg";
-import { playbackStartItem } from "@/lib/tauri";
-import { useAppStore } from "@/stores/appStore";
+import {
+  playbackStartItem,
+  subscriptionDelete,
+  subscriptionUpsert,
+} from "@/lib/tauri";
+import { useAppStore, useReducedMotion } from "@/stores/appStore";
+import { useEnvironmentStore } from "@/stores/environmentStore";
+import { useNavStore } from "@/stores/navStore";
+import { useSearchStore } from "@/stores/searchStore";
 import { useToastStore } from "@/stores/toastStore";
 import type {
   ItemDto,
@@ -78,6 +100,7 @@ import type {
   SmbBindPrefill,
   TicksStr,
 } from "@/types/phase1";
+import type { HeroArtworkMode, RexScriptDetailItem } from "@/types/phase4";
 
 type PlayButtonState =
   | "idle"
@@ -94,24 +117,53 @@ function seasonPrefKey(catalogId: string, seriesId: string) {
   return `rex.detail.season.${catalogId}.${seriesId}`;
 }
 
-export function MediaDetailPage({
+interface MediaDetailNavigationProps {
+  itemId: string;
+  onBack: () => void;
+  initialSeasonId?: string;
+  seedItem?: ItemDto;
+  getScrollTop?: () => number;
+}
+
+export function MediaDetailPage(props: MediaDetailNavigationProps & {
+  catalogId?: string;
+  rexscriptItem?: RexScriptDetailItem;
+}) {
+  if (props.rexscriptItem) {
+    return (
+      <RexScriptMediaDetail
+        key={JSON.stringify([props.rexscriptItem.installId, props.itemId])}
+        source={props.rexscriptItem}
+        onBack={props.onBack}
+      />
+    );
+  }
+  if (!props.catalogId) return null;
+  return <DrivembyMediaDetail {...props} catalogId={props.catalogId} />;
+}
+
+function DrivembyMediaDetail({
   catalogId,
   itemId,
   initialSeasonId,
   seedItem,
   onBack,
-}: {
-  catalogId: string;
-  itemId: string;
-  initialSeasonId?: string;
-  seedItem?: ItemDto;
-  onBack: () => void;
-}) {
+  getScrollTop,
+}: MediaDetailNavigationProps & { catalogId: string }) {
   const locale = useAppStore((s) => s.locale);
   const theme = useAppStore((s) => s.theme);
+  const settingsMap = useAppStore((s) => s.settingsMap);
   const setActivePlayback = useAppStore((s) => s.setActivePlayback);
+  const reducedMotion = useReducedMotion();
+  const activeEnv = useEnvironmentStore((s) => s.getActiveEnvironment());
+  const push = useNavStore((s) => s.push);
+  const recordRecentOpened = useSearchStore((s) => s.recordRecentOpened);
+  const qc = useQueryClient();
   const t = dictionaries[locale];
   const pushToast = useToastStore((s) => s.push);
+
+  const heroArtworkMode = (settingsMap["interface.heroArtworkMode"]?.value ??
+    "auto") as HeroArtworkMode;
 
   const {
     data: item,
@@ -206,6 +258,50 @@ export function MediaDetailPage({
     Boolean(targetPlayItem?.id),
   );
   const { data: smbShares = [] } = useSmbShares();
+  const { data: similarData } = useDrivembySimilar(
+    catalogId,
+    itemId,
+    18,
+    Boolean(item),
+  );
+  const { data: subscriptions = [] } = useSubscriptions(activeEnv.id);
+  const { data: reminders = [] } = useEpisodeReminders();
+
+  const existingSubscription = useMemo(
+    () =>
+      subscriptions.find(
+        (s) =>
+          s.externalId === itemId &&
+          (!s.catalogId || s.catalogId === catalogId),
+      ) ?? null,
+    [subscriptions, itemId, catalogId],
+  );
+
+  const existingReminder = useMemo(
+    () =>
+      reminders.find(
+        (r) =>
+          r.status !== "dismissed" &&
+          ((existingSubscription && r.subscriptionId === existingSubscription.id) ||
+            (r.catalogId === catalogId &&
+              (r.itemId === itemId || r.seriesTitle === item?.name))),
+      ) ?? null,
+    [reminders, existingSubscription, catalogId, itemId, item?.name],
+  );
+
+  // Record recently opened item for Zero-Query Search view
+  useEffect(() => {
+    if (!item) return;
+    recordRecentOpened({
+      key: `media:${catalogId}:${item.id}`,
+      kind: "media",
+      title: item.name,
+      subtitle: item.productionYear ? String(item.productionYear) : undefined,
+      posterUrl: item.images.primaryUrl,
+      catalogId,
+      itemId: item.id,
+    });
+  }, [item?.id, item?.name, item?.productionYear, item?.images.primaryUrl, catalogId, recordRecentOpened]);
 
   const mediaSources: MediaSourceDto[] = useMemo(() => {
     if (playbackInfo?.mediaSources?.length) return playbackInfo.mediaSources;
@@ -240,7 +336,22 @@ export function MediaDetailPage({
     isFallback: true,
   }));
 
-  const heroImageRaw = item?.images.backdropUrl ?? item?.images.primaryUrl;
+  const heroImageRaw = useMemo(() => {
+    if (!item) return null;
+    if (heroArtworkMode === "textless_poster") {
+      return item.images.primaryUrl ?? item.images.backdropUrl;
+    }
+    if (heroArtworkMode === "backdrop") {
+      return item.images.backdropUrl ?? item.images.primaryUrl;
+    }
+    return item.images.backdropUrl ?? item.images.primaryUrl;
+  }, [item, heroArtworkMode]);
+  const isPosterHeroBlur = Boolean(
+    item &&
+      heroArtworkMode !== "textless_poster" &&
+      !item.images.backdropUrl &&
+      item.images.primaryUrl,
+  );
   const heroImageUrl = resolveRexImageUrl(heroImageRaw);
 
   useEffect(() => {
@@ -284,10 +395,27 @@ export function MediaDetailPage({
 
   // UI states
   const [overviewExpanded, setOverviewExpanded] = useState(false);
+  const [overviewOverflows, setOverviewOverflows] = useState(false);
+  const overviewRef = useRef<HTMLParagraphElement | null>(null);
   const [mediaInfoOpen, setMediaInfoOpen] = useState(false);
   const [playState, setPlayState] = useState<PlayButtonState>("idle");
   const [playErrorMsg, setPlayErrorMsg] = useState<string | null>(null);
   const [loadingEpisodeId, setLoadingEpisodeId] = useState<string | null>(null);
+  const [subBusy, setSubBusy] = useState(false);
+  const [reminderAnchor, setReminderAnchor] = useState<DOMRect | null>(null);
+
+  // Precise 2-line overview overflow detection via ResizeObserver (Spec §6.1)
+  useEffect(() => {
+    const el = overviewRef.current;
+    if (!el || overviewExpanded) return;
+    const measure = () => {
+      setOverviewOverflows(el.scrollHeight > el.clientHeight + 1);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [item?.overview, overviewExpanded]);
 
   const [shareMissingPrefill, setShareMissingPrefill] =
     useState<SmbBindPrefill | null>(null);
@@ -422,9 +550,6 @@ export function MediaDetailPage({
   const handleToggleWatchlistClick = () => {
     if (!item) return;
     const nextVal = !item.userData?.isWatchlisted;
-    const reducedMotion = window.matchMedia(
-      "(prefers-reduced-motion: reduce)",
-    ).matches;
 
     toggleWatchlist.mutate(
       { catalogId, itemId: item.id, watchlisted: nextVal },
@@ -470,6 +595,86 @@ export function MediaDetailPage({
         },
       },
     );
+  };
+
+  const handleToggleSubscription = async () => {
+    if (!item || subBusy) return;
+    setSubBusy(true);
+    try {
+      if (existingSubscription) {
+        const snapshot = existingSubscription;
+        await subscriptionDelete(snapshot.id);
+        await qc.invalidateQueries({
+          queryKey: qk.subscriptions(activeEnv.id),
+        });
+        pushToast({
+          message: t.detailExtra.unsubscribedToast,
+          tone: "info",
+          actionLabel: t.common.undo,
+          onAction: () => {
+            void subscriptionUpsert({
+              environmentId: snapshot.environmentId,
+              sourceKind: snapshot.sourceKind,
+              catalogId: snapshot.catalogId ?? undefined,
+              externalId: snapshot.externalId,
+              mediaType: snapshot.mediaType,
+              title: snapshot.title,
+              posterUrl: snapshot.posterUrl ?? undefined,
+              tmdbId: snapshot.tmdbId ?? undefined,
+              imdbId: snapshot.imdbId ?? undefined,
+              status: snapshot.status,
+              nextAirDate: snapshot.nextAirDate ?? undefined,
+              nextSeason: snapshot.nextSeason ?? undefined,
+              nextEpisode: snapshot.nextEpisode ?? undefined,
+              notifyEnabled: snapshot.notifyEnabled,
+            }).then(() =>
+              qc.invalidateQueries({
+                queryKey: qk.subscriptions(activeEnv.id),
+              }),
+            );
+          },
+        });
+      } else {
+        const created = await subscriptionUpsert({
+          environmentId: activeEnv.id,
+          sourceKind: "drivemby",
+          catalogId,
+          externalId: item.id,
+          mediaType: isSeries ? "tv" : "movie",
+          title: item.name,
+          posterUrl: item.images.primaryUrl ?? null,
+          tmdbId: item.providerIds?.Tmdb ?? item.providerIds?.tmdb ?? null,
+          imdbId: item.providerIds?.Imdb ?? item.providerIds?.imdb ?? null,
+          status: "watching",
+          nextAirDate: nextUpEpisode?.premiereDate ?? null,
+          nextSeason: nextUpEpisode?.parentIndexNumber ?? null,
+          nextEpisode: nextUpEpisode?.indexNumber ?? null,
+          notifyEnabled: true,
+        });
+        await qc.invalidateQueries({
+          queryKey: qk.subscriptions(activeEnv.id),
+        });
+        pushToast({
+          message: t.detailExtra.subscribedToast,
+          tone: "success",
+          actionLabel: t.common.undo,
+          onAction: () => {
+            void subscriptionDelete(created.id).then(() =>
+              qc.invalidateQueries({
+                queryKey: qk.subscriptions(activeEnv.id),
+              }),
+            );
+          },
+        });
+      }
+    } catch (err) {
+      pushToast({
+        message: getLocalizedErrorMessage(parseAppError(err), locale),
+        tone: "danger",
+      });
+    } finally {
+      setSubBusy(false);
+    }
   };
 
   const handleToggleFavoriteClick = () => {
@@ -656,7 +861,35 @@ export function MediaDetailPage({
 
   const playedEpCount = episodes.filter((e) => e.userData?.played).length;
 
-  const renderHeroTextBlock = () => (
+  // Derive trailers from providerIds if present (e.g. `trailerUrl` / `trailer_url`)
+  const derivedTrailers: TrailerItem[] = (() => {
+    const out: TrailerItem[] = [];
+    const rawUrl =
+      item.providerIds?.trailerUrl ??
+      item.providerIds?.trailer_url ??
+      item.providerIds?.Trailer;
+    if (rawUrl && /^https?:\/\//i.test(rawUrl.trim())) {
+      out.push({
+        id: `${item.id}-trailer-0`,
+        title: `${item.name} · ${t.detailExtra.trailer}`,
+        url: rawUrl.trim(),
+        thumbnailUrl: item.images.backdropUrl ?? item.images.primaryUrl,
+        kind: "trailer",
+      });
+    }
+    return out;
+  })();
+
+  const hasUnairedOrOngoing =
+    isSeries &&
+    (episodes.some((ep) => isUnaired(ep.premiereDate)) ||
+      Boolean(nextUpEpisode) ||
+      Boolean(existingSubscription) ||
+      Boolean(existingReminder));
+
+  const similarItems = similarData?.items ?? [];
+
+  const renderHeroTextBlock = (attachOverviewRef: boolean) => (
     <div
       className={`max-w-[720px] ${
         needsScrimPlate
@@ -678,7 +911,7 @@ export function MediaDetailPage({
           className="max-h-[80px] max-w-[min(420px,80%)] object-contain object-left @min-[660px]/main:max-h-[120px]"
         />
       ) : (
-        <h1 className="line-clamp-2 text-[32px] font-bold leading-[38px] tracking-[-0.01em] text-fg @min-[660px]/main:text-[40px] @min-[660px]/main:leading-[44px]">
+        <h1 className="line-clamp-2 text-[28px] font-bold leading-[34px] tracking-[-0.01em] text-fg @min-[660px]/main:text-[40px] @min-[660px]/main:leading-[44px]">
           {item.name}
         </h1>
       )}
@@ -694,21 +927,25 @@ export function MediaDetailPage({
         )}
       </div>
 
-      {/* Expandable Overview */}
+      {/* Multi-Source Rating Strip (§6.1) */}
+      <RatingStrip item={item} className="mt-2.5" />
+
+      {/* Expandable Overview (ResizeObserver overflow detection) */}
       {item.overview && (
         <div className="mt-3">
           <p
+            ref={attachOverviewRef ? overviewRef : undefined}
             className={`text-[14px] leading-[22px] text-fg-muted ${
               overviewExpanded ? "" : "line-clamp-2"
             }`}
           >
             {item.overview}
           </p>
-          {item.overview.length > 110 && (
+          {(overviewOverflows || overviewExpanded) && (
             <button
               type="button"
               onClick={() => setOverviewExpanded((v) => !v)}
-              className="mt-1 cursor-pointer text-[13px] font-medium text-accent hover:underline"
+              className="mt-1 cursor-pointer text-[12px] font-medium text-accent hover:underline"
             >
               {overviewExpanded
                 ? t.detail.overviewCollapse
@@ -764,13 +1001,13 @@ export function MediaDetailPage({
           className="relative w-full overflow-hidden"
           style={{ height: "clamp(300px, 43cqw, 520px)" }}
         >
-          {/* L1 Backdrop Image (blurred primary fallback when no backdrop) */}
+          {/* L1 Backdrop Image (respects interface.heroArtworkMode) */}
           {heroImageUrl ? (
             <img
               src={heroImageUrl}
               alt=""
               className={`h-full w-full object-cover object-[center_25%] ${
-                !item.images.backdropUrl ? "scale-110 blur-[24px] saturate-125" : ""
+                isPosterHeroBlur ? "scale-110 blur-[24px] saturate-125" : ""
               }`}
             />
           ) : (
@@ -808,7 +1045,7 @@ export function MediaDetailPage({
 
           {/* L5 Text content on wide layout (>= 660px) */}
           <div className="rex-page-pad absolute inset-x-0 bottom-0 hidden pb-6 @min-[660px]/main:block">
-            {renderHeroTextBlock()}
+            {renderHeroTextBlock(true)}
           </div>
         </div>
 
@@ -828,7 +1065,7 @@ export function MediaDetailPage({
 
       {/* Narrow layout (< 660px): Hero text below image */}
       <div className="rex-page-pad pt-3 @min-[660px]/main:hidden">
-        {renderHeroTextBlock()}
+        {renderHeroTextBlock(false)}
       </div>
 
       {/* Action Row & Source Section */}
@@ -957,6 +1194,43 @@ export function MediaDetailPage({
             )}
           </IconButton>
 
+          {/* Subscribe IconButton (Series / Trackable media) */}
+          {isSeries && (
+            <IconButton
+              label={
+                existingSubscription
+                  ? t.detailExtra.unsubscribe
+                  : t.detailExtra.subscribe
+              }
+              size="lg"
+              variant="surface"
+              active={Boolean(existingSubscription)}
+              disabled={subBusy}
+              onClick={() => void handleToggleSubscription()}
+            >
+              <RssIcon size={18} />
+            </IconButton>
+          )}
+
+          {/* Episode Reminder IconButton (Series with ongoing/upcoming episodes) */}
+          {hasUnairedOrOngoing && (
+            <IconButton
+              label={t.detailExtra.reminder}
+              size="lg"
+              variant="surface"
+              active={Boolean(existingReminder)}
+              onClick={(e) =>
+                setReminderAnchor(e.currentTarget.getBoundingClientRect())
+              }
+            >
+              {existingReminder ? (
+                <BellFillIcon size={18} />
+              ) : (
+                <BellIcon size={18} />
+              )}
+            </IconButton>
+          )}
+
           {playErrorMsg && (
             <span className="text-[12px] font-medium text-danger">
               {playErrorMsg}
@@ -994,7 +1268,7 @@ export function MediaDetailPage({
                   <div className="text-[14px] font-semibold text-fg">
                     {t.detail.shareMissing.title}
                   </div>
-                  <p className="mt-0.5 text-[13px] text-fg-muted">
+                  <p className="mt-0.5 text-[14px] text-fg-muted">
                     {fmt(t.detail.shareMissing.desc, {
                       share: `\\\\${effectiveShareMissing.host}\\${effectiveShareMissing.share}`,
                     })}
@@ -1429,6 +1703,64 @@ export function MediaDetailPage({
           </section>
         )}
       </div>
+
+      {/* Cast & Crew Rail (§6.1) */}
+      {item.people.length > 0 && (
+        <CastRail
+          people={item.people}
+          catalogId={catalogId}
+          getScrollTop={getScrollTop}
+        />
+      )}
+
+      {/* Trailers & Extras Rail (§6.1) */}
+      {derivedTrailers.length > 0 && (
+        <TrailerRail
+          trailers={derivedTrailers}
+          fallbackBackdropUrl={item.images.backdropUrl ?? item.images.primaryUrl}
+        />
+      )}
+
+      {/* Similar Titles Rail (§6.1 / P4-B9 graceful hide when empty) */}
+      {similarItems.length > 0 && (
+        <div data-testid="similar-titles-rail" className="mt-8">
+          <Rail title={t.detailExtra.similarTitles} arrowTopOffset={108}>
+            {similarItems.map((sim) => (
+              <PosterCard
+                key={sim.id}
+                item={sim}
+                width={142}
+                onOpen={(target) =>
+                  push(
+                    {
+                      name: "detail",
+                      catalogId: target.catalogId || catalogId,
+                      itemId: target.id,
+                      seedItem: target,
+                    },
+                    {
+                      scrollTop: getScrollTop?.() ?? 0,
+                      focusKey: `item:${target.id}`,
+                    },
+                  )
+                }
+              />
+            ))}
+          </Rail>
+        </div>
+      )}
+
+      {/* Episode Reminder Popover */}
+      <ReminderPopover
+        open={Boolean(reminderAnchor)}
+        onClose={() => setReminderAnchor(null)}
+        anchorRect={reminderAnchor}
+        item={item}
+        catalogId={catalogId}
+        existingSubscription={existingSubscription}
+        existingReminder={existingReminder}
+        nextEpisode={nextUpEpisode}
+      />
 
       {/* Menus & Popovers */}
       <FloatingMenu

@@ -86,6 +86,12 @@ pub struct ImportLocalScriptRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReorderModulesRequest {
+    pub ordered_install_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SetModuleEnabledRequest {
     pub install_id: String,
     pub enabled: bool,
@@ -245,6 +251,20 @@ pub async fn rexscript_list_modules(
 ) -> AppResult<Vec<InstalledModuleDto>> {
     require_window_label(&window, &["main", "settings"], "rexscript_list_modules")?;
     hub.list_modules().await
+}
+
+/// Settings-only: reorder installed modules (`sort_order`).
+#[tauri::command]
+pub async fn rexscript_reorder_modules(
+    app: AppHandle,
+    window: WebviewWindow,
+    hub: State<'_, ScriptEngineHub>,
+    ordered_install_ids: Vec<String>,
+) -> AppResult<Vec<InstalledModuleDto>> {
+    require_window_label(&window, &["settings"], "rexscript_reorder_modules")?;
+    let modules = hub.reorder_modules(ordered_install_ids).await?;
+    emit_modules_changed(&app, "reorder_modules", None, None);
+    Ok(modules)
 }
 
 /// Settings-only: list configured script sources.

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-playback-start-raw-file"
+description = "Enables the playback_start_raw_file command without any pre-configured scope."
+commands.allow = ["playback_start_raw_file"]
+
+[[permission]]
+identifier = "deny-playback-start-raw-file"
+description = "Denies the playback_start_raw_file command without any pre-configured scope."
+commands.deny = ["playback_start_raw_file"]

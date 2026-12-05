@@ -440,6 +440,7 @@ async fn https_downgrades_stop_before_sending_a_credentialed_redirect() {
             &BTreeMap::from([("X-Auth-Token".into(), "fixture".into())]),
             Duration::from_secs(3),
             1024,
+            false,
             CancellationToken::new(),
         )
         .await
@@ -3741,5 +3742,73 @@ async function loadResource() {
     assert!(flag_err.message.contains("data-descriptor flag"));
 
     hub.shutdown().await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn secure_download_rejects_anonymous_downgrade_after_https_redirect() {
+    let transport = MockTransport::new(|request| {
+        let location = match request.url.path() {
+            "/initial" => "https://cdn.example.com/next",
+            "/next" => "http://cdn.example.com/cleartext",
+            _ => panic!("Unexpected request to {}", request.url),
+        };
+        Ok(SingleHopResponse {
+            status: 302,
+            headers: vec![("location".into(), location.into())],
+            body: Vec::new(),
+        })
+    });
+    let net = RexNetService::with_transport(transport.clone());
+    let err = net
+        .fetch_controlled_bytes(
+            "https://a.example.com/initial",
+            &BTreeMap::new(),
+            Duration::from_secs(3),
+            1024,
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "rexscript.http.blockedTarget");
+    assert_eq!(transport.call_count(), 2);
+}
+
+#[tokio::test]
+async fn external_image_cache_rejects_nonraster_or_mismatched_responses_before_writing() {
+    let transport = MockTransport::new(|request| match request.url.path() {
+        "/wrong-type" => text_resp(200, "application/octet-stream", b"GIF89a"),
+        "/wrong-bytes" => text_resp(200, "image/png", b"<svg xmlns='https://example.com'/>"),
+        "/svg" => text_resp(200, "image/svg+xml", b"<svg/>"),
+        "/poster" => text_resp(200, "image/gif", b"GIF89a-fixture"),
+        _ => panic!("Unexpected request to {}", request.url),
+    });
+    let net = RexNetService::with_transport(transport.clone());
+    let temp = TempDir::new("external-raster");
+    let db = Db::open_in_dir(&temp.0).unwrap();
+    let images = crate::drivemby::media_client::ImageProxyService::new(db.clone());
+    for path in ["wrong-type", "wrong-bytes", "svg"] {
+        let error = images
+            .get_or_fetch_external(&net, &format!("https://media.example.com/{path}"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "drivemby.imageBlockedType");
+    }
+    assert!(std::fs::read_dir(db.data_dir().join("image-cache"))
+        .unwrap()
+        .next()
+        .is_none());
+
+    let url = "https://media.example.com/poster";
+    assert_eq!(
+        images.get_or_fetch_external(&net, url).await.unwrap().1,
+        "image/gif"
+    );
+    assert_eq!(
+        images.get_or_fetch_external(&net, url).await.unwrap().0,
+        b"GIF89a-fixture"
+    );
+    assert_eq!(transport.call_count(), 4);
     db.close().await;
 }

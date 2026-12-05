@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-service-config-upsert"
+description = "Enables the service_config_upsert command without any pre-configured scope."
+commands.allow = ["service_config_upsert"]
+
+[[permission]]
+identifier = "deny-service-config-upsert"
+description = "Denies the service_config_upsert command without any pre-configured scope."
+commands.deny = ["service_config_upsert"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-board-reorder"
+description = "Enables the board_reorder command without any pre-configured scope."
+commands.allow = ["board_reorder"]
+
+[[permission]]
+identifier = "deny-board-reorder"
+description = "Denies the board_reorder command without any pre-configured scope."
+commands.deny = ["board_reorder"]

@@ -1,3 +1,4 @@
+import { Select } from "@/components/ui/Select";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -428,13 +429,12 @@ export function DrivembyConnectDialog({
       <form className="space-y-4" onSubmit={(e) => void handleSubmit(e)}>
         {/* Server preset selector */}
         <div className="space-y-1.5">
-          <label className="text-[13px] font-medium text-fg">
+          <label className="text-[14px] font-medium text-fg">
             {t.drivemby.field.server}
           </label>
-          <select
-            value={serverMode === "primary" ? DEFAULT_PRIMARY_URL : "__custom__"}
-            onChange={(e) => {
-              const val = e.target.value;
+          <Select
+            value={serverMode === "primary" ? serverUrl : "__custom__"}
+            onChange={(val) => {
               if (val === "__custom__") {
                 setServerMode("custom");
               } else {
@@ -443,18 +443,17 @@ export function DrivembyConnectDialog({
                 setUrlError(null);
               }
             }}
-            className="h-9 w-full rounded-control border border-line bg-surface px-3 text-[14px] text-fg focus:border-accent focus:outline-none"
-          >
-            <option value={DEFAULT_PRIMARY_URL}>
-              {t.drivemby.field.serverPrimary} · drivemby.com/emby
-            </option>
-            {catalog?.backupUrls?.map((bUrl) => (
-              <option key={bUrl} value={bUrl}>
-                {t.drivemby.field.serverBackupGroup} · {bUrl}
-              </option>
-            ))}
-            <option value="__custom__">{t.drivemby.field.serverCustom}</option>
-          </select>
+            ariaLabel={t.drivemby.field.server}
+            className="w-full"
+            options={[
+              { value: DEFAULT_PRIMARY_URL, label: t.drivemby.field.serverPrimary + " \u00b7 drivemby.com/emby" },
+              ...(catalog?.backupUrls ?? []).map((url) => ({
+                value: url,
+                label: t.drivemby.field.serverBackupGroup + " \u00b7 " + url,
+              })),
+              { value: "__custom__", label: t.drivemby.field.serverCustom },
+            ]}
+          />
         </div>
 
         {serverMode === "custom" && (
@@ -466,7 +465,7 @@ export function DrivembyConnectDialog({
             }}
             placeholder={t.drivemby.field.serverCustomPlaceholder}
             error={urlError}
-            className="font-mono-code text-[13px]"
+            className="font-mono-code text-[14px]"
           />
         )}
 
@@ -556,7 +555,7 @@ export function DrivembyConnectDialog({
 
         {/* Progressive check panel */}
         {showCheckPanel && (
-          <div className="space-y-2 rounded-card border border-line bg-group/60 p-3.5 text-[13px]">
+          <div className="space-y-2 rounded-card border border-line bg-group/60 p-3.5 text-[14px]">
             <div className="flex items-start gap-2.5">
               <span className="mt-0.5 flex h-4 w-4 items-center justify-center">
                 {renderStepIcon(serverStep.status)}

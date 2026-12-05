@@ -59,6 +59,23 @@
     "allow-drivemby-delete-playback-history",
     "allow-drivemby-clear-playback-history",
     "allow-drivemby-get-playback-info",
-    "allow-rexscript-list-modules"
+    "allow-rexscript-list-modules",
+    "allow-window-get-state",
+    "allow-app-get-about-info",
+    "allow-settings-set-batch",
+    "allow-environment-list",
+    "allow-environment-create",
+    "allow-environment-update",
+    "allow-environment-delete",
+    "allow-environment-set-active",
+    "allow-environment-reorder",
+    "allow-environment-pick-custom-avatar",
+    "allow-board-list",
+    "allow-local-folder-list",
+    "allow-local-folder-pick-and-add",
+    "allow-local-folder-remove",
+    "allow-reminder-list",
+    "allow-reminder-upsert",
+    "allow-reminder-dismiss"
   ]
 }

@@ -5,13 +5,13 @@ pub mod rexscript;
 pub mod skip;
 pub mod sources;
 pub mod storage;
+pub mod workspace;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, WindowEvent};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::drivemby::media_client::validate_emby_path_segment;
 use crate::drivemby::sync::SyncOutboxWorker;
 use crate::drivemby::{parse_rex_img_uri, DrivembyImageProxy, DrivembyRegistry};
 use crate::error::{require_window_label, AppError, AppResult};
@@ -22,75 +22,90 @@ use crate::sources::proxy::LoopbackProxy;
 use crate::sources::smb::SmbSessionManager;
 use crate::storage::db::Db;
 use crate::storage::secrets::SecretStore;
+use crate::workspace::cache::CacheMaintenanceLock;
+use crate::workspace::environments::load_avatar_bytes_for_protocol;
+use crate::workspace::window::{apply_saved_window_state, WindowGeometryManager};
 
-static SETTINGS_CREATING: AtomicBool = AtomicBool::new(false);
-
-struct SettingsCreateGuard;
-
-impl Drop for SettingsCreateGuard {
-    fn drop(&mut self) {
-        SETTINGS_CREATING.store(false, Ordering::SeqCst);
-    }
+/// Parsed `rex-img://` custom protocol routes (§3.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RexImgRoute {
+    Avatar {
+        env_id: String,
+        version: Option<String>,
+    },
+    External {
+        url: String,
+    },
+    Catalog {
+        catalog_id: String,
+        item_id: String,
+        image_type: String,
+        index: u32,
+        tag: Option<String>,
+    },
 }
 
-/// Open or focus the dedicated singleton `settings` window (1000×720).
-/// Protected by an atomic creation guard to prevent duplicate creation on rapid clicks.
-#[tauri::command]
-async fn open_settings_window(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
-) -> AppResult<()> {
-    require_window_label(&window, &["main", "settings", "player"], "open_settings_window")?;
-    if let Some(window) = app.get_webview_window("settings") {
-        window
-            .show()
-            .map_err(|e| AppError::non_retryable("window.showFailed", e.to_string()))?;
-        window
-            .unminimize()
-            .map_err(|e| AppError::non_retryable("window.showFailed", e.to_string()))?;
-        window
-            .set_focus()
-            .map_err(|e| AppError::non_retryable("window.focusFailed", e.to_string()))?;
-        return Ok(());
+/// Parse `rex-img://` (and Windows WebView2's `http(s)://rex-img.localhost/...`) into typed routes.
+pub fn parse_rex_img_route(raw: &str) -> AppResult<RexImgRoute> {
+    let url = url::Url::parse(raw)
+        .map_err(|e| AppError::invalid_arg(format!("Invalid rex-img URI: {e}")))?;
+
+    let is_webview2_rewrite = matches!(url.scheme(), "http" | "https")
+        && url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("rex-img.localhost"));
+    if url.scheme() != "rex-img" && !is_webview2_rewrite {
+        return Err(AppError::invalid_arg("Expected rex-img:// scheme"));
     }
 
-    if SETTINGS_CREATING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Ok(());
+    let mut segs: Vec<String> = Vec::new();
+    if !is_webview2_rewrite {
+        if let Some(host) = url.host_str() {
+            if !host.eq_ignore_ascii_case("localhost") && !host.is_empty() {
+                segs.push(host.to_string());
+            }
+        }
     }
-    let _guard = SettingsCreateGuard;
-
-    // Re-check after acquiring the creation guard.
-    if let Some(window) = app.get_webview_window("settings") {
-        window
-            .show()
-            .map_err(|e| AppError::non_retryable("window.showFailed", e.to_string()))?;
-        window
-            .unminimize()
-            .map_err(|e| AppError::non_retryable("window.showFailed", e.to_string()))?;
-        window
-            .set_focus()
-            .map_err(|e| AppError::non_retryable("window.focusFailed", e.to_string()))?;
-        return Ok(());
+    if let Some(path_segs) = url.path_segments() {
+        for s in path_segs {
+            if !s.is_empty() {
+                segs.push(s.to_string());
+            }
+        }
     }
 
-    WebviewWindowBuilder::new(
-        &app,
-        "settings",
-        WebviewUrl::App("index.html?window=settings".into()),
-    )
-    .title("Rex Settings")
-    .inner_size(1000.0, 720.0)
-    .min_inner_size(760.0, 540.0)
-    .resizable(true)
-    .center()
-    .build()
-    .map_err(|e| AppError::non_retryable("window.createFailed", e.to_string()))?;
+    // Route 1: rex-img://localhost/avatar/{envId}?v={rev}
+    if segs.len() == 2 && segs[0] == "avatar" {
+        let env_id = segs[1].clone();
+        validate_emby_path_segment("environment_id", &env_id)?;
+        let version = url
+            .query_pairs()
+            .find(|(k, _)| k == "v")
+            .map(|(_, v)| v.into_owned())
+            .filter(|s| !s.is_empty());
+        return Ok(RexImgRoute::Avatar { env_id, version });
+    }
 
-    info!("Created settings window (1000x720)");
-    Ok(())
+    // Route 2: rex-img://localhost/ext?url={encodedHttpsUrl}
+    if segs.len() == 1 && segs[0] == "ext" {
+        let ext_url = url
+            .query_pairs()
+            .find(|(k, _)| k == "url")
+            .map(|(_, v)| v.into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AppError::invalid_arg("Missing 'url' query parameter for rex-img ext"))?;
+        return Ok(RexImgRoute::External { url: ext_url });
+    }
+
+    // Route 3: Existing Drivemby catalog image proxy
+    let (catalog_id, item_id, image_type, index, tag) = parse_rex_img_uri(raw)?;
+    Ok(RexImgRoute::Catalog {
+        catalog_id,
+        item_id,
+        image_type,
+        index,
+        tag,
+    })
 }
 
 /// Focus or restore the primary `main` window.
@@ -238,8 +253,8 @@ pub fn run() {
                     ));
                     return;
                 }
-                let parsed = match parse_rex_img_uri(&uri_str) {
-                    Ok(p) => p,
+                let route = match parse_rex_img_route(&uri_str) {
+                    Ok(r) => r,
                     Err(err) => {
                         responder.respond(build_error_img_response(
                             http::StatusCode::BAD_REQUEST,
@@ -249,69 +264,159 @@ pub fn run() {
                         return;
                     }
                 };
-                let (catalog_id, item_id, image_type, index, tag) = parsed;
 
-                let (Some(registry), Some(img_proxy)) = (
-                    app_handle.try_state::<DrivembyRegistry>(),
-                    app_handle.try_state::<DrivembyImageProxy>(),
-                ) else {
-                    responder.respond(build_error_img_response(
-                        http::StatusCode::SERVICE_UNAVAILABLE,
-                        "Image proxy unavailable",
-                        cors_ref,
-                    ));
-                    return;
-                };
-
-                let session = match registry.get_or_load_session(&catalog_id).await {
-                    Ok(Some(s)) => s,
-                    Ok(None) => {
-                        responder.respond(build_error_img_response(
-                            http::StatusCode::NOT_FOUND,
-                            "Catalog not found",
-                            cors_ref,
-                        ));
-                        return;
-                    }
-                    Err(err) => {
-                        responder.respond(build_error_img_response(
-                            http::StatusCode::BAD_GATEWAY,
-                            &err.message,
-                            cors_ref,
-                        ));
-                        return;
-                    }
-                };
-
-                match img_proxy
-                    .get_or_fetch(&session, &item_id, &image_type, index, tag.as_deref())
-                    .await
-                {
-                    Ok((bytes, content_type)) => {
-                        let cache_hdr = if tag.is_some() {
-                            "private, max-age=31536000, immutable"
-                        } else {
-                            "private, max-age=600"
+                match route {
+                    RexImgRoute::Avatar { env_id, version } => {
+                        let Some(db) = app_handle.try_state::<Db>() else {
+                            responder.respond(build_error_img_response(
+                                http::StatusCode::SERVICE_UNAVAILABLE,
+                                "Database unavailable",
+                                cors_ref,
+                            ));
+                            return;
                         };
-                        let safe_ct = sanitize_image_content_type(&content_type);
-                        let resp = apply_rex_img_cors_headers(
-                            http::Response::builder()
-                                .status(http::StatusCode::OK)
-                                .header("content-type", safe_ct)
-                                .header("cache-control", cache_hdr)
-                                .header("x-content-type-options", "nosniff"),
-                            cors_ref,
-                        )
-                        .body(bytes)
-                        .unwrap_or_else(|_| http::Response::new(Vec::new()));
-                        responder.respond(resp);
+                        match load_avatar_bytes_for_protocol(&db, &env_id).await {
+                            Ok((bytes, content_type)) => {
+                                let cache_hdr = if version.is_some() {
+                                    "private, max-age=31536000, immutable"
+                                } else {
+                                    "private, max-age=60"
+                                };
+                                let safe_ct = sanitize_image_content_type(content_type);
+                                let resp = apply_rex_img_cors_headers(
+                                    http::Response::builder()
+                                        .status(http::StatusCode::OK)
+                                        .header("content-type", safe_ct)
+                                        .header("cache-control", cache_hdr)
+                                        .header("x-content-type-options", "nosniff"),
+                                    cors_ref,
+                                )
+                                .body(bytes)
+                                .unwrap_or_else(|_| http::Response::new(Vec::new()));
+                                responder.respond(resp);
+                            }
+                            Err(err) => {
+                                responder.respond(build_error_img_response(
+                                    http::StatusCode::NOT_FOUND,
+                                    &err.message,
+                                    cors_ref,
+                                ));
+                            }
+                        }
                     }
-                    Err(err) => {
-                        responder.respond(build_error_img_response(
-                            http::StatusCode::NOT_FOUND,
-                            &err.message,
-                            cors_ref,
-                        ));
+                    RexImgRoute::External { url } => {
+                        let (Some(hub), Some(img_proxy)) = (
+                            app_handle.try_state::<ScriptEngineHub>(),
+                            app_handle.try_state::<DrivembyImageProxy>(),
+                        ) else {
+                            responder.respond(build_error_img_response(
+                                http::StatusCode::SERVICE_UNAVAILABLE,
+                                "External image proxy unavailable",
+                                cors_ref,
+                            ));
+                            return;
+                        };
+                        match img_proxy.get_or_fetch_external(hub.net(), &url).await {
+                            Ok((bytes, content_type)) => {
+                                let safe_ct = sanitize_image_content_type(&content_type);
+                                let resp = apply_rex_img_cors_headers(
+                                    http::Response::builder()
+                                        .status(http::StatusCode::OK)
+                                        .header("content-type", safe_ct)
+                                        .header("cache-control", "private, max-age=86400")
+                                        .header("x-content-type-options", "nosniff"),
+                                    cors_ref,
+                                )
+                                .body(bytes)
+                                .unwrap_or_else(|_| http::Response::new(Vec::new()));
+                                responder.respond(resp);
+                            }
+                            Err(err) => {
+                                let status = if err.code == "rexscript.http.blockedTarget"
+                                    || err.code == "drivemby.imageBlockedType"
+                                {
+                                    http::StatusCode::FORBIDDEN
+                                } else {
+                                    http::StatusCode::BAD_GATEWAY
+                                };
+                                responder.respond(build_error_img_response(
+                                    status,
+                                    &err.message,
+                                    cors_ref,
+                                ));
+                            }
+                        }
+                    }
+                    RexImgRoute::Catalog {
+                        catalog_id,
+                        item_id,
+                        image_type,
+                        index,
+                        tag,
+                    } => {
+                        let (Some(registry), Some(img_proxy)) = (
+                            app_handle.try_state::<DrivembyRegistry>(),
+                            app_handle.try_state::<DrivembyImageProxy>(),
+                        ) else {
+                            responder.respond(build_error_img_response(
+                                http::StatusCode::SERVICE_UNAVAILABLE,
+                                "Image proxy unavailable",
+                                cors_ref,
+                            ));
+                            return;
+                        };
+
+                        let session = match registry.get_or_load_session(&catalog_id).await {
+                            Ok(Some(s)) => s,
+                            Ok(None) => {
+                                responder.respond(build_error_img_response(
+                                    http::StatusCode::NOT_FOUND,
+                                    "Catalog not found",
+                                    cors_ref,
+                                ));
+                                return;
+                            }
+                            Err(err) => {
+                                responder.respond(build_error_img_response(
+                                    http::StatusCode::BAD_GATEWAY,
+                                    &err.message,
+                                    cors_ref,
+                                ));
+                                return;
+                            }
+                        };
+
+                        match img_proxy
+                            .get_or_fetch(&session, &item_id, &image_type, index, tag.as_deref())
+                            .await
+                        {
+                            Ok((bytes, content_type)) => {
+                                let cache_hdr = if tag.is_some() {
+                                    "private, max-age=31536000, immutable"
+                                } else {
+                                    "private, max-age=600"
+                                };
+                                let safe_ct = sanitize_image_content_type(&content_type);
+                                let resp = apply_rex_img_cors_headers(
+                                    http::Response::builder()
+                                        .status(http::StatusCode::OK)
+                                        .header("content-type", safe_ct)
+                                        .header("cache-control", cache_hdr)
+                                        .header("x-content-type-options", "nosniff"),
+                                    cors_ref,
+                                )
+                                .body(bytes)
+                                .unwrap_or_else(|_| http::Response::new(Vec::new()));
+                                responder.respond(resp);
+                            }
+                            Err(err) => {
+                                responder.respond(build_error_img_response(
+                                    http::StatusCode::NOT_FOUND,
+                                    &err.message,
+                                    cors_ref,
+                                ));
+                            }
+                        }
                     }
                 }
             });
@@ -384,6 +489,9 @@ pub fn run() {
                 }
             };
 
+            let cache_lock = CacheMaintenanceLock::new();
+            let window_geom = WindowGeometryManager::new(db.clone());
+
             app.manage(db.clone());
             app.manage(secrets.clone());
             app.manage(registry);
@@ -393,9 +501,14 @@ pub fn run() {
             app.manage(sync_worker);
             app.manage(coordinator);
             app.manage(rexscript_hub.clone());
+            app.manage(cache_lock);
+            app.manage(window_geom.clone());
 
-            // Finish orphan collection & RexScript recovery before commands can run.
+            // Finish bootstrap defaults, orphan collection & RexScript recovery before showing windows.
             tauri::async_runtime::block_on(async {
+                if let Err(err) = db.ensure_bootstrap_defaults().await {
+                    warn!(error = %err, "Startup bootstrap defaults warning");
+                }
                 if let Err(err) = rexscript_hub.startup_hydrate_and_recover().await {
                     warn!(error = %err, "RexScript startup recovery warning");
                 }
@@ -410,29 +523,41 @@ pub fn run() {
             });
 
             if let Some(main_win) = app.get_webview_window("main") {
+                tauri::async_runtime::block_on(apply_saved_window_state(&db, &main_win));
                 let app_handle = app.handle().clone();
                 let main_win_clone = main_win.clone();
-                main_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                let geom_for_main = window_geom;
+                main_win.on_window_event(move |event| match event {
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                        geom_for_main.record_window_geometry(&main_win_clone);
+                    }
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
+                        let g = geom_for_main.clone();
                         let state = app_handle.state::<PlayerState>();
                         if state.is_player_visible() {
                             info!("Main window close requested while player is visible; hiding main window");
+                            tauri::async_runtime::spawn(async move {
+                                g.flush_window("main").await;
+                            });
                             let _ = main_win_clone.hide();
                         } else {
                             let app_for_exit = app_handle.clone();
                             tauri::async_runtime::spawn(async move {
+                                g.flush_all().await;
                                 let state = app_for_exit.state::<PlayerState>();
                                 state.shutdown_and_exit(app_for_exit.clone()).await;
                             });
                         }
                     }
+                    _ => {}
                 });
+                let _ = main_win.show();
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            open_settings_window,
+            workspace::window::open_settings_window,
             focus_main_window,
             // Phase 0 compatible player_* commands
             player::player_attach,
@@ -511,6 +636,73 @@ pub fn run() {
             rexscript::rexscript_get_danmu_comments,
             rexscript::rexscript_list_subtitles,
             rexscript::rexscript_apply_subtitle,
+            // Phase 4 Window, About & Settings batch/reset
+            workspace::window::window_get_state,
+            workspace::window::window_save_settings_pane,
+            workspace::app_get_about_info,
+            storage::settings_set_batch,
+            storage::settings_reset_group,
+            // Phase 4 Sensitive service configs
+            workspace::service_config::service_config_list,
+            workspace::service_config::service_config_get,
+            workspace::service_config::service_config_upsert,
+            workspace::service_config::service_config_delete,
+            workspace::service_config::service_config_test,
+            // Phase 4 Viewing environments & Home boards
+            workspace::environments::environment_list,
+            workspace::environments::environment_create,
+            workspace::environments::environment_update,
+            workspace::environments::environment_delete,
+            workspace::environments::environment_set_active,
+            workspace::environments::environment_reorder,
+            workspace::environments::environment_pick_custom_avatar,
+            workspace::environments::environment_save_route,
+            workspace::boards::board_list,
+            workspace::boards::board_create,
+            workspace::boards::board_update,
+            workspace::boards::board_detach_subscription,
+            workspace::boards::board_delete,
+            workspace::boards::board_reorder,
+            workspace::boards::board_duplicate,
+            workspace::boards::board_export,
+            workspace::boards::board_import_json,
+            workspace::boards::board_subscribe_url,
+            workspace::boards::board_sync_subscribed,
+            // Phase 4 Search history, Subscriptions, Reminders, Downloads, Feedback, Backup
+            workspace::watch::search_history_list,
+            workspace::watch::search_history_add,
+            workspace::watch::search_history_delete,
+            workspace::watch::search_history_clear,
+            workspace::watch::subscription_list,
+            workspace::watch::subscription_upsert,
+            workspace::watch::subscription_delete,
+            workspace::watch::reminder_list,
+            workspace::watch::reminder_upsert,
+            workspace::watch::reminder_dismiss,
+            workspace::watch::download_list,
+            workspace::watch::download_delete,
+            workspace::watch::feedback_list,
+            workspace::watch::feedback_create,
+            workspace::watch::feedback_delete,
+            workspace::watch::config_backup_export,
+            workspace::watch::config_backup_import,
+            // Phase 4 Local folders & Raw files browser
+            sources::raw_files::local_folder_list,
+            sources::raw_files::local_folder_pick_and_add,
+            sources::raw_files::local_folder_remove,
+            sources::raw_files::raw_files_list,
+            sources::raw_files::playback_start_raw_file,
+            // Phase 4 Cache stats & clearing
+            workspace::cache::cache_get_stats,
+            workspace::cache::cache_clear_category,
+            // Phase 4 RexScript module reorder
+            rexscript::rexscript_reorder_modules,
+            // Phase 4 Drivemby incremental queries
+            drivemby::drivemby_get_similar,
+            drivemby::drivemby_get_person_detail,
+            drivemby::drivemby_get_person_items,
+            drivemby::drivemby_get_upcoming,
+            drivemby::drivemby_get_genres,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Rex for Windows");

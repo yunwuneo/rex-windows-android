@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-settings-set-batch"
+description = "Enables the settings_set_batch command without any pre-configured scope."
+commands.allow = ["settings_set_batch"]
+
+[[permission]]
+identifier = "deny-settings-set-batch"
+description = "Denies the settings_set_batch command without any pre-configured scope."
+commands.deny = ["settings_set_batch"]

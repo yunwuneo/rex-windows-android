@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-drivemby-get-upcoming"
+description = "Enables the drivemby_get_upcoming command without any pre-configured scope."
+commands.allow = ["drivemby_get_upcoming"]
+
+[[permission]]
+identifier = "deny-drivemby-get-upcoming"
+description = "Denies the drivemby_get_upcoming command without any pre-configured scope."
+commands.deny = ["drivemby_get_upcoming"]

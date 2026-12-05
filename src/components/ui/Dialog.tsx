@@ -8,7 +8,7 @@ export interface DialogProps {
   onClose: () => void;
   title: string;
   subtitle?: string;
-  width?: 420 | 440 | 480 | 600;
+  width?: 420 | 440 | 480 | 520 | 600 | 640;
   busy?: boolean;
   children: ReactNode;
   footer?: ReactNode;
@@ -32,6 +32,7 @@ export function Dialog({
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (document.querySelector('[role="listbox"]')) return;
         e.stopPropagation();
         if (!busy) onClose();
       } else if (e.key === "Tab" && panelRef.current) {

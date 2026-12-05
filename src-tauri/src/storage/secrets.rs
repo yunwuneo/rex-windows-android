@@ -39,6 +39,12 @@ pub enum SecretKind {
     Pan115Refresh,
     RexScriptParam,
     TmdbApiKey,
+    AiSubtitleApiKey,
+    ReverseProxyPassword,
+    TraktAccessToken,
+    TraktRefreshToken,
+    SelfHostedSecret,
+    ProLicenseSecret,
 }
 
 impl SecretKind {
@@ -51,6 +57,12 @@ impl SecretKind {
             Self::Pan115Refresh => "pan115-refresh",
             Self::RexScriptParam => "rexscript-param",
             Self::TmdbApiKey => "tmdb-api-key",
+            Self::AiSubtitleApiKey => "ai-subtitle-api-key",
+            Self::ReverseProxyPassword => "reverse-proxy-password",
+            Self::TraktAccessToken => "trakt-access-token",
+            Self::TraktRefreshToken => "trakt-refresh-token",
+            Self::SelfHostedSecret => "self-hosted-secret",
+            Self::ProLicenseSecret => "pro-license-secret",
         }
     }
 }

@@ -155,11 +155,12 @@ fn validate_plugin_redirect(
     current_url: &Url,
     location: &str,
     has_credentials: bool,
+    require_https: bool,
 ) -> AppResult<Url> {
     let joined = current_url.join(location).map_err(|_| {
         AppError::non_retryable("rexscript.http.blockedTarget", "Invalid redirect URL")
     })?;
-    let next_url = validate_egress_url(joined.as_str(), false)?;
+    let next_url = validate_egress_url(joined.as_str(), require_https)?;
     if current_url.scheme() == "https" && next_url.scheme() == "http" && has_credentials {
         return Err(credentialed_downgrade_error());
     }
@@ -1087,9 +1088,10 @@ impl RexNetService {
         extra_headers: &BTreeMap<String, String>,
         timeout: Duration,
         max_bytes: usize,
+        require_https: bool,
         cancel: CancellationToken,
     ) -> AppResult<ControlledDownload> {
-        let mut url = validate_egress_url(raw_url, false)?;
+        let mut url = validate_egress_url(raw_url, require_https)?;
         let filtered_headers = filter_plugin_headers(extra_headers);
         let deadline = Instant::now() + timeout;
         let mut headers = filtered_headers;
@@ -1131,6 +1133,7 @@ impl RexNetService {
                     &url,
                     loc,
                     headers.keys().any(|name| is_credential_header(name)),
+                    require_https,
                 )?;
                 if !same_origin(&url, &next_url) {
                     crossed_origin = true;
@@ -1215,6 +1218,7 @@ impl RexNetService {
                     &url,
                     loc,
                     headers.keys().any(|name| is_credential_header(name)),
+                    false,
                 )?;
                 if !same_origin(&url, &next_url) {
                     crossed_origin = true;
@@ -1780,7 +1784,7 @@ async fn execute_http_hops_standalone(
                     error: Some(format!("HTTP {}: redirect missing Location header", resp.status)),
                 });
             };
-            let next_url = validate_plugin_redirect(&current_url, loc, has_credentials)?;
+            let next_url = validate_plugin_redirect(&current_url, loc, has_credentials, false)?;
             downgraded_from_https = current_url.scheme() == "https" && next_url.scheme() == "http";
             if !same_origin(&current_url, &next_url) {
                 explicit_cookie = None;

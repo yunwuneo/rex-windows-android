@@ -839,6 +839,31 @@ impl ScriptEngineHub {
         Ok(rows.into_iter().map(|r| r.to_dto()).collect())
     }
 
+    /// Reorder installed modules by updating `sort_order` inside one transaction (Phase 4 §3.1).
+    pub async fn reorder_modules(&self, ordered_install_ids: Vec<String>) -> AppResult<Vec<InstalledModuleDto>> {
+        self.ensure_not_shutting_down()?;
+        if ordered_install_ids.len() > 500 {
+            return Err(AppError::invalid_arg("Too many module installIds"));
+        }
+        let now = now_unix_ms();
+        self.inner
+            .db
+            .write(move |tx| {
+                for (idx, iid) in ordered_install_ids.iter().enumerate() {
+                    tx.execute(
+                        "UPDATE installed_modules
+                         SET sort_order = ?1, rev = rev + 1, modified_at = ?2
+                         WHERE install_id = ?3",
+                        rusqlite::params![idx as i64, now, iid],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+                Ok(())
+            })
+            .await?;
+        self.list_modules().await
+    }
+
     /// Import a local `.js` script file (validated via staging + probe VM + atomic promotion).
     pub async fn import_local_file(&self, file_path: &Path) -> AppResult<InstalledModuleDto> {
         self.ensure_not_shutting_down()?;
@@ -918,6 +943,7 @@ impl ScriptEngineHub {
                 &BTreeMap::new(),
                 Duration::from_secs(20),
                 MAX_SCRIPT_SOURCE_BYTES,
+                false,
                 CancellationToken::new(),
             )
             .await?;
@@ -977,6 +1003,7 @@ impl ScriptEngineHub {
                 &BTreeMap::new(),
                 Duration::from_secs(20),
                 MAX_SOURCE_MANIFEST_BYTES,
+                false,
                 CancellationToken::new(),
             )
             .await?;
@@ -1052,6 +1079,7 @@ impl ScriptEngineHub {
                         &BTreeMap::new(),
                         Duration::from_secs(20),
                         MAX_SOURCE_MANIFEST_BYTES,
+                        false,
                         CancellationToken::new(),
                     )
                     .await;
@@ -1122,6 +1150,7 @@ impl ScriptEngineHub {
                 &BTreeMap::new(),
                 Duration::from_secs(20),
                 MAX_SCRIPT_SOURCE_BYTES,
+                false,
                 CancellationToken::new(),
             )
             .await?;
@@ -1227,6 +1256,7 @@ impl ScriptEngineHub {
                     &BTreeMap::new(),
                     Duration::from_secs(20),
                     MAX_SCRIPT_SOURCE_BYTES,
+                    false,
                     CancellationToken::new(),
                 )
                 .await;
@@ -1326,6 +1356,7 @@ impl ScriptEngineHub {
                 &BTreeMap::new(),
                 Duration::from_secs(20),
                 MAX_SCRIPT_SOURCE_BYTES,
+                false,
                 CancellationToken::new(),
             )
             .await?;
@@ -2190,16 +2221,21 @@ impl ScriptEngineHub {
             .await;
 
         if include_shared_cache {
-            self.inner
-                .db
-                .write(|tx| {
-                    tx.execute("DELETE FROM script_shared_cache", [])
-                        .map_err(map_sqlite_err)?;
-                    Ok(())
-                })
-                .await?;
+            self.clear_shared_cache_only().await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn clear_shared_cache_only(&self) -> AppResult<u64> {
+        self.inner.db.write(|tx| {
+            let bytes: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(length(CAST(value_json AS BLOB))), 0) FROM script_shared_cache",
+                [],
+                |row| row.get(0),
+            ).map_err(map_sqlite_err)?;
+            tx.execute("DELETE FROM script_shared_cache", []).map_err(map_sqlite_err)?;
+            Ok(bytes.max(0) as u64)
+        }).await
     }
 
     async fn get_cache_epoch(&self, scope: &str) -> i64 {

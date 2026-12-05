@@ -18,10 +18,11 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::drivemby::models::{
-    urls_same_origin, AuthResponseWire, HistoryEntryDto, ItemDto, ItemListDto, ItemListWire,
-    ItemWire, ItemsQueryParams, PlaybackHistoryDto, PlaybackHistoryResponseWire,
-    PlaybackInfoResponseWire, PublicServerInfo, ServerDomainsResponse, UserDataDto, UserDataWire,
-    PLAYER_UA,
+    build_rex_img_url, urls_same_origin, AuthResponseWire, GenreDto, GenreListDto, GenreListWire,
+    HistoryEntryDto, ItemDto, ItemListDto, ItemListWire, ItemWire, ItemsQueryParams,
+    PersonDetailDto, PersonDetailWire, PlaybackHistoryDto, PlaybackHistoryResponseWire,
+    PlaybackInfoResponseWire, PublicServerInfo, ServerDomainsResponse, UpcomingListDto,
+    UserDataDto, UserDataWire, PLAYER_UA,
 };
 use crate::error::{now_unix_ms, AppError, AppResult};
 use crate::storage::db::{map_sqlite_err, CatalogRow, Db};
@@ -187,6 +188,14 @@ fn build_anon_client(allow_http: bool) -> AppResult<Client> {
 /// 2) `anon_https_client`: token-free client for HTTPS-only CDN/image redirects (blocks loopback/link-local/HTTP downgrade).
 /// 3) `anon_http_client`: token-free client for catalogs with `allow_http=true` (blocks loopback/link-local).
 pub fn build_http_clients() -> AppResult<(Client, Client, Client)> {
+    let api_client = build_api_client(None)?;
+    let anon_https_client = build_anon_client(false)?;
+    let anon_http_client = build_anon_client(true)?;
+
+    Ok((api_client, anon_https_client, anon_http_client))
+}
+
+pub(super) fn build_api_client(proxy: Option<reqwest::Proxy>) -> AppResult<Client> {
     let same_origin_policy = Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error("too many redirects");
@@ -200,17 +209,16 @@ pub fn build_http_clients() -> AppResult<(Client, Client, Client)> {
         attempt.stop()
     });
 
-    let api_client = Client::builder()
+    let mut builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(DEFAULT_REQUEST_TIMEOUT)
-        .redirect(same_origin_policy)
+        .redirect(same_origin_policy);
+    if let Some(proxy) = proxy {
+        builder = builder.no_proxy().proxy(proxy);
+    }
+    builder
         .build()
-        .map_err(|e| AppError::internal(format!("Failed creating API HTTP client: {e}")))?;
-
-    let anon_https_client = build_anon_client(false)?;
-    let anon_http_client = build_anon_client(true)?;
-
-    Ok((api_client, anon_https_client, anon_http_client))
+        .map_err(|e| AppError::internal(format!("Failed creating API HTTP client: {e}")))
 }
 
 /// Normalize a user-provided server base URL and enforce HTTPS unless `allow_http` is checked.
@@ -1338,6 +1346,512 @@ impl DrivembySession {
         Ok(self.wire_list_to_dto(wire))
     }
 
+    // -----------------------------------------------------------------------
+    // Phase 4 Incremental Queries with `api_response_cache` & graceful degradation (§3.4)
+    // -----------------------------------------------------------------------
+
+    async fn read_api_cache<T: serde::de::DeserializeOwned>(
+        &self,
+        cache_key: &str,
+        allow_stale_ms: i64,
+    ) -> Option<(T, bool)> {
+        let now = now_unix_ms();
+        let key = cache_key.to_string();
+        let row: Option<(String, i64, i64)> = self
+            .db
+            .cache_read(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT payload_json, stored_at, expires_at FROM api_response_cache WHERE cache_key = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut rows = stmt.query([&key]).map_err(map_sqlite_err)?;
+                if let Some(r) = rows.next().map_err(map_sqlite_err)? {
+                    Ok(Some((
+                        r.get(0).map_err(map_sqlite_err)?,
+                        r.get(1).map_err(map_sqlite_err)?,
+                        r.get(2).map_err(map_sqlite_err)?,
+                    )))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+
+        let (payload_json, stored_at, expires_at) = row?;
+        let is_fresh = expires_at > now;
+        let within_grace = allow_stale_ms > 0 && now.saturating_sub(stored_at) <= allow_stale_ms;
+        if !is_fresh && !within_grace {
+            return None;
+        }
+        let parsed = serde_json::from_str::<T>(&payload_json).ok()?;
+        Some((parsed, is_fresh))
+    }
+
+    async fn write_api_cache<T: serde::Serialize>(
+        &self,
+        cache_key: &str,
+        endpoint_kind: &str,
+        value: &T,
+        ttl_ms: i64,
+    ) {
+        let Ok(payload_json) = serde_json::to_string(value) else {
+            return;
+        };
+        let now = now_unix_ms();
+        let expires_at = now.saturating_add(ttl_ms);
+        let key = cache_key.to_string();
+        let cid = self.catalog_id.clone();
+        let kind = endpoint_kind.to_string();
+        let _ = self
+            .db
+            .cache_write(move |tx| {
+                tx.execute(
+                    "INSERT INTO api_response_cache (cache_key, catalog_id, endpoint_kind, payload_json, stored_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(cache_key) DO UPDATE SET
+                         payload_json = excluded.payload_json,
+                         stored_at = excluded.stored_at,
+                         expires_at = excluded.expires_at",
+                    rusqlite::params![key, cid, kind, payload_json, now, expires_at],
+                )
+                .map_err(map_sqlite_err)?;
+                Ok(())
+            })
+            .await;
+    }
+
+    pub async fn get_similar(&self, item_id: &str, limit: Option<u32>) -> AppResult<ItemListDto> {
+        const TTL_MS: i64 = 30 * 60 * 1000;
+        const STALE_GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("item_id", item_id)?;
+        let clamped_limit = limit.unwrap_or(20).clamp(1, 50);
+        let cache_key = format!("similar:{}:{}:{}", self.catalog_id, item_id, clamped_limit);
+
+        if let Some((cached, true)) = self.read_api_cache::<ItemListDto>(&cache_key, 0).await {
+            return Ok(cached);
+        }
+
+        let query = vec![
+            ("UserId".into(), uid),
+            ("Limit".into(), clamped_limit.to_string()),
+            (
+                "Fields".into(),
+                "Overview,ProductionYear,Genres,MediaSources,UserData".into(),
+            ),
+        ];
+        match self
+            .send_authed(
+                Method::GET,
+                &format!("/Items/{item_id}/Similar"),
+                &query,
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_server_error() {
+                    if let Some((cached, _)) = self
+                        .read_api_cache::<ItemListDto>(&cache_key, STALE_GRACE_MS)
+                        .await
+                    {
+                        return Ok(cached);
+                    }
+                }
+                if matches!(
+                    status,
+                    StatusCode::NOT_FOUND
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::NOT_IMPLEMENTED
+                ) {
+                    return Ok(ItemListDto {
+                        items: Vec::new(),
+                        total_record_count: 0,
+                    });
+                }
+                let wire: ItemListWire = Self::parse_json_response(resp, "Similar").await?;
+                let dto = self.wire_list_to_dto(wire);
+                self.write_api_cache(&cache_key, "similar", &dto, TTL_MS)
+                    .await;
+                Ok(dto)
+            }
+            Err(_) => {
+                if let Some((stale, _)) = self
+                    .read_api_cache::<ItemListDto>(&cache_key, STALE_GRACE_MS)
+                    .await
+                {
+                    return Ok(stale);
+                }
+                Ok(ItemListDto {
+                    items: Vec::new(),
+                    total_record_count: 0,
+                })
+            }
+        }
+    }
+
+    pub async fn get_person_detail(&self, person_id: &str) -> AppResult<PersonDetailDto> {
+        const TTL_MS: i64 = 6 * 60 * 60 * 1000;
+        const STALE_GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("person_id", person_id)?;
+        let cache_key = format!("person_detail:{}:{}", self.catalog_id, person_id);
+
+        if let Some((cached, true)) = self.read_api_cache::<PersonDetailDto>(&cache_key, 0).await {
+            return Ok(cached);
+        }
+
+        let unsupported_placeholder = || PersonDetailDto {
+            id: person_id.to_string(),
+            name: String::new(),
+            overview: None,
+            birth_date: None,
+            birth_place: None,
+            primary_url: None,
+            provider_ids: std::collections::HashMap::new(),
+            capability_supported: false,
+        };
+
+        match self
+            .send_authed(
+                Method::GET,
+                &format!("/Users/{uid}/Items/{person_id}"),
+                &[],
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_server_error() {
+                    if let Some((cached, _)) = self
+                        .read_api_cache::<PersonDetailDto>(&cache_key, STALE_GRACE_MS)
+                        .await
+                    {
+                        return Ok(cached);
+                    }
+                }
+                if matches!(
+                    status,
+                    StatusCode::BAD_REQUEST
+                        | StatusCode::NOT_FOUND
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::NOT_IMPLEMENTED
+                ) {
+                    return Ok(unsupported_placeholder());
+                }
+                let wire: PersonDetailWire =
+                    Self::parse_json_response(resp, "Person detail").await?;
+                let primary_url = wire
+                    .image_tags
+                    .get("Primary")
+                    .filter(|t| !t.is_empty())
+                    .map(|tag| {
+                        build_rex_img_url(&self.catalog_id, &wire.id, "Primary", 0, Some(tag))
+                    });
+                let dto = PersonDetailDto {
+                    id: if wire.id.is_empty() {
+                        person_id.to_string()
+                    } else {
+                        wire.id
+                    },
+                    name: wire.name,
+                    overview: wire.overview,
+                    birth_date: wire.premiere_date,
+                    birth_place: wire.production_locations.into_iter().next(),
+                    primary_url,
+                    provider_ids: wire.provider_ids,
+                    capability_supported: true,
+                };
+                self.write_api_cache(&cache_key, "person_detail", &dto, TTL_MS)
+                    .await;
+                Ok(dto)
+            }
+            Err(_) => {
+                if let Some((stale, _)) = self
+                    .read_api_cache::<PersonDetailDto>(&cache_key, STALE_GRACE_MS)
+                    .await
+                {
+                    return Ok(stale);
+                }
+                Ok(unsupported_placeholder())
+            }
+        }
+    }
+
+    pub async fn get_person_items(
+        &self,
+        person_id: &str,
+        params: &ItemsQueryParams,
+    ) -> AppResult<ItemListDto> {
+        const TTL_MS: i64 = 15 * 60 * 1000;
+        const STALE_GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+        let uid = self.require_user_id()?;
+        validate_emby_path_segment("person_id", person_id)?;
+
+        let mut merged = params.clone();
+        merged.recursive = Some(merged.recursive.unwrap_or(true));
+        if merged.include_item_types.is_none() {
+            merged.include_item_types = Some(vec!["Movie".into(), "Series".into()]);
+        }
+        merged.person_ids = Some(vec![person_id.to_string()]);
+        let mut query = merged.to_query_pairs();
+        query.push((
+            "Fields".into(),
+            "Overview,ProductionYear,Genres,MediaSources,UserData".into(),
+        ));
+
+        let encoded_query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&query)
+            .finish();
+        let cache_key = format!(
+            "person_items:{}:{:x}",
+            self.catalog_id,
+            Sha256::digest(encoded_query.as_bytes())
+        );
+        if let Some((cached, true)) = self.read_api_cache::<ItemListDto>(&cache_key, 0).await {
+            return Ok(cached);
+        }
+
+        match self
+            .send_authed(
+                Method::GET,
+                &format!("/Users/{uid}/Items"),
+                &query,
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_server_error() {
+                    if let Some((cached, _)) = self
+                        .read_api_cache::<ItemListDto>(&cache_key, STALE_GRACE_MS)
+                        .await
+                    {
+                        return Ok(cached);
+                    }
+                }
+                if matches!(
+                    status,
+                    StatusCode::NOT_FOUND
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::NOT_IMPLEMENTED
+                ) {
+                    return Ok(ItemListDto {
+                        items: Vec::new(),
+                        total_record_count: 0,
+                    });
+                }
+                let wire: ItemListWire = Self::parse_json_response(resp, "Person items").await?;
+                let dto = self.wire_list_to_dto(wire);
+                self.write_api_cache(&cache_key, "person_items", &dto, TTL_MS)
+                    .await;
+                Ok(dto)
+            }
+            Err(_) => {
+                if let Some((stale, _)) = self
+                    .read_api_cache::<ItemListDto>(&cache_key, STALE_GRACE_MS)
+                    .await
+                {
+                    return Ok(stale);
+                }
+                Ok(ItemListDto {
+                    items: Vec::new(),
+                    total_record_count: 0,
+                })
+            }
+        }
+    }
+
+    pub async fn get_upcoming(
+        &self,
+        start_index: Option<i64>,
+        limit: Option<u32>,
+    ) -> AppResult<UpcomingListDto> {
+        const TTL_MS: i64 = 30 * 60 * 1000;
+        const STALE_GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+        let uid = self.require_user_id()?;
+        let start = start_index.unwrap_or(0).max(0);
+        let lim = limit.unwrap_or(50).clamp(1, 200);
+        let cache_key = format!("upcoming:{}:{}:{}", self.catalog_id, start, lim);
+
+        if let Some((mut cached, true)) =
+            self.read_api_cache::<UpcomingListDto>(&cache_key, 0).await
+        {
+            cached.from_cache = true;
+            return Ok(cached);
+        }
+
+        let query = vec![
+            ("UserId".into(), uid),
+            ("StartIndex".into(), start.to_string()),
+            ("Limit".into(), lim.to_string()),
+            ("Fields".into(), "Overview,PremiereDate,UserData".into()),
+        ];
+
+        match self
+            .send_authed(Method::GET, "/Shows/Upcoming", &query, None, None)
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_server_error() {
+                    if let Some((mut cached, _)) = self
+                        .read_api_cache::<UpcomingListDto>(&cache_key, STALE_GRACE_MS)
+                        .await
+                    {
+                        cached.from_cache = true;
+                        return Ok(cached);
+                    }
+                }
+                if matches!(
+                    status,
+                    StatusCode::NOT_FOUND
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::NOT_IMPLEMENTED
+                ) {
+                    return Ok(UpcomingListDto {
+                        items: Vec::new(),
+                        total_record_count: 0,
+                        capability_supported: false,
+                        from_cache: false,
+                    });
+                }
+                let wire: ItemListWire = Self::parse_json_response(resp, "Shows/Upcoming").await?;
+                let list = self.wire_list_to_dto(wire);
+                let dto = UpcomingListDto {
+                    items: list.items,
+                    total_record_count: list.total_record_count,
+                    capability_supported: true,
+                    from_cache: false,
+                };
+                self.write_api_cache(&cache_key, "upcoming", &dto, TTL_MS)
+                    .await;
+                Ok(dto)
+            }
+            Err(_) => {
+                if let Some((mut stale, _)) = self
+                    .read_api_cache::<UpcomingListDto>(&cache_key, STALE_GRACE_MS)
+                    .await
+                {
+                    stale.from_cache = true;
+                    return Ok(stale);
+                }
+                Ok(UpcomingListDto {
+                    items: Vec::new(),
+                    total_record_count: 0,
+                    capability_supported: false,
+                    from_cache: false,
+                })
+            }
+        }
+    }
+
+    pub async fn get_genres(
+        &self,
+        parent_id: Option<&str>,
+        start_index: Option<i64>,
+        limit: Option<u32>,
+    ) -> AppResult<GenreListDto> {
+        const TTL_MS: i64 = 60 * 60 * 1000;
+        const STALE_GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+        let uid = self.require_user_id()?;
+        let start = start_index.unwrap_or(0).max(0);
+        let lim = limit.unwrap_or(100).clamp(1, 200);
+        let parent_clean = parent_id.filter(|s| !s.is_empty());
+        let cache_key = format!(
+            "genres:{}:{}:{}:{}",
+            self.catalog_id,
+            parent_clean.unwrap_or("*"),
+            start,
+            lim
+        );
+
+        if let Some((cached, true)) = self.read_api_cache::<GenreListDto>(&cache_key, 0).await {
+            return Ok(cached);
+        }
+
+        let mut query = vec![
+            ("UserId".into(), uid),
+            ("StartIndex".into(), start.to_string()),
+            ("Limit".into(), lim.to_string()),
+        ];
+        if let Some(pid) = parent_clean {
+            query.push(("ParentId".into(), pid.to_string()));
+        }
+
+        match self
+            .send_authed(Method::GET, "/Genres", &query, None, None)
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_server_error() {
+                    if let Some((cached, _)) = self
+                        .read_api_cache::<GenreListDto>(&cache_key, STALE_GRACE_MS)
+                        .await
+                    {
+                        return Ok(cached);
+                    }
+                }
+                if matches!(
+                    status,
+                    StatusCode::NOT_FOUND
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::NOT_IMPLEMENTED
+                ) {
+                    return Ok(GenreListDto {
+                        items: Vec::new(),
+                        total_record_count: 0,
+                    });
+                }
+                let wire: GenreListWire = Self::parse_json_response(resp, "Genres").await?;
+                let total = wire.total_record_count.unwrap_or(wire.items.len() as i64);
+                let items = wire
+                    .items
+                    .into_iter()
+                    .map(|g| GenreDto {
+                        id: g.id,
+                        name: g.name,
+                        item_count: g.item_count.or(g.child_count),
+                    })
+                    .collect();
+                let dto = GenreListDto {
+                    items,
+                    total_record_count: total,
+                };
+                self.write_api_cache(&cache_key, "genres", &dto, TTL_MS)
+                    .await;
+                Ok(dto)
+            }
+            Err(_) => {
+                if let Some((stale, _)) = self
+                    .read_api_cache::<GenreListDto>(&cache_key, STALE_GRACE_MS)
+                    .await
+                {
+                    return Ok(stale);
+                }
+                Ok(GenreListDto {
+                    items: Vec::new(),
+                    total_record_count: 0,
+                })
+            }
+        }
+    }
+
     pub async fn get_playback_history(
         &self,
         cursor: Option<&str>,
@@ -1668,6 +2182,46 @@ impl DrivembySession {
     }
 }
 
+fn is_avif_magic(bytes: &[u8]) -> bool {
+    let Some(header) = bytes.first_chunk::<8>() else {
+        return false;
+    };
+    let box_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    if &header[4..] != b"ftyp" || !(16..=bytes.len()).contains(&box_size) {
+        return false;
+    }
+    matches!(&bytes[8..12], b"avif" | b"avis")
+        || bytes[16..box_size]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|brand| matches!(brand, b"avif" | b"avis"))
+}
+
+fn validate_external_image(raw_type: &str, bytes: &[u8]) -> AppResult<String> {
+    let content_type = crate::sanitize_image_content_type(raw_type);
+    let declared_type = raw_type.split(';').next().unwrap_or_default().trim();
+    let matches_magic = match content_type.as_str() {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/avif" => is_avif_magic(bytes),
+        _ => false,
+    };
+    if bytes.len() <= MAX_IMAGE_BYTES
+        && declared_type.eq_ignore_ascii_case(&content_type)
+        && !raw_type.chars().any(char::is_control)
+        && matches_magic
+    {
+        return Ok(content_type);
+    }
+    Err(AppError::non_retryable(
+        "drivemby.imageBlockedType",
+        "External image has an unsupported or mismatched raster format",
+    ))
+}
+
 /// Disk + `cache.db` backed image proxy service for `rex-img://` custom protocol (B8).
 #[derive(Clone)]
 pub struct ImageProxyService {
@@ -1818,6 +2372,138 @@ impl ImageProxyService {
                             now,
                             expires_at,
                         ],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    Ok(())
+                })
+                .await;
+        }
+
+        Ok((bytes, content_type))
+    }
+
+    /// Fetch an external HTTPS image via `RexNetService` DNS-pinned SSRF guard and cache under `catalog_id = "__ext__"` (§3.6).
+    /// Rejects non-HTTPS, private/loopback hosts, > 16 MiB payloads, and SVG content types.
+    pub async fn get_or_fetch_external(
+        &self,
+        net: &crate::rexscript::net::RexNetService,
+        raw_url: &str,
+    ) -> AppResult<(Vec<u8>, String)> {
+        let validated = crate::rexscript::net::validate_egress_url(raw_url, true)?;
+        let norm_url = validated.to_string();
+        let key = Self::compute_cache_key("__ext__", &norm_url, "External", 0, None);
+        let now = now_unix_ms();
+
+        // 1. Check cache.db index.
+        let cached: Option<(String, String, Option<i64>)> = self
+            .db
+            .cache_read({
+                let k = key.clone();
+                move |conn| {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT file_path, content_type, expires_at FROM image_cache WHERE cache_key = ?1",
+                        )
+                        .map_err(map_sqlite_err)?;
+                    let mut rows = stmt.query([&k]).map_err(map_sqlite_err)?;
+                    if let Some(r) = rows.next().map_err(map_sqlite_err)? {
+                        Ok(Some((
+                            r.get(0).map_err(map_sqlite_err)?,
+                            r.get(1).map_err(map_sqlite_err)?,
+                            r.get(2).map_err(map_sqlite_err)?,
+                        )))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            })
+            .await?;
+
+        if let Some((rel_path, content_type, expires_at)) = cached {
+            let not_expired = expires_at.is_none_or(|exp| exp > now);
+            let full_path = self.cache_dir.join(&rel_path);
+            if not_expired
+                && full_path
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_IMAGE_BYTES as u64)
+            {
+                if let Ok(bytes) = tokio::fs::read(&full_path).await {
+                    if let Ok(content_type) = validate_external_image(&content_type, &bytes) {
+                        let k = key.clone();
+                        let _ = self
+                            .db
+                            .cache_write(move |tx| {
+                                tx.execute(
+                                "UPDATE image_cache SET last_accessed_at = ?1 WHERE cache_key = ?2",
+                                rusqlite::params![now, k],
+                            )
+                            .map_err(map_sqlite_err)?;
+                                Ok(())
+                            })
+                            .await;
+                        return Ok((bytes, content_type));
+                    }
+                }
+            }
+        }
+
+        // 2. Fetch via DNS-pinned `RexNetService` with no cookies/Emby headers, max 16 MiB.
+        let dl = net
+            .fetch_controlled_bytes(
+                &norm_url,
+                &std::collections::BTreeMap::new(),
+                Duration::from_secs(15),
+                MAX_IMAGE_BYTES,
+                true,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await?;
+        if !(200..300).contains(&dl.status) {
+            return Err(AppError::new(
+                "drivemby.imageHttpError",
+                format!("External image fetch returned HTTP {}", dl.status),
+                dl.status >= 500,
+                Some(serde_json::json!({ "status": dl.status })),
+            ));
+        }
+
+        let raw_ct = dl
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_default();
+        let content_type = validate_external_image(raw_ct, &dl.body)?;
+        let bytes = dl.body;
+
+        // 3. Persist to `image-cache/` + `cache.db::image_cache` (`catalog_id = "__ext__"`).
+        let sub_dir = &key[..2];
+        let rel_path = format!("{sub_dir}/{key}");
+        let full_dir = self.cache_dir.join(sub_dir);
+        let full_path = self.cache_dir.join(&rel_path);
+        let _ = tokio::fs::create_dir_all(&full_dir).await;
+        if tokio::fs::write(&full_path, &bytes).await.is_ok() {
+            const EXT_IMAGE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+            let expires_at = Some(now.saturating_add(EXT_IMAGE_TTL_MS));
+            let ct = content_type.clone();
+            let size = bytes.len() as i64;
+            let key_item = key.clone();
+            let _ = self
+                .db
+                .cache_write(move |tx| {
+                    tx.execute(
+                        "INSERT INTO image_cache (
+                            cache_key, catalog_id, item_id, image_type, image_index, tag,
+                            content_type, file_path, size_bytes, fetched_at, expires_at, last_accessed_at
+                         ) VALUES (?1, '__ext__', ?2, 'External', 0, NULL, ?3, ?4, ?5, ?6, ?7, ?6)
+                         ON CONFLICT(cache_key) DO UPDATE SET
+                            content_type = excluded.content_type,
+                            file_path = excluded.file_path,
+                            size_bytes = excluded.size_bytes,
+                            fetched_at = excluded.fetched_at,
+                            expires_at = excluded.expires_at,
+                            last_accessed_at = excluded.last_accessed_at",
+                        rusqlite::params![key, key_item, ct, rel_path, size, now, expires_at],
                     )
                     .map_err(map_sqlite_err)?;
                     Ok(())

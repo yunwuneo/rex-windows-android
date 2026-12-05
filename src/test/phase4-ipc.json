@@ -1,0 +1,380 @@
+{
+  "cacheStats": {
+    "dataDirDisplay": "%LOCALAPPDATA%\\Rex",
+    "totalBytes": "9007199254740993",
+    "freeDiskBytes": "9007199254740993",
+    "categories": [
+      {
+        "category": "scriptResults",
+        "sizeBytes": "9007199254740993",
+        "itemCount": 2,
+        "safeToAutoClear": true
+      }
+    ],
+    "measuredAt": 2
+  },
+  "cacheClear": {
+    "category": "allSafe",
+    "freedBytes": "9007199254740993",
+    "skippedCount": 1
+  },
+  "about": {
+    "appName": "Rex for Windows",
+    "appVersion": "0.1.0",
+    "tauriVersion": "2",
+    "webview2Version": null,
+    "libmpvApiVersion": null,
+    "rexScriptVersion": "0.0.6",
+    "platform": "windows",
+    "arch": "x86_64",
+    "deviceId": null,
+    "deviceName": null,
+    "dataDir": null,
+    "buildChannel": "dev"
+  },
+  "window": {
+    "windowLabel": "settings",
+    "x": null,
+    "y": 0,
+    "width": 1000,
+    "height": 720,
+    "maximized": false,
+    "lastSettingsPane": "controls",
+    "scaleFactorMilli": 1000,
+    "updatedAt": 2
+  },
+  "environment": {
+    "id": "environment",
+    "name": "Cinema",
+    "avatarId": "avatar-1",
+    "customAvatarPath": null,
+    "customAvatarUrl": null,
+    "activeBoardId": "board",
+    "sidebarConfig": {
+      "collapsed": true
+    },
+    "lastRouteJson": "{\"name\":\"home\"}",
+    "sortOrder": 0,
+    "rev": 1,
+    "createdAt": 1,
+    "modifiedAt": 2
+  },
+  "board": {
+    "id": "board",
+    "environmentId": "environment",
+    "name": "Home",
+    "sourceType": "subscribed",
+    "sourceUrl": "https://example.com/board.json",
+    "locked": true,
+    "schemaVersion": 1,
+    "sections": [
+      {
+        "sectionId": "section-1",
+        "title": "banner",
+        "style": "banner",
+        "visible": true,
+        "source": {
+          "kind": "drivemby_resume"
+        }
+      },
+      {
+        "sectionId": "section-2",
+        "title": "stack",
+        "style": "stack",
+        "visible": true,
+        "source": {
+          "kind": "drivemby_next_up"
+        }
+      },
+      {
+        "sectionId": "section-3",
+        "title": "stackEditorial",
+        "style": "stackEditorial",
+        "visible": true,
+        "source": {
+          "kind": "drivemby_latest",
+          "parentId": "folder"
+        }
+      },
+      {
+        "sectionId": "section-4",
+        "title": "posterCollage",
+        "style": "posterCollage",
+        "visible": true,
+        "source": {
+          "kind": "drivemby_items",
+          "params": {
+            "sortBy": "DateCreated"
+          }
+        }
+      },
+      {
+        "sectionId": "section-5",
+        "title": "cover",
+        "style": "cover",
+        "visible": true,
+        "source": {
+          "kind": "drivemby_watchlist"
+        }
+      },
+      {
+        "sectionId": "section-6",
+        "title": "list",
+        "style": "list",
+        "visible": true,
+        "source": {
+          "kind": "drivemby_favorites"
+        }
+      },
+      {
+        "sectionId": "section-7",
+        "title": "listCompact",
+        "style": "listCompact",
+        "visible": true,
+        "source": {
+          "kind": "rexscript_module",
+          "widgetId": "rex.tmdb",
+          "moduleId": "trending",
+          "params": {
+            "language": "en"
+          }
+        }
+      },
+      {
+        "sectionId": "section-8",
+        "title": "posterWall",
+        "style": "posterWall",
+        "visible": true,
+        "source": {
+          "kind": "local_subscriptions",
+          "status": "watching"
+        }
+      },
+      {
+        "sectionId": "section-9",
+        "title": "backdropFeature",
+        "style": "backdropFeature",
+        "visible": true,
+        "source": {
+          "kind": "drivemby",
+          "preset": "nextUp",
+          "catalogId": "catalog"
+        }
+      },
+      {
+        "sectionId": "section-10",
+        "title": "fullWidthBackdrop",
+        "style": "fullWidthBackdrop",
+        "visible": true,
+        "source": {
+          "kind": "rexscript",
+          "widgetId": "rex.tmdb",
+          "moduleId": "popular",
+          "params": {}
+        }
+      },
+      {
+        "sectionId": "section-11",
+        "title": "fullWidthPoster",
+        "style": "fullWidthPoster",
+        "visible": true,
+        "source": {
+          "kind": "savedFilter",
+          "filterId": "filter",
+          "label": "Drama",
+          "query": {
+            "genres": [
+              "Drama"
+            ],
+            "yearFrom": 2024
+          }
+        }
+      },
+      {
+        "sectionId": "section-12",
+        "title": "fullWidthWatchProgress",
+        "style": "fullWidthWatchProgress",
+        "visible": true,
+        "source": {
+          "kind": "drivemby",
+          "preset": "resume"
+        }
+      },
+      {
+        "sectionId": "section-13",
+        "title": "personRail",
+        "style": "personRail",
+        "visible": true,
+        "source": {
+          "kind": "drivemby",
+          "preset": "movies"
+        }
+      }
+    ],
+    "lastSyncedAt": 2,
+    "lastSyncError": null,
+    "sortOrder": 0,
+    "rev": 1,
+    "createdAt": 1,
+    "modifiedAt": 2
+  },
+  "service": {
+    "serviceId": "reverse_proxy",
+    "serviceKind": "reverse_proxy",
+    "config": {
+      "enabled": true
+    },
+    "hasSecret": true,
+    "hasSecondarySecret": false,
+    "maskedHint": "••••",
+    "rev": 1,
+    "createdAt": 1,
+    "modifiedAt": 2
+  },
+  "serviceTest": {
+    "ok": true,
+    "message": "Connected",
+    "latencyMs": null
+  },
+  "rawRequest": {
+    "rootKind": "local_folder",
+    "rootId": "folder",
+    "relSegments": [
+      "Movies"
+    ],
+    "sortBy": "modifiedAt",
+    "sortOrder": "desc",
+    "filter": null,
+    "offset": 0,
+    "limit": 100
+  },
+  "rawResponse": {
+    "rootKind": "local_folder",
+    "rootId": "folder",
+    "relSegments": [
+      "Movies"
+    ],
+    "rootName": "Cinema files",
+    "entries": [
+      {
+        "name": "Film.mkv",
+        "relSegments": [
+          "Movies",
+          "Film.mkv"
+        ],
+        "isDir": false,
+        "sizeBytes": "9007199254740993",
+        "modifiedAt": 2,
+        "mediaKind": "video",
+        "playable": true,
+        "navigable": false,
+        "extension": "mkv"
+      }
+    ],
+    "totalCount": 1,
+    "truncated": false
+  },
+  "subscription": {
+    "id": "subscription",
+    "environmentId": "environment",
+    "sourceKind": "self_hosted",
+    "catalogId": null,
+    "installId": null,
+    "externalId": "external",
+    "mediaType": "tv",
+    "title": "Series",
+    "posterUrl": null,
+    "tmdbId": null,
+    "imdbId": null,
+    "status": "upcoming",
+    "nextAirDate": "2026-12-05",
+    "nextSeason": 2,
+    "nextEpisode": 4,
+    "notifyEnabled": true,
+    "metadata": {},
+    "rev": 1,
+    "createdAt": 1,
+    "modifiedAt": 2
+  },
+  "reminder": {
+    "id": "reminder",
+    "subscriptionId": "subscription",
+    "catalogId": null,
+    "itemId": null,
+    "seriesTitle": "Series",
+    "seasonNumber": 2,
+    "episodeNumber": 4,
+    "airAt": 1796342400000,
+    "remindOffsetMin": 0,
+    "triggerKind": "library_arrival",
+    "status": "pending",
+    "notifiedAt": null,
+    "createdAt": 1,
+    "modifiedAt": 2
+  },
+  "download": {
+    "id": "download",
+    "environmentId": "environment",
+    "sourceKind": "smb",
+    "catalogId": null,
+    "itemId": null,
+    "mediaSourceId": null,
+    "title": "Film",
+    "subtitle": null,
+    "posterUrl": null,
+    "localRelPath": "Film.mkv",
+    "status": "completed",
+    "totalBytes": "9007199254740993",
+    "downloadedBytes": "9007199254740993",
+    "errorMessage": null,
+    "createdAt": 1,
+    "modifiedAt": 2,
+    "completedAt": 2
+  },
+  "feedback": {
+    "id": "feedback",
+    "category": "ui",
+    "title": "Feedback",
+    "content": "Test",
+    "contact": null,
+    "attachments": [],
+    "diagnostics": null,
+    "status": "saved_local",
+    "createdAt": 1,
+    "modifiedAt": 2
+  },
+  "backup": {
+    "schemaVersion": 1,
+    "exportedAt": 2,
+    "rawJson": "{}",
+    "byteLength": 2
+  },
+  "backupImport": {
+    "boardsRestored": 1,
+    "settingsRestored": 0,
+    "environmentsRestored": 1,
+    "warnings": []
+  },
+  "person": {
+    "id": "person",
+    "name": "Ada Actor",
+    "providerIds": {},
+    "capabilitySupported": false
+  },
+  "upcoming": {
+    "items": [],
+    "totalRecordCount": 0,
+    "capabilitySupported": true,
+    "fromCache": true
+  },
+  "genres": {
+    "items": [
+      {
+        "id": "drama",
+        "name": "Drama",
+        "itemCount": 42
+      }
+    ],
+    "totalRecordCount": 1
+  }
+}

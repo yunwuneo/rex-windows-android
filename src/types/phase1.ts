@@ -115,6 +115,7 @@ export interface PersonDto {
   name: string;
   role?: string | null;
   kind?: string | null;
+  primaryUrl?: string | null;
 }
 
 export interface ChapterDto {
@@ -224,6 +225,9 @@ export interface ItemsQueryParams {
   limit?: number;
   seasonId?: string;
   season?: number;
+  personIds?: string[];
+  years?: number[];
+  officialRatings?: string[];
 }
 
 /** Rust `drivemby::DrivembyProbeInput` */
@@ -337,16 +341,116 @@ export interface StartPlaybackResponse {
   snapshot: PlayerSnapshot;
 }
 
-/** Rust `storage::db::SettingRecord` */
+/** Rust `storage::db::SettingRecord` — full Phase 1–4 allowlist (`phase4-arch-review.md §2.1`) */
 export type AllowedSettingKey =
-  | "appearance.theme"
-  | "appearance.language"
+  // General · Rex PRO / Cache / Sync
+  | "pro.bannerDismissed"
+  | "cache.imageMaxSizeMb"
+  | "cache.videoCacheMaxSizeMb"
+  | "cache.autoCleanExpired"
+  | "sync.enabled"
+  | "sync.includeBoards"
+  | "sync.includeSettings"
+  | "sync.includeWatchState"
+  | "sync.lastBackupAt"
+  // Playback Experience · Playback
   | "player.defaultVolume"
   | "player.hwdec"
   | "player.autoSkipIntro"
   | "player.autoSkipCredits"
   | "player.smbDirectUncFallback"
-  | "library.defaultCatalogId";
+  | "player.showStartupSpecHud"
+  | "player.startupLoadingAnimation"
+  | "player.showRemainingTime"
+  | "player.alwaysPlayFromStart"
+  | "player.demuxerCacheMb"
+  | "player.preloadDetail"
+  | "player.preloadNextEpisode"
+  | "player.exactSeek"
+  | "player.timelinePreview"
+  | "player.skipIntroMode"
+  | "player.skipCreditsMode"
+  | "player.skipClipsMode"
+  | "player.skipAutoNotice"
+  | "player.skipKeepManualAfterCancel"
+  | "player.skipSourcesOrder"
+  | "player.skipSourcesEnabled"
+  // Playback Experience · Picture & Sound
+  | "video.aspectMode"
+  | "video.hdrMode"
+  | "video.sdrToHdr"
+  | "video.dynamicToneMapping"
+  | "video.enhancement"
+  | "audio.engine"
+  | "audio.spatialAudio"
+  | "audio.preferredLang"
+  | "subtitle.preferredLang"
+  | "subtitle.secondaryLang"
+  | "subtitle.fontSize"
+  | "subtitle.color"
+  | "subtitle.strokeWidth"
+  | "subtitle.bgOpacity"
+  | "subtitle.positionY"
+  | "subtitle.imageScale"
+  | "subtitle.useEmbeddedStyle"
+  | "subtitle.hdrSubtitlePeakNits"
+  // Playback Experience · Controls
+  | "controls.seekBackwardSecs"
+  | "controls.seekForwardSecs"
+  | "controls.doubleClickFullscreen"
+  | "controls.defaultRate"
+  | "controls.longPressRate"
+  | "controls.shortcuts"
+  // Playback Experience · AI Subtitles
+  | "aiSubtitle.asrModel"
+  | "aiSubtitle.sourceLang"
+  | "aiSubtitle.targetLang"
+  | "aiSubtitle.translateMode"
+  | "aiSubtitle.displayMode"
+  | "aiSubtitle.bilingualRules"
+  // Playback Experience · Danmu
+  | "danmu.enabled"
+  | "danmu.opacity"
+  | "danmu.maxLines"
+  | "danmu.lineSpacing"
+  | "danmu.allowTop"
+  | "danmu.allowBottom"
+  | "danmu.allowScroll"
+  | "danmu.convertFixedToScroll"
+  | "danmu.keywordFilters"
+  // App Preferences · Aggregated Data & Library
+  | "library.defaultCatalogId"
+  | "data.metadataLang"
+  | "data.posterLang"
+  | "data.logoLang"
+  | "data.primarySource"
+  | "data.aggregationPriority"
+  | "data.sourceSortOrder"
+  | "data.useServerThumbnails"
+  // App Preferences · Interface
+  | "appearance.theme"
+  | "appearance.language"
+  | "interface.restoreLastTab"
+  | "interface.reducedMotion"
+  | "interface.reducedTransparency"
+  | "interface.heroArtworkMode"
+  | "interface.trailerAutoplay"
+  | "interface.iconPack"
+  | "interface.showResourceBadges"
+  | "interface.lockHomeBoard"
+  | "interface.sidebarShowSubscription"
+  | "interface.sidebarShowDownload"
+  | "interface.activeEnvironmentId"
+  // Services · Reminders & Reverse Proxy
+  | "reminders.enabled"
+  | "reminders.defaultTime"
+  | "reminders.notifyOnAirDate"
+  | "reminders.notifyOnLibraryArrival"
+  | "reminders.advanceMinutes"
+  | "proxy.enabled"
+  // App · Onboarding
+  | "onboarding.completed"
+  | "onboarding.lastShownVersion";
 
 export interface SettingRecord {
   key: AllowedSettingKey | string;
@@ -366,6 +470,7 @@ export interface SettingChangedEvent {
   key: string;
   value: unknown;
   rev: number;
+  sourceWindow?: string;
 }
 
 export interface AuthStateEvent {

@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AllowedSettingKey,
   AuthStateEvent,
+  BytesStr,
   CatalogView,
   DrivembyHistoryQuery,
   DrivembyLoginInput,
@@ -53,6 +54,53 @@ import type {
   TmdbConfigDto,
 } from "@/types/rexscript";
 
+import type {
+  AboutInfoDto,
+  BoardChangedEvent,
+  BoardCreateInput,
+  BoardUpdateInput,
+  CacheCategory,
+  CacheClearedEvent,
+  CacheClearResultDto,
+  CacheStatsDto,
+  ConfigBackupExportDto,
+  ConfigBackupImportResultDto,
+  DownloadDto,
+  EnvironmentChangedEvent,
+  EnvironmentCreateInput,
+  EnvironmentDto,
+  EnvironmentUpdateInput,
+  EpisodeReminderDto,
+  EpisodeReminderUpsertInput,
+  FeedbackCreateInput,
+  FeedbackRecordDto,
+  GenreListDto,
+  HomeBoardDto,
+  LibrarySourcesChangedEvent,
+  LocalFolderDto,
+  PersonDetailDto,
+  RawFilesListRequest,
+  RawFilesListResponse,
+  ReminderStatus,
+  RexBoardExportV1,
+  SearchHistoryAddInput,
+  SearchHistoryDto,
+  ServiceConfigChangedEvent,
+  ServiceConfigDto,
+  ServiceConfigTestResult,
+  ServiceConfigUpsertInput,
+  ServiceKind,
+  SettingsNavigateEvent,
+  SettingsPaneId,
+  SettingsResetGroup,
+  StartRawFilePlaybackRequest,
+  SubscriptionDto,
+  SubscriptionStatus,
+  SubscriptionUpsertInput,
+  UpcomingListDto,
+  WindowStateDto,
+} from "@/types/phase4";
+
 export type WindowKind = "main" | "settings" | "player";
 
 export function isTauriRuntime(): boolean {
@@ -91,12 +139,13 @@ export function resolveWindowKind(): WindowKind {
 // Window Management
 // ---------------------------------------------------------------------------
 
-export async function openSettingsWindow(): Promise<void> {
+export async function openSettingsWindow(pane?: SettingsPaneId): Promise<void> {
   if (!isTauriRuntime()) {
-    window.open(`${window.location.origin}/?window=settings`, "_blank");
+    const query = pane ? `?window=settings&pane=${encodeURIComponent(pane)}` : "?window=settings";
+    window.open(`${window.location.origin}/${query}`, "_blank");
     return;
   }
-  await invoke("open_settings_window");
+  await invoke("open_settings_window", { pane: pane ?? null });
 }
 
 export async function focusMainWindow(): Promise<void> {
@@ -758,6 +807,761 @@ export async function listenRexScriptTmdbChanged(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<TmdbChangedEvent>("rexscript://tmdb-changed", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Window State, About & Settings Batch/Reset (§3.1)
+// ---------------------------------------------------------------------------
+
+export async function windowGetState(): Promise<WindowStateDto | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<WindowStateDto | null>("window_get_state");
+}
+
+export async function windowSaveSettingsPane(
+  pane: SettingsPaneId,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("window_save_settings_pane", { pane });
+}
+
+export async function appGetAboutInfo(): Promise<AboutInfoDto> {
+  if (!isTauriRuntime()) {
+    return {
+      appName: "Rex for Windows",
+      appVersion: "0.4.0-dev",
+      tauriVersion: "2.x (browser)",
+      webview2Version: null,
+      libmpvApiVersion: null,
+      rexScriptVersion: "0.0.6",
+      platform: "windows",
+      arch: "x86_64",
+      deviceId: "browser-preview",
+      deviceName: "Browser Preview",
+      dataDir: "%LOCALAPPDATA%\\Rex",
+      buildChannel: "dev",
+    };
+  }
+  return invoke<AboutInfoDto>("app_get_about_info");
+}
+
+export async function settingsSetBatch(
+  items: SetSettingRequest[],
+): Promise<SettingRecord[]> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return items.map((it) => ({
+      key: it.key,
+      value: it.value,
+      rev: (it.expectedRev ?? 0) + 1,
+      modifiedAt: now,
+    }));
+  }
+  return invoke<SettingRecord[]>("settings_set_batch", { items });
+}
+
+export async function settingsResetGroup(
+  group: SettingsResetGroup,
+): Promise<SettingRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SettingRecord[]>("settings_reset_group", { group });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Viewing Environments & Home Boards (§3.1)
+// ---------------------------------------------------------------------------
+
+export async function environmentList(): Promise<EnvironmentDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<EnvironmentDto[]>("environment_list");
+}
+
+export async function environmentCreate(
+  input: EnvironmentCreateInput,
+): Promise<EnvironmentDto> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return {
+      id: `env-${now}`,
+      name: input.name,
+      avatarId: input.avatarId ?? "avatar-1",
+      customAvatarPath: null,
+      customAvatarUrl: null,
+      activeBoardId: null,
+      sidebarConfig: input.sidebarConfig ?? {},
+      lastRouteJson: '{"name":"home"}',
+      sortOrder: 0,
+      rev: 1,
+      createdAt: now,
+      modifiedAt: now,
+    };
+  }
+  return invoke<EnvironmentDto>("environment_create", {
+    name: input.name,
+    avatarId: input.avatarId ?? null,
+    sidebarConfig: input.sidebarConfig ?? null,
+  });
+}
+
+export async function environmentUpdate(
+  input: EnvironmentUpdateInput,
+): Promise<EnvironmentDto> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return {
+      id: input.id,
+      name: input.name ?? "Environment",
+      avatarId: input.avatarId ?? "avatar-1",
+      customAvatarPath: null,
+      customAvatarUrl: null,
+      activeBoardId: input.activeBoardId ?? null,
+      sidebarConfig: input.sidebarConfig ?? {},
+      lastRouteJson: '{"name":"home"}',
+      sortOrder: 0,
+      rev: input.expectedRev + 1,
+      createdAt: now,
+      modifiedAt: now,
+    };
+  }
+  return invoke<EnvironmentDto>("environment_update", {
+    id: input.id,
+    name: input.name ?? null,
+    avatarId: input.avatarId ?? null,
+    clearCustomAvatar: input.clearCustomAvatar ?? null,
+    activeBoardId: input.activeBoardId ?? null,
+    sidebarConfig: input.sidebarConfig ?? null,
+    expectedRev: input.expectedRev,
+  });
+}
+
+export async function environmentDelete(id: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("environment_delete", { id });
+}
+
+export async function environmentSetActive(
+  id: string,
+): Promise<EnvironmentDto | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<EnvironmentDto | null>("environment_set_active", { id });
+}
+
+export async function environmentReorder(orderedIds: string[]): Promise<EnvironmentDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<EnvironmentDto[]>("environment_reorder", { orderedIds });
+}
+
+export async function environmentPickCustomAvatar(
+  environmentId: string,
+): Promise<EnvironmentDto | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<EnvironmentDto | null>("environment_pick_custom_avatar", {
+    environmentId,
+  });
+}
+
+export async function environmentSaveRoute(
+  environmentId: string,
+  route: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("environment_save_route", { environmentId, route });
+}
+
+export async function boardList(
+  environmentId: string,
+): Promise<HomeBoardDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<HomeBoardDto[]>("board_list", { environmentId });
+}
+
+export async function boardCreate(
+  input: BoardCreateInput,
+): Promise<HomeBoardDto> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return {
+      id: `board-${now}`,
+      environmentId: input.environmentId,
+      name: input.name,
+      sourceType: "custom",
+      sourceUrl: null,
+      locked: false,
+      schemaVersion: 1,
+      sections: input.sections ?? [],
+      lastSyncedAt: null,
+      lastSyncError: null,
+      sortOrder: 0,
+      rev: 1,
+      createdAt: now,
+      modifiedAt: now,
+    };
+  }
+  return invoke<HomeBoardDto>("board_create", {
+    environmentId: input.environmentId,
+    name: input.name,
+    sections: input.sections ?? null,
+  });
+}
+
+export async function boardUpdate(
+  input: BoardUpdateInput,
+): Promise<HomeBoardDto> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return {
+      id: input.boardId,
+      environmentId: "env-default",
+      name: input.name ?? "Home",
+      sourceType: "custom",
+      sourceUrl: null,
+      locked: input.locked ?? false,
+      schemaVersion: 1,
+      sections: input.sections ?? [],
+      lastSyncedAt: null,
+      lastSyncError: null,
+      sortOrder: 0,
+      rev: input.expectedRev + 1,
+      createdAt: now,
+      modifiedAt: now,
+    };
+  }
+  return invoke<HomeBoardDto>("board_update", {
+    boardId: input.boardId,
+    name: input.name ?? null,
+    locked: input.locked ?? null,
+    sections: input.sections ?? null,
+    expectedRev: input.expectedRev,
+  });
+}
+
+export async function boardDetachSubscription(
+  boardId: string,
+  expectedRev: number,
+): Promise<HomeBoardDto> {
+  return invoke<HomeBoardDto>("board_detach_subscription", {
+    boardId,
+    expectedRev,
+  });
+}
+
+export async function boardDelete(boardId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("board_delete", { boardId });
+}
+
+export async function boardReorder(
+  environmentId: string,
+  orderedIds: string[],
+): Promise<HomeBoardDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<HomeBoardDto[]>("board_reorder", { environmentId, orderedIds });
+}
+
+export async function boardDuplicate(
+  boardId: string,
+  targetEnvironmentId: string,
+): Promise<HomeBoardDto> {
+  return invoke<HomeBoardDto>("board_duplicate", {
+    boardId,
+    targetEnvironmentId,
+  });
+}
+
+export async function boardExport(boardId: string): Promise<RexBoardExportV1> {
+  return invoke<RexBoardExportV1>("board_export", { boardId });
+}
+
+export async function boardImportJson(
+  environmentId: string,
+  rawJson: string,
+): Promise<HomeBoardDto> {
+  return invoke<HomeBoardDto>("board_import_json", {
+    environmentId,
+    rawJson,
+  });
+}
+
+export async function boardSubscribeUrl(
+  environmentId: string,
+  url: string,
+  name?: string,
+): Promise<HomeBoardDto> {
+  return invoke<HomeBoardDto>("board_subscribe_url", {
+    environmentId,
+    url,
+    name: name ?? null,
+  });
+}
+
+export async function boardSyncSubscribed(
+  boardId: string,
+): Promise<HomeBoardDto> {
+  return invoke<HomeBoardDto>("board_sync_subscribed", { boardId });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Search History, Subscriptions, Reminders & Downloads (§3.1)
+// ---------------------------------------------------------------------------
+
+export async function searchHistoryList(
+  environmentId: string,
+  limit?: number,
+): Promise<SearchHistoryDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SearchHistoryDto[]>("search_history_list", {
+    environmentId,
+    limit: limit ?? null,
+  });
+}
+
+export async function searchHistoryAdd(
+  input: SearchHistoryAddInput,
+): Promise<SearchHistoryDto> {
+  if (!isTauriRuntime()) {
+    return {
+      id: `sh-${Date.now()}`,
+      environmentId: input.environmentId,
+      query: input.query,
+      sourceScope: input.sourceScope ?? "all",
+      createdAt: Date.now(),
+    };
+  }
+  return invoke<SearchHistoryDto>("search_history_add", {
+    environmentId: input.environmentId,
+    query: input.query,
+    sourceScope: input.sourceScope ?? null,
+  });
+}
+
+export async function searchHistoryDelete(id: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("search_history_delete", { id });
+}
+
+export async function searchHistoryClear(environmentId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("search_history_clear", { environmentId });
+}
+
+export async function subscriptionList(
+  environmentId: string,
+  status?: SubscriptionStatus,
+): Promise<SubscriptionDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SubscriptionDto[]>("subscription_list", {
+    environmentId,
+    status: status ?? null,
+  });
+}
+
+export async function subscriptionUpsert(
+  input: SubscriptionUpsertInput,
+): Promise<SubscriptionDto> {
+  return invoke<SubscriptionDto>("subscription_upsert", { input });
+}
+
+export async function subscriptionDelete(id: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("subscription_delete", { id });
+}
+
+export async function reminderList(
+  status?: ReminderStatus,
+): Promise<EpisodeReminderDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<EpisodeReminderDto[]>("reminder_list", {
+    status: status ?? null,
+  });
+}
+
+export async function reminderUpsert(
+  input: EpisodeReminderUpsertInput,
+): Promise<EpisodeReminderDto> {
+  return invoke<EpisodeReminderDto>("reminder_upsert", { input });
+}
+
+export async function reminderDismiss(id: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("reminder_dismiss", { id });
+}
+
+export async function downloadList(
+  environmentId?: string,
+): Promise<DownloadDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<DownloadDto[]>("download_list", {
+    environmentId: environmentId ?? null,
+  });
+}
+
+export async function downloadDelete(
+  id: string,
+  deleteLocalFile: boolean,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("download_delete", { id, deleteLocalFile });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Local Folders & Raw Files Browser (§3.1, §3.2)
+// ---------------------------------------------------------------------------
+
+export async function localFolderList(): Promise<LocalFolderDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LocalFolderDto[]>("local_folder_list");
+}
+
+export async function localFolderPickAndAdd(
+  name?: string,
+): Promise<LocalFolderDto | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<LocalFolderDto | null>("local_folder_pick_and_add", {
+    name: name ?? null,
+  });
+}
+
+export async function localFolderRemove(folderId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("local_folder_remove", { folderId });
+}
+
+export async function rawFilesList(
+  request: RawFilesListRequest,
+): Promise<RawFilesListResponse> {
+  if (!isTauriRuntime()) {
+    return {
+      rootKind: request.rootKind,
+      rootId: request.rootId,
+      rootName: request.rootId,
+      relSegments: request.relSegments,
+      entries: [],
+      totalCount: 0,
+      truncated: false,
+    };
+  }
+  return invoke<RawFilesListResponse>("raw_files_list", { request });
+}
+
+export async function playbackStartRawFile(
+  request: StartRawFilePlaybackRequest,
+): Promise<StartPlaybackResponse> {
+  return invoke<StartPlaybackResponse>("playback_start_raw_file", { request });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Sensitive Service Configs, Cache, Feedback & Backup (§3.1)
+// ---------------------------------------------------------------------------
+
+const legacyServiceConfigKeys: Partial<Record<ServiceKind, Record<string, string>>> = {
+  ai_subtitles: { endpointUrl: "baseUrl", modelName: "model" },
+  reverse_proxy: { url: "proxyUrl", catalogIds: "boundCatalogIds" },
+  self_hosted_sub: {
+    endpointUrl: "serverUrl",
+    authMode: "authType",
+    syncUnsubscribe: "removeOnUnsubscribe",
+  },
+  trakt: {
+    scrobble: "scrobblePlayback",
+    watched: "syncPlayed",
+    watchlist: "syncWatchlist",
+    favorites: "syncFavorites",
+  },
+};
+
+function normalizeServiceConfig<K extends ServiceKind>(dto: ServiceConfigDto<K>): ServiceConfigDto<K> {
+  const aliases = legacyServiceConfigKeys[dto.serviceKind];
+  if (!aliases) return dto;
+  const config: Record<string, unknown> = { ...dto.config };
+  for (const [legacy, current] of Object.entries(aliases)) {
+    if (!Object.hasOwn(config, legacy)) continue;
+    config[current] ??= config[legacy];
+    delete config[legacy];
+  }
+  return { ...dto, config: config as ServiceConfigDto<K>["config"] };
+}
+
+export async function serviceConfigList<K extends ServiceKind = ServiceKind>(
+  serviceKind?: K,
+): Promise<ServiceConfigDto<K>[]> {
+  if (!isTauriRuntime()) return [];
+  const configs = await invoke<ServiceConfigDto<K>[]>("service_config_list", {
+    serviceKind: serviceKind ?? null,
+  });
+  return configs.map(normalizeServiceConfig);
+}
+
+export function serviceConfigGet<K extends Exclude<ServiceKind, "reverse_proxy">>(
+  serviceId: K,
+): Promise<ServiceConfigDto<K> | null>;
+export function serviceConfigGet(serviceId: string): Promise<ServiceConfigDto | null>;
+export async function serviceConfigGet(
+  serviceId: string,
+): Promise<ServiceConfigDto | null> {
+  if (!isTauriRuntime()) return null;
+  const config = await invoke<ServiceConfigDto | null>("service_config_get", { serviceId });
+  return config ? normalizeServiceConfig(config) : null;
+}
+
+export async function serviceConfigUpsert(
+  input: ServiceConfigUpsertInput,
+): Promise<ServiceConfigDto> {
+  return invoke<ServiceConfigDto>("service_config_upsert", {
+    serviceId: input.serviceId,
+    serviceKind: input.serviceKind,
+    config: input.config,
+    secretAction: input.secretAction,
+    secretValue: input.secretValue ?? null,
+    secondarySecretAction: input.secondarySecretAction ?? null,
+    secondarySecretValue: input.secondarySecretValue ?? null,
+    expectedRev: input.expectedRev ?? null,
+  });
+}
+
+export async function serviceConfigDelete(serviceId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("service_config_delete", { serviceId });
+}
+
+export async function serviceConfigTest(
+  serviceId: string,
+  otpCode?: string,
+): Promise<ServiceConfigTestResult> {
+  if (!isTauriRuntime()) {
+    return { ok: false, message: "Not running inside Tauri runtime", latencyMs: null };
+  }
+  return invoke<ServiceConfigTestResult>("service_config_test", {
+    serviceId,
+    otpCode: otpCode ?? null,
+  });
+}
+
+export async function cacheGetStats(): Promise<CacheStatsDto> {
+  if (!isTauriRuntime()) {
+    return {
+      dataDirDisplay: "%LOCALAPPDATA%\\Rex",
+      totalBytes: "0" as BytesStr,
+      freeDiskBytes: null,
+      categories: [
+        { category: "images", sizeBytes: "0" as BytesStr, itemCount: 0, safeToAutoClear: true },
+        { category: "videoCache", sizeBytes: "0" as BytesStr, itemCount: 0, safeToAutoClear: true },
+        { category: "downloads", sizeBytes: "0" as BytesStr, itemCount: 0, safeToAutoClear: false },
+        { category: "models", sizeBytes: "0" as BytesStr, itemCount: 0, safeToAutoClear: false },
+        { category: "mediaMetadata", sizeBytes: "0" as BytesStr, itemCount: 0, safeToAutoClear: true },
+        { category: "scriptResults", sizeBytes: "0" as BytesStr, itemCount: 0, safeToAutoClear: true },
+        { category: "scriptSharedCache", sizeBytes: "0" as BytesStr, itemCount: 0, safeToAutoClear: false },
+        { category: "tempSubtitles", sizeBytes: "0" as BytesStr, itemCount: 0, safeToAutoClear: true },
+      ],
+      measuredAt: Date.now(),
+    };
+  }
+  return invoke<CacheStatsDto>("cache_get_stats");
+}
+
+export async function cacheClearCategory(
+  category: CacheCategory,
+): Promise<CacheClearResultDto> {
+  if (!isTauriRuntime()) {
+    return { category, freedBytes: "0" as BytesStr, skippedCount: 0 };
+  }
+  return invoke<CacheClearResultDto>("cache_clear_category", { category });
+}
+
+export async function feedbackList(): Promise<FeedbackRecordDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<FeedbackRecordDto[]>("feedback_list");
+}
+
+export async function feedbackCreate(
+  input: FeedbackCreateInput,
+): Promise<FeedbackRecordDto> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return {
+      id: `fb-${now}`,
+      category: input.category,
+      title: input.title,
+      content: input.content,
+      contact: input.contact ?? null,
+      attachments: [],
+      diagnostics: input.includeDiagnostics ? { runtime: "browser" } : null,
+      status: "saved_local",
+      createdAt: now,
+      modifiedAt: now,
+    };
+  }
+  return invoke<FeedbackRecordDto>("feedback_create", {
+    category: input.category,
+    title: input.title,
+    content: input.content,
+    contact: input.contact ?? null,
+    includeDiagnostics: input.includeDiagnostics,
+  });
+}
+
+export async function feedbackDelete(id: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("feedback_delete", { id });
+}
+
+export async function configBackupExport(): Promise<ConfigBackupExportDto> {
+  return invoke<ConfigBackupExportDto>("config_backup_export");
+}
+
+export async function configBackupImport(
+  rawJson: string,
+): Promise<ConfigBackupImportResultDto> {
+  return invoke<ConfigBackupImportResultDto>("config_backup_import", {
+    rawJson,
+  });
+}
+
+export async function rexscriptReorderModules(
+  orderedInstallIds: string[],
+): Promise<InstalledModuleDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<InstalledModuleDto[]>("rexscript_reorder_modules", { orderedInstallIds });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Drivemby Incremental Queries (§3.4)
+// ---------------------------------------------------------------------------
+
+export async function drivembyGetSimilar(
+  catalogId: string,
+  itemId: string,
+  limit?: number,
+): Promise<ItemListDto> {
+  if (!isTauriRuntime()) return { items: [], totalRecordCount: 0 };
+  return invoke<ItemListDto>("drivemby_get_similar", {
+    catalogId,
+    itemId,
+    limit: limit ?? null,
+  });
+}
+
+export async function drivembyGetPersonDetail(
+  catalogId: string,
+  personId: string,
+): Promise<PersonDetailDto> {
+  if (!isTauriRuntime()) {
+    return {
+      id: personId,
+      name: "",
+      providerIds: {},
+      capabilitySupported: false,
+    };
+  }
+  return invoke<PersonDetailDto>("drivemby_get_person_detail", {
+    catalogId,
+    personId,
+  });
+}
+
+export async function drivembyGetPersonItems(
+  catalogId: string,
+  personId: string,
+  params?: ItemsQueryParams,
+): Promise<ItemListDto> {
+  if (!isTauriRuntime()) return { items: [], totalRecordCount: 0 };
+  return invoke<ItemListDto>("drivemby_get_person_items", {
+    catalogId,
+    personId,
+    params: params ?? null,
+  });
+}
+
+export async function drivembyGetUpcoming(
+  catalogId: string,
+  startIndex?: number,
+  limit?: number,
+): Promise<UpcomingListDto> {
+  if (!isTauriRuntime()) {
+    return {
+      items: [],
+      totalRecordCount: 0,
+      capabilitySupported: false,
+      fromCache: false,
+    };
+  }
+  return invoke<UpcomingListDto>("drivemby_get_upcoming", {
+    catalogId,
+    startIndex: startIndex ?? null,
+    limit: limit ?? null,
+  });
+}
+
+export async function drivembyGetGenres(
+  catalogId: string,
+  parentId?: string,
+  startIndex?: number,
+  limit?: number,
+): Promise<GenreListDto> {
+  if (!isTauriRuntime()) return { items: [], totalRecordCount: 0 };
+  return invoke<GenreListDto>("drivemby_get_genres", {
+    catalogId,
+    parentId: parentId ?? null,
+    startIndex: startIndex ?? null,
+    limit: limit ?? null,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Cross-Window Event Listeners (§2.3)
+// ---------------------------------------------------------------------------
+
+export async function listenServiceConfigChanged(
+  handler: (event: ServiceConfigChangedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<ServiceConfigChangedEvent>("service-config://changed", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+export async function listenEnvironmentChanged(
+  handler: (event: EnvironmentChangedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<EnvironmentChangedEvent>("environment://changed", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+export async function listenBoardChanged(
+  handler: (event: BoardChangedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<BoardChangedEvent>("board://changed", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+export async function listenCacheCleared(
+  handler: (event: CacheClearedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<CacheClearedEvent>("cache://cleared", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+export async function listenLibrarySourcesChanged(
+  handler: (event: LibrarySourcesChangedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<LibrarySourcesChangedEvent>("library://sources-changed", (ev) =>
+    handler(ev.payload),
+  );
+}
+
+export async function listenSettingsNavigate(
+  handler: (event: SettingsNavigateEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SettingsNavigateEvent>("settings://navigate", (ev) =>
     handler(ev.payload),
   );
 }

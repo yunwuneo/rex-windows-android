@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-subscription-list"
+description = "Enables the subscription_list command without any pre-configured scope."
+commands.allow = ["subscription_list"]
+
+[[permission]]
+identifier = "deny-subscription-list"
+description = "Denies the subscription_list command without any pre-configured scope."
+commands.deny = ["subscription_list"]

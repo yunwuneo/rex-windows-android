@@ -31,9 +31,9 @@ pub const MAIN_DB_APPLICATION_ID: i32 = 0x5245_5831;
 pub const CACHE_DB_APPLICATION_ID: i32 = 0x5245_5843;
 
 /// Current schema version for `rex.db`.
-pub const LATEST_MAIN_SCHEMA_VERSION: u32 = 3;
+pub const LATEST_MAIN_SCHEMA_VERSION: u32 = 4;
 /// Current schema version for `cache.db`.
-pub const LATEST_CACHE_SCHEMA_VERSION: u32 = 2;
+pub const LATEST_CACHE_SCHEMA_VERSION: u32 = 3;
 
 const READ_POOL_SIZE: usize = 2;
 
@@ -338,7 +338,210 @@ CREATE TABLE tmdb_config (
     modified_at INTEGER NOT NULL
 );
 "#,
+}, Migration {
+    version: 4,
+    sql: r#"
+CREATE TABLE environments (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL CHECK(length(trim(name)) > 0 AND length(name) <= 64),
+    avatar_id TEXT NOT NULL DEFAULT 'avatar-1',
+    custom_avatar_path TEXT,
+    active_board_id TEXT,
+    sidebar_config_json TEXT NOT NULL DEFAULT '{}',
+    last_route_json TEXT NOT NULL DEFAULT '{"name":"home"}',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    rev INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_environments_sort
+    ON environments(sort_order, created_at);
+
+CREATE TABLE home_boards (
+    id TEXT PRIMARY KEY,
+    environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+    name TEXT NOT NULL CHECK(length(trim(name)) > 0 AND length(name) <= 80),
+    source_type TEXT NOT NULL DEFAULT 'custom' CHECK(source_type IN ('custom','subscribed')),
+    source_url TEXT,
+    locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0, 1)),
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    sections_json TEXT NOT NULL DEFAULT '[]',
+    last_synced_at INTEGER,
+    last_sync_error TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    rev INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL,
+    CHECK(
+        (source_type = 'custom' AND source_url IS NULL)
+        OR (source_type = 'subscribed' AND source_url IS NOT NULL AND length(trim(source_url)) > 0)
+    )
+);
+
+CREATE INDEX idx_home_boards_env_sort
+    ON home_boards(environment_id, sort_order, created_at);
+
+CREATE TABLE search_history (
+    id TEXT PRIMARY KEY,
+    environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+    query TEXT NOT NULL CHECK(length(trim(query)) > 0 AND length(query) <= 200),
+    query_norm TEXT NOT NULL,
+    source_scope TEXT NOT NULL DEFAULT 'all',
+    created_at INTEGER NOT NULL,
+    UNIQUE(environment_id, query_norm, source_scope)
+);
+
+CREATE INDEX idx_search_history_env_recent
+    ON search_history(environment_id, created_at DESC);
+
+CREATE TABLE subscriptions (
+    id TEXT PRIMARY KEY,
+    environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('drivemby','rexscript','tmdb','self_hosted')),
+    catalog_id TEXT REFERENCES catalogs(id) ON DELETE SET NULL,
+    install_id TEXT REFERENCES installed_modules(install_id) ON DELETE SET NULL,
+    external_id TEXT NOT NULL,
+    media_type TEXT NOT NULL CHECK(media_type IN ('movie','tv','anime','other')),
+    title TEXT NOT NULL CHECK(length(trim(title)) > 0 AND length(title) <= 200),
+    poster_url TEXT,
+    tmdb_id TEXT,
+    imdb_id TEXT,
+    status TEXT NOT NULL DEFAULT 'watching' CHECK(status IN ('watching','upcoming','completed','paused')),
+    next_air_date TEXT,
+    next_season INTEGER,
+    next_episode INTEGER,
+    notify_enabled INTEGER NOT NULL DEFAULT 1 CHECK(notify_enabled IN (0, 1)),
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    rev INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL,
+    UNIQUE(environment_id, source_kind, external_id)
+);
+
+CREATE INDEX idx_subscriptions_env_status
+    ON subscriptions(environment_id, status, next_air_date);
+
+CREATE TABLE episode_reminders (
+    id TEXT PRIMARY KEY,
+    subscription_id TEXT REFERENCES subscriptions(id) ON DELETE CASCADE,
+    catalog_id TEXT REFERENCES catalogs(id) ON DELETE SET NULL,
+    item_id TEXT,
+    series_title TEXT NOT NULL CHECK(length(trim(series_title)) > 0 AND length(series_title) <= 200),
+    season_number INTEGER,
+    episode_number INTEGER,
+    air_at INTEGER,
+    remind_offset_min INTEGER NOT NULL DEFAULT 0 CHECK(remind_offset_min >= -1440 AND remind_offset_min <= 1440),
+    trigger_kind TEXT NOT NULL DEFAULT 'air_date' CHECK(trigger_kind IN ('air_date','library_arrival','both')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','notified','dismissed','snoozed')),
+    notified_at INTEGER,
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_episode_reminders_due
+    ON episode_reminders(status, air_at);
+
+CREATE TABLE downloads (
+    id TEXT PRIMARY KEY,
+    environment_id TEXT REFERENCES environments(id) ON DELETE SET NULL,
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('drivemby','smb','local','rexscript')),
+    catalog_id TEXT REFERENCES catalogs(id) ON DELETE SET NULL,
+    item_id TEXT,
+    media_source_id TEXT,
+    title TEXT NOT NULL CHECK(length(trim(title)) > 0 AND length(title) <= 240),
+    subtitle TEXT,
+    poster_url TEXT,
+    local_rel_path TEXT,
+    status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','downloading','paused','completed','failed','cancelled')),
+    total_bytes INTEGER NOT NULL DEFAULT 0 CHECK(total_bytes >= 0),
+    downloaded_bytes INTEGER NOT NULL DEFAULT 0 CHECK(downloaded_bytes >= 0),
+    error_message TEXT,
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL,
+    completed_at INTEGER
+);
+
+CREATE INDEX idx_downloads_status
+    ON downloads(status, created_at DESC);
+
+CREATE TABLE window_states (
+    window_label TEXT PRIMARY KEY CHECK(window_label IN ('main','settings','player')),
+    x INTEGER,
+    y INTEGER,
+    width INTEGER NOT NULL CHECK(width > 0),
+    height INTEGER NOT NULL CHECK(height > 0),
+    maximized INTEGER NOT NULL DEFAULT 0 CHECK(maximized IN (0, 1)),
+    last_settings_pane TEXT,
+    scale_factor_milli INTEGER NOT NULL DEFAULT 1000 CHECK(scale_factor_milli >= 500 AND scale_factor_milli <= 8000),
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE feedback_records (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL CHECK(category IN ('bug','feature','playback','ui','other')),
+    title TEXT NOT NULL CHECK(length(trim(title)) > 0 AND length(title) <= 120),
+    content TEXT NOT NULL CHECK(length(trim(content)) > 0 AND length(content) <= 8000),
+    contact TEXT,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    diagnostics_json TEXT,
+    status TEXT NOT NULL DEFAULT 'saved_local' CHECK(status IN ('draft','saved_local','submitted','closed')),
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_feedback_records_created
+    ON feedback_records(created_at DESC);
+
+CREATE TABLE local_folders (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL CHECK(length(trim(name)) > 0 AND length(name) <= 100),
+    root_path TEXT NOT NULL UNIQUE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    rev INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_local_folders_sort
+    ON local_folders(sort_order, created_at);
+
+CREATE TABLE service_configs (
+    service_id TEXT PRIMARY KEY,
+    service_kind TEXT NOT NULL CHECK(service_kind IN ('ai_subtitles','reverse_proxy','self_hosted_sub','trakt','pro_license')),
+    config_json TEXT NOT NULL DEFAULT '{}',
+    secret_ref TEXT,
+    secondary_secret_ref TEXT,
+    masked_hint TEXT,
+    rev INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_service_configs_kind
+    ON service_configs(service_kind);
+"#,
 }];
+
+const CACHE_V3_MIGRATION_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_cache_image_lru
+    ON image_cache(last_accessed_at);
+
+CREATE INDEX IF NOT EXISTS idx_cache_image_exp
+    ON image_cache(expires_at);
+
+CREATE TABLE IF NOT EXISTS api_response_cache (
+    cache_key TEXT PRIMARY KEY,
+    catalog_id TEXT NOT NULL,
+    endpoint_kind TEXT NOT NULL CHECK(endpoint_kind IN ('similar','person_detail','person_items','upcoming','genres')),
+    payload_json TEXT NOT NULL,
+    stored_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_response_cache_cat_exp
+    ON api_response_cache(catalog_id, expires_at);
+"#;
 
 const CACHE_V2_MIGRATION_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS script_results (
@@ -822,6 +1025,26 @@ impl Db {
         self.inner.cache_readers.read(f).await
     }
 
+    /// Non-blocking passive WAL checkpoint for both `rex.db` and `cache.db` (Phase 4 §3.3).
+    pub async fn wal_checkpoint_passive(&self) -> AppResult<()> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let _ = self
+            .write(|tx| {
+                let _ = tx.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                Ok(())
+            })
+            .await;
+        let _ = self
+            .cache_write(|tx| {
+                let _ = tx.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                Ok(())
+            })
+            .await;
+        Ok(())
+    }
+
     /// Gracefully checkpoint and close writers during app shutdown (B9).
     pub async fn close(&self) {
         if self.inner.closed.swap(true, Ordering::SeqCst) {
@@ -953,9 +1176,39 @@ fn open_or_rebuild_cache(path: &Path) -> AppResult<Connection> {
         Err(err) if is_rebuildable_cache_error(&err) => {
             warn!(error = %err, path = %path.display(), "Rebuilding cache.db from scratch");
             remove_sqlite_files(path);
+            if let Some(parent) = path.parent() {
+                cleanup_image_cache_dir_best_effort(&parent.join("image-cache"));
+            }
             try_open_cache(path)
         }
         Err(err) => Err(err),
+    }
+}
+
+fn cleanup_image_cache_dir_best_effort(dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(m) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if m.file_type().is_symlink() {
+            continue;
+        }
+        if m.is_dir() {
+            cleanup_image_cache_dir_best_effort(&p);
+            let _ = fs::remove_dir(&p);
+        } else if m.is_file() {
+            let _ = fs::remove_file(&p);
+        }
     }
 }
 
@@ -1005,12 +1258,28 @@ fn try_open_cache(path: &Path) -> AppResult<Connection> {
             .map_err(map_sqlite_err)?;
         tx.execute_batch(CACHE_V2_MIGRATION_SQL)
             .map_err(map_sqlite_err)?;
+        tx.execute_batch(CACHE_V3_MIGRATION_SQL)
+            .map_err(map_sqlite_err)?;
         tx.execute_batch(&format!(
             "PRAGMA user_version = {LATEST_CACHE_SCHEMA_VERSION};"
         ))
         .map_err(map_sqlite_err)?;
         tx.commit().map_err(map_sqlite_err)?;
-        info!("Upgraded cache.db in place from v1 to v2 (preserved Phase 1 media/image caches)");
+        info!("Upgraded cache.db in place from v1 to v3 (preserved media/image caches)");
+        return Ok(conn);
+    }
+    if current_version == 2 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        tx.execute_batch(CACHE_V3_MIGRATION_SQL)
+            .map_err(map_sqlite_err)?;
+        tx.execute_batch(&format!(
+            "PRAGMA user_version = {LATEST_CACHE_SCHEMA_VERSION};"
+        ))
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        info!("Upgraded cache.db in place from v2 to v3 (preserved media/image/script caches)");
         return Ok(conn);
     }
     if current_version != 0 {
@@ -1025,6 +1294,8 @@ fn try_open_cache(path: &Path) -> AppResult<Connection> {
         .map_err(map_sqlite_err)?;
     tx.execute_batch(CACHE_SCHEMA_SQL).map_err(map_sqlite_err)?;
     tx.execute_batch(CACHE_V2_MIGRATION_SQL)
+        .map_err(map_sqlite_err)?;
+    tx.execute_batch(CACHE_V3_MIGRATION_SQL)
         .map_err(map_sqlite_err)?;
     tx.execute_batch(&format!("PRAGMA user_version = {LATEST_CACHE_SCHEMA_VERSION};"))
         .map_err(map_sqlite_err)?;
@@ -1133,7 +1404,174 @@ pub fn check_safe_rev(rev: i64) -> AppResult<i64> {
     Ok(rev)
 }
 
+/// Default sections JSON seeded for bootstrap home boards (§1.2).
+pub const DEFAULT_BOARD_SECTIONS_JSON: &str = r#"[{"sectionId":"sec-resume","title":"继续观看","style":"fullWidthWatchProgress","visible":true,"maxItems":20,"source":{"kind":"drivemby","preset":"resume"}},{"sectionId":"sec-latest","title":"最近添加","style":"fullWidthPoster","visible":true,"maxItems":20,"source":{"kind":"drivemby","preset":"latest"}},{"sectionId":"sec-library","title":"电影与剧集","style":"posterWall","visible":true,"maxItems":30,"source":{"kind":"drivemby","preset":"movies"}}]"#;
+
 impl Db {
+    /// Idempotent startup bootstrap (§1.2):
+    /// - Ensures at least one environment (`env-default`) and one home board (`board-default`) exist.
+    /// - Repairs missing `active_board_id` or `interface.activeEnvironmentId`.
+    /// - Cleans up orphaned avatar files inside `%LOCALAPPDATA%/avatars/`.
+    pub async fn ensure_bootstrap_defaults(&self) -> AppResult<()> {
+        let now = now_unix_ms();
+        let live_avatars: Vec<String> = self
+            .write(move |tx| {
+                let mut stmt = tx
+                    .prepare("SELECT id, active_board_id FROM environments ORDER BY sort_order ASC, created_at ASC")
+                    .map_err(map_sqlite_err)?;
+                let mut envs: Vec<(String, Option<String>)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(map_sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sqlite_err)?;
+                drop(stmt);
+
+                if envs.is_empty() {
+                    tx.execute(
+                        "INSERT INTO environments (
+                            id, name, avatar_id, custom_avatar_path, active_board_id,
+                            sidebar_config_json, last_route_json, sort_order, rev, created_at, modified_at
+                         ) VALUES ('env-default', '默认环境', 'avatar-1', NULL, 'board-default', '{}', '{\"name\":\"home\"}', 0, 1, ?1, ?1)",
+                        rusqlite::params![now],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    tx.execute(
+                        "INSERT INTO home_boards (
+                            id, environment_id, name, source_type, source_url, locked, schema_version,
+                            sections_json, last_synced_at, last_sync_error, sort_order, rev, created_at, modified_at
+                         ) VALUES ('board-default', 'env-default', '首页', 'custom', NULL, 0, 1, ?1, NULL, NULL, 0, 1, ?2, ?2)",
+                        rusqlite::params![DEFAULT_BOARD_SECTIONS_JSON, now],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    envs.push(("env-default".to_string(), Some("board-default".to_string())));
+                } else {
+                    for (env_id, active_board_id) in &envs {
+                        let mut bstmt = tx
+                            .prepare("SELECT id FROM home_boards WHERE environment_id = ?1 ORDER BY sort_order ASC, created_at ASC")
+                            .map_err(map_sqlite_err)?;
+                        let board_ids: Vec<String> = bstmt
+                            .query_map([env_id], |r| r.get(0))
+                            .map_err(map_sqlite_err)?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(map_sqlite_err)?;
+                        drop(bstmt);
+
+                        if board_ids.is_empty() {
+                            let board_default_taken: bool = tx
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM home_boards WHERE id = 'board-default')",
+                                    [],
+                                    |r| r.get::<_, i64>(0),
+                                )
+                                .map_err(map_sqlite_err)?
+                                != 0;
+                            let new_board_id = if env_id == "env-default" && !board_default_taken {
+                                "board-default".to_string()
+                            } else {
+                                format!("board-{}", uuid::Uuid::new_v4())
+                            };
+                            tx.execute(
+                                "INSERT INTO home_boards (
+                                    id, environment_id, name, source_type, source_url, locked, schema_version,
+                                    sections_json, last_synced_at, last_sync_error, sort_order, rev, created_at, modified_at
+                                 ) VALUES (?1, ?2, '首页', 'custom', NULL, 0, 1, ?3, NULL, NULL, 0, 1, ?4, ?4)",
+                                rusqlite::params![new_board_id, env_id, DEFAULT_BOARD_SECTIONS_JSON, now],
+                            )
+                            .map_err(map_sqlite_err)?;
+                            tx.execute(
+                                "UPDATE environments SET active_board_id = ?1, modified_at = ?2 WHERE id = ?3",
+                                rusqlite::params![new_board_id, now, env_id],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        } else {
+                            let valid = active_board_id
+                                .as_deref()
+                                .is_some_and(|bid| board_ids.iter().any(|x| x == bid));
+                            if !valid {
+                                tx.execute(
+                                    "UPDATE environments SET active_board_id = ?1, modified_at = ?2 WHERE id = ?3",
+                                    rusqlite::params![&board_ids[0], now, env_id],
+                                )
+                                .map_err(map_sqlite_err)?;
+                            }
+                        }
+                    }
+                }
+
+                // Ensure `app_settings["interface.activeEnvironmentId"]` points to an existing environment.
+                let first_env_id = envs[0].0.clone();
+                let cur_active_json: Option<String> = tx
+                    .query_row(
+                        "SELECT value_json FROM app_settings WHERE key = 'interface.activeEnvironmentId'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let active_valid = cur_active_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Option<String>>(s).ok().flatten())
+                    .is_some_and(|eid| envs.iter().any(|(id, _)| id == &eid));
+                if !active_valid {
+                    let encoded = serde_json::to_string(&first_env_id)
+                        .map_err(|e| AppError::internal(e.to_string()))?;
+                    tx.execute(
+                        "INSERT INTO app_settings (key, value_json, rev, modified_at)
+                         VALUES ('interface.activeEnvironmentId', ?1, 1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET
+                             value_json = excluded.value_json,
+                             rev = rev + 1,
+                             modified_at = excluded.modified_at",
+                        rusqlite::params![encoded, now],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+
+                let mut astmt = tx
+                    .prepare("SELECT custom_avatar_path FROM environments WHERE custom_avatar_path IS NOT NULL")
+                    .map_err(map_sqlite_err)?;
+                let avatars: Vec<String> = astmt
+                    .query_map([], |r| r.get(0))
+                    .map_err(map_sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sqlite_err)?;
+                Ok(avatars)
+            })
+            .await?;
+
+        // Clean orphan avatar files in `%LOCALAPPDATA%/avatars/` (never follow symlinks).
+        let avatars_dir = self.data_dir().join("avatars");
+        tokio::task::spawn_blocking(move || {
+            let Ok(meta) = fs::symlink_metadata(&avatars_dir) else {
+                return;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return;
+            }
+            let live_set: std::collections::HashSet<String> = live_avatars.into_iter().collect();
+            let Ok(entries) = fs::read_dir(&avatars_dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(m) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if m.file_type().is_symlink() || !m.is_file() {
+                    continue;
+                }
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if !live_set.contains(fname) {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("Avatar GC task failed: {e}")))?;
+
+        Ok(())
+    }
+
     /// Collect all live secret references currently referenced in `rex.db` for orphan GC.
     pub async fn collect_referenced_secret_refs(&self) -> AppResult<Vec<String>> {
         self.read(|conn| {
@@ -1145,6 +1583,8 @@ impl Db {
                 "SELECT token_ref FROM agent_bindings WHERE token_ref IS NOT NULL",
                 "SELECT secret_ref FROM module_global_params WHERE secret_ref IS NOT NULL",
                 "SELECT api_key_ref FROM tmdb_config WHERE api_key_ref IS NOT NULL",
+                "SELECT secret_ref FROM service_configs WHERE secret_ref IS NOT NULL",
+                "SELECT secondary_secret_ref FROM service_configs WHERE secondary_secret_ref IS NOT NULL",
             ];
             for sql in queries {
                 let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
@@ -1290,6 +1730,89 @@ impl Db {
                 rev: next_rev,
                 modified_at: now,
             })
+        })
+        .await
+    }
+
+    /// Atomically upsert a batch of settings in a single `BEGIN IMMEDIATE` transaction.
+    /// Each tuple is `(key, canonical_value_json, expected_rev)`.
+    pub async fn set_settings_batch_raw(
+        &self,
+        items: Vec<(String, String, Option<i64>)>,
+    ) -> AppResult<Vec<SettingRecord>> {
+        for (_, _, expected_rev) in &items {
+            if let Some(rev) = *expected_rev {
+                check_safe_rev(rev)?;
+            }
+        }
+        let now = now_unix_ms();
+        self.write(move |tx| {
+            let mut results = Vec::with_capacity(items.len());
+            for (key, value_json, expected_rev) in items {
+                let existing: Option<i64> = tx
+                    .query_row(
+                        "SELECT rev FROM app_settings WHERE key = ?1",
+                        [&key],
+                        |r| r.get(0),
+                    )
+                    .ok();
+
+                let next_rev = match (existing, expected_rev) {
+                    (None, None | Some(0)) => {
+                        tx.execute(
+                            "INSERT INTO app_settings (key, value_json, rev, modified_at) VALUES (?1, ?2, 1, ?3)",
+                            rusqlite::params![&key, &value_json, now],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        1
+                    }
+                    (None, Some(_)) => {
+                        return Err(AppError::storage_conflict(0));
+                    }
+                    (Some(cur), Some(exp)) => {
+                        if cur >= MAX_JS_SAFE_REV {
+                            return Err(AppError::internal("Setting revision overflow"));
+                        }
+                        let changed = tx
+                            .execute(
+                                "UPDATE app_settings SET value_json = ?1, rev = rev + 1, modified_at = ?2 WHERE key = ?3 AND rev = ?4",
+                                rusqlite::params![&value_json, now, &key, exp],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        if changed == 0 {
+                            let current_rev: i64 = tx
+                                .query_row(
+                                    "SELECT rev FROM app_settings WHERE key = ?1",
+                                    [&key],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(cur);
+                            return Err(AppError::storage_conflict(current_rev));
+                        }
+                        exp + 1
+                    }
+                    (Some(cur), None) => {
+                        if cur >= MAX_JS_SAFE_REV {
+                            return Err(AppError::internal("Setting revision overflow"));
+                        }
+                        tx.execute(
+                            "UPDATE app_settings SET value_json = ?1, rev = rev + 1, modified_at = ?2 WHERE key = ?3",
+                            rusqlite::params![&value_json, now, &key],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        cur + 1
+                    }
+                };
+
+                let value = serde_json::from_str(&value_json).unwrap_or(serde_json::Value::Null);
+                results.push(SettingRecord {
+                    key,
+                    value,
+                    rev: next_rev,
+                    modified_at: now,
+                });
+            }
+            Ok(results)
         })
         .await
     }

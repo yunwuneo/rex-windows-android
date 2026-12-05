@@ -4,7 +4,7 @@ pub mod media_client;
 pub mod models;
 pub mod sync;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use reqwest::Client;
@@ -14,14 +14,19 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::{now_unix_ms, require_window_label, AppError, AppResult};
+use crate::sources::raw_files::emit_library_source_changed;
 use crate::storage::db::{CatalogRow, Db};
 use crate::storage::secrets::SecretStore;
+use crate::workspace::service_config::{
+    list_service_configs_db, parse_proxy_url, ReverseProxyConfig,
+};
 use media_client::{
-    build_http_clients, normalize_base_url, probe_server, DrivembySession, ProbeResult,
+    build_api_client, build_http_clients, normalize_base_url, probe_server, DrivembySession,
+    ProbeResult,
 };
 use models::{
-    CatalogView, ItemDto, ItemListDto, ItemsQueryParams, MediaSourceDto, PlaybackHistoryDto,
-    PlaybackInfoDto, UserDataDto,
+    CatalogView, GenreListDto, ItemDto, ItemListDto, ItemsQueryParams, MediaSourceDto,
+    PersonDetailDto, PlaybackHistoryDto, PlaybackInfoDto, UpcomingListDto, UserDataDto,
 };
 
 /// Process-wide registry managing one `DrivembySession` per configured catalog.
@@ -32,8 +37,14 @@ pub struct DrivembyRegistry {
     api_client: Client,
     anon_https_client: Client,
     anon_http_client: Client,
-    sessions: Arc<RwLock<HashMap<String, Arc<DrivembySession>>>>,
+    sessions: Arc<RwLock<SessionCache>>,
     app_handle: Option<AppHandle>,
+}
+
+#[derive(Default)]
+struct SessionCache {
+    generation: u64,
+    catalogs: HashMap<String, Arc<DrivembySession>>,
 }
 
 impl DrivembyRegistry {
@@ -45,7 +56,7 @@ impl DrivembyRegistry {
             api_client,
             anon_https_client,
             anon_http_client,
-            sessions: Arc::new(RwLock::new(HashMap::new())),
+            sessions: Arc::new(RwLock::new(SessionCache::default())),
             app_handle,
         })
     }
@@ -67,73 +78,107 @@ impl DrivembyRegistry {
         &self,
         catalog_id: &str,
     ) -> AppResult<Option<Arc<DrivembySession>>> {
-        if let Some(existing) = self
-            .sessions
-            .read()
-            .ok()
-            .and_then(|map| map.get(catalog_id).cloned())
-        {
-            return Ok(Some(existing));
+        loop {
+            let generation = {
+                let cache = self.sessions.read().unwrap_or_else(|p| p.into_inner());
+                if let Some(session) = cache.catalogs.get(catalog_id) {
+                    return Ok(Some(session.clone()));
+                }
+                cache.generation
+            };
+            let Some(row) = self.db.get_catalog(catalog_id).await? else {
+                return Ok(None);
+            };
+            let session = self.build_ephemeral_session(&row).await;
+            let mut cache = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+            if generation != cache.generation {
+                continue;
+            }
+            return Ok(Some(
+                cache
+                    .catalogs
+                    .entry(catalog_id.to_string())
+                    .or_insert(session?)
+                    .clone(),
+            ));
         }
-
-        let Some(row) = self.db.get_catalog(catalog_id).await? else {
-            return Ok(None);
-        };
-
-        let session = Arc::new(
-            DrivembySession::from_catalog(
-                &row,
-                self.api_client.clone(),
-                self.anon_client_for(row.allow_http),
-                self.db.clone(),
-                self.secrets.clone(),
-                self.app_handle.clone(),
-            )
-            .await,
-        );
-
-        let mut map = self.sessions.write().unwrap_or_else(|p| p.into_inner());
-        let entry = map
-            .entry(catalog_id.to_string())
-            .or_insert_with(|| session.clone());
-        Ok(Some(entry.clone()))
     }
 
     pub async fn require_session(&self, catalog_id: &str) -> AppResult<Arc<DrivembySession>> {
-        self.get_or_load_session(catalog_id)
-            .await?
-            .ok_or_else(|| {
-                AppError::non_retryable(
-                    "drivemby.catalogNotFound",
-                    format!("Drivemby catalog '{catalog_id}' not found"),
-                )
-            })
+        self.get_or_load_session(catalog_id).await?.ok_or_else(|| {
+            AppError::non_retryable(
+                "drivemby.catalogNotFound",
+                format!("Drivemby catalog '{catalog_id}' not found"),
+            )
+        })
     }
 
     pub fn evict_session(&self, catalog_id: &str) {
-        if let Ok(mut map) = self.sessions.write() {
-            map.remove(catalog_id);
+        let mut cache = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.catalogs.remove(catalog_id);
+    }
+
+    pub(crate) fn invalidate_proxy_sessions(&self, catalog_ids: Option<&HashSet<String>>) {
+        let mut cache = self.sessions.write().unwrap_or_else(|p| p.into_inner());
+        cache.generation = cache.generation.wrapping_add(1);
+        match catalog_ids {
+            Some(ids) => cache.catalogs.retain(|id, _| !ids.contains(id)),
+            None => cache.catalogs.clear(),
         }
     }
 
-    pub async fn build_ephemeral_session(&self, row: &CatalogRow) -> Arc<DrivembySession> {
-        Arc::new(
+    async fn api_client_for(&self, catalog_id: &str) -> AppResult<Client> {
+        let enabled = self
+            .db
+            .get_setting_raw("proxy.enabled")
+            .await?
+            .is_some_and(|record| record.value.as_bool() == Some(true));
+        if !enabled {
+            return Ok(self.api_client.clone());
+        }
+        for row in list_service_configs_db(&self.db, Some("reverse_proxy".into())).await? {
+            let Ok(config) = serde_json::from_value::<ReverseProxyConfig>(row.config) else {
+                continue;
+            };
+            if config.enabled != Some(true)
+                || !config
+                    .bound_catalog_ids
+                    .is_some_and(|ids| ids.iter().any(|id| id == catalog_id))
+            {
+                continue;
+            }
+            let url = parse_proxy_url(config.proxy_url.as_deref().unwrap_or_default())?;
+            let mut proxy = reqwest::Proxy::all(url)
+                .map_err(|_| {
+                    AppError::non_retryable("service.proxyInvalidUrl", "Invalid catalog proxy URL")
+                })?
+                .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.0/8,::1"));
+            if let Some(reference) = row.secret_ref {
+                let password = self.secrets.get(&reference).await?;
+                proxy = proxy.basic_auth(
+                    config.username.as_deref().unwrap_or_default(),
+                    password.as_str(),
+                );
+            }
+            return build_api_client(Some(proxy));
+        }
+        Ok(self.api_client.clone())
+    }
+
+    async fn build_ephemeral_session(&self, row: &CatalogRow) -> AppResult<Arc<DrivembySession>> {
+        let client = self.api_client_for(&row.id).await?;
+        Ok(Arc::new(
             DrivembySession::from_catalog(
                 row,
-                self.api_client.clone(),
+                client,
                 self.anon_client_for(row.allow_http),
                 self.db.clone(),
                 self.secrets.clone(),
                 self.app_handle.clone(),
             )
             .await,
-        )
-    }
-
-    pub fn replace_session(&self, catalog_id: String, session: Arc<DrivembySession>) {
-        if let Ok(mut map) = self.sessions.write() {
-            map.insert(catalog_id, session);
-        }
+        ))
     }
 }
 
@@ -218,6 +263,7 @@ pub async fn drivemby_catalog_list(
 /// Create or authenticate a Drivemby catalog with email + connection password.
 #[tauri::command]
 pub async fn drivemby_login(
+    app: AppHandle,
     window: WebviewWindow,
     db: State<'_, Db>,
     registry: State<'_, DrivembyRegistry>,
@@ -237,11 +283,7 @@ pub async fn drivemby_login(
 
     let allow_http = input.allow_http.unwrap_or(false);
 
-    if let Some(existing_id) = input
-        .catalog_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(existing_id) = input.catalog_id.as_deref().filter(|s| !s.trim().is_empty()) {
         let existing = db.get_catalog(existing_id).await?.ok_or_else(|| {
             AppError::non_retryable("drivemby.catalogNotFound", "Catalog not found")
         })?;
@@ -270,6 +312,7 @@ pub async fn drivemby_login(
                     .get_catalog(&existing.id)
                     .await?
                     .ok_or_else(|| AppError::internal("Catalog missing after metadata update"))?;
+                emit_library_source_changed(&app, "catalog", "updated", updated.id.clone());
                 return Ok(CatalogView::from(updated));
             }
             return Err(AppError::invalid_arg(
@@ -277,11 +320,16 @@ pub async fn drivemby_login(
             ));
         }
 
-        let resolved_url =
-            match probe_server(registry.api_client(), &input.server_url, allow_http).await {
-                Ok(p) => p.resolved_base_url,
-                Err(_) => normalize_base_url(&input.server_url, allow_http)?,
-            };
+        let resolved_url = match probe_server(
+            &registry.api_client_for(existing_id).await?,
+            &input.server_url,
+            allow_http,
+        )
+        .await
+        {
+            Ok(p) => p.resolved_base_url,
+            Err(_) => normalize_base_url(&input.server_url, allow_http)?,
+        };
 
         let mut provisional = existing.clone();
         provisional.name = updated_name.clone();
@@ -292,7 +340,7 @@ pub async fn drivemby_login(
         provisional.prefer_original_strm = updated_prefer_strm;
 
         // Authenticate against the updated endpoint first; if auth fails, existing DB row & session stay intact.
-        let session = registry.build_ephemeral_session(&provisional).await;
+        let session = registry.build_ephemeral_session(&provisional).await?;
         session
             .authenticate_with_password(&email, password, &updated_name)
             .await?;
@@ -307,13 +355,14 @@ pub async fn drivemby_login(
             updated_prefer_strm,
         )
         .await?;
-        registry.replace_session(existing.id.clone(), session);
+        registry.evict_session(&existing.id);
         sync_worker.wake();
 
         let updated = db
             .get_catalog(&existing.id)
             .await?
             .ok_or_else(|| AppError::internal("Catalog missing after login"))?;
+        emit_library_source_changed(&app, "catalog", "updated", updated.id.clone());
         return Ok(CatalogView::from(updated));
     }
 
@@ -323,11 +372,11 @@ pub async fn drivemby_login(
         ));
     }
 
-    let resolved_url = match probe_server(registry.api_client(), &input.server_url, allow_http).await
-    {
-        Ok(p) => p.resolved_base_url,
-        Err(_) => normalize_base_url(&input.server_url, allow_http)?,
-    };
+    let resolved_url =
+        match probe_server(registry.api_client(), &input.server_url, allow_http).await {
+            Ok(p) => p.resolved_base_url,
+            Err(_) => normalize_base_url(&input.server_url, allow_http)?,
+        };
 
     let catalog_id = Uuid::new_v4().to_string();
     let catalog_name = input
@@ -377,12 +426,14 @@ pub async fn drivemby_login(
         .get_catalog(&catalog_id)
         .await?
         .ok_or_else(|| AppError::internal("Catalog missing after login"))?;
+    emit_library_source_changed(&app, "catalog", "created", updated.id.clone());
     Ok(CatalogView::from(updated))
 }
 
 /// Update password for an existing catalog (clears sticky `PasswordInvalid` state).
 #[tauri::command]
 pub async fn drivemby_update_password(
+    app: AppHandle,
     window: WebviewWindow,
     db: State<'_, Db>,
     registry: State<'_, DrivembyRegistry>,
@@ -421,17 +472,23 @@ pub async fn drivemby_update_password(
         .get_catalog(&input.catalog_id)
         .await?
         .ok_or_else(|| AppError::internal("Catalog missing after password update"))?;
+    emit_library_source_changed(&app, "catalog", "updated", updated.id.clone());
     Ok(CatalogView::from(updated))
 }
 
 /// Update catalog display metadata (`name`, `preferOriginalStrm`) without forcing re-login (M7).
 #[tauri::command]
 pub async fn drivemby_update_catalog_meta(
+    app: AppHandle,
     window: WebviewWindow,
     db: State<'_, Db>,
     input: DrivembyUpdateCatalogMetaInput,
 ) -> AppResult<CatalogView> {
-    require_window_label(&window, &["main", "settings"], "drivemby_update_catalog_meta")?;
+    require_window_label(
+        &window,
+        &["main", "settings"],
+        "drivemby_update_catalog_meta",
+    )?;
     let existing = db
         .get_catalog(&input.catalog_id)
         .await?
@@ -452,6 +509,7 @@ pub async fn drivemby_update_catalog_meta(
         .get_catalog(&existing.id)
         .await?
         .ok_or_else(|| AppError::internal("Catalog missing after metadata update"))?;
+    emit_library_source_changed(&app, "catalog", "updated", updated.id.clone());
     Ok(CatalogView::from(updated))
 }
 
@@ -470,6 +528,7 @@ pub async fn drivemby_logout(
 /// Delete a catalog: remove DB row FIRST, then delete CredMan password/token credentials (§3).
 #[tauri::command]
 pub async fn drivemby_catalog_delete(
+    app: AppHandle,
     window: WebviewWindow,
     db: State<'_, Db>,
     secrets: State<'_, SecretStore>,
@@ -481,7 +540,9 @@ pub async fn drivemby_catalog_delete(
         let _ = session.logout().await;
     }
     registry.evict_session(&catalog_id);
-    if let Some(deleted) = db.delete_catalog(catalog_id).await? {
+    if let Some(deleted) = db.delete_catalog(catalog_id.clone()).await? {
+        registry.evict_session(&catalog_id);
+        emit_library_source_changed(&app, "catalog", "deleted", catalog_id);
         if let Some(pw_ref) = deleted.password_ref {
             let _ = secrets.delete(&pw_ref).await;
         }
@@ -735,6 +796,75 @@ pub async fn drivemby_get_playback_info(
         play_session_id: wire.play_session_id,
         error_code: wire.error_code,
     })
+}
+
+#[tauri::command]
+pub async fn drivemby_get_similar(
+    window: WebviewWindow,
+    registry: State<'_, DrivembyRegistry>,
+    catalog_id: String,
+    item_id: String,
+    limit: Option<u32>,
+) -> AppResult<ItemListDto> {
+    require_window_label(&window, &["main"], "drivemby_get_similar")?;
+    let session = registry.require_session(&catalog_id).await?;
+    session.get_similar(&item_id, limit).await
+}
+
+#[tauri::command]
+pub async fn drivemby_get_person_detail(
+    window: WebviewWindow,
+    registry: State<'_, DrivembyRegistry>,
+    catalog_id: String,
+    person_id: String,
+) -> AppResult<PersonDetailDto> {
+    require_window_label(&window, &["main"], "drivemby_get_person_detail")?;
+    let session = registry.require_session(&catalog_id).await?;
+    session.get_person_detail(&person_id).await
+}
+
+#[tauri::command]
+pub async fn drivemby_get_person_items(
+    window: WebviewWindow,
+    registry: State<'_, DrivembyRegistry>,
+    catalog_id: String,
+    person_id: String,
+    params: Option<ItemsQueryParams>,
+) -> AppResult<ItemListDto> {
+    require_window_label(&window, &["main"], "drivemby_get_person_items")?;
+    let session = registry.require_session(&catalog_id).await?;
+    session
+        .get_person_items(&person_id, &params.unwrap_or_default())
+        .await
+}
+
+#[tauri::command]
+pub async fn drivemby_get_upcoming(
+    window: WebviewWindow,
+    registry: State<'_, DrivembyRegistry>,
+    catalog_id: String,
+    start_index: Option<i64>,
+    limit: Option<u32>,
+) -> AppResult<UpcomingListDto> {
+    require_window_label(&window, &["main"], "drivemby_get_upcoming")?;
+    let session = registry.require_session(&catalog_id).await?;
+    session.get_upcoming(start_index, limit).await
+}
+
+#[tauri::command]
+pub async fn drivemby_get_genres(
+    window: WebviewWindow,
+    registry: State<'_, DrivembyRegistry>,
+    catalog_id: String,
+    parent_id: Option<String>,
+    start_index: Option<i64>,
+    limit: Option<u32>,
+) -> AppResult<GenreListDto> {
+    require_window_label(&window, &["main"], "drivemby_get_genres")?;
+    let session = registry.require_session(&catalog_id).await?;
+    session
+        .get_genres(parent_id.as_deref(), start_index, limit)
+        .await
 }
 
 /// Re-export `ImageProxyService` for `rex-img://` protocol handler registration in `lib.rs`.

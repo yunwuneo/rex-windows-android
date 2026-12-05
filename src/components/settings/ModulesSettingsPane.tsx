@@ -1,19 +1,30 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  FileCode2,
-  FolderGit2,
-  KeyRound,
-  Link2,
-  Play,
-  RefreshCw,
-  RotateCcw,
-  Settings2,
-  ShieldAlert,
-  Trash2,
-  Upload,
-} from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { InlineBanner } from "@/components/ui/Primitives";
-import type { Locale } from "@/i18n";
+  AlertTriangleIcon,
+  FileJsonIcon,
+  FileTextIcon,
+  KeyIcon,
+  LinkIcon,
+  PlayIcon,
+  RefreshIcon,
+  RotateCcwIcon,
+  ShieldIcon,
+  SlidersIcon,
+  TrashIcon,
+  UploadIcon,
+} from "@/design-system/icons";
+import { Dialog } from "@/components/ui/Dialog";
+import { DragHandle, useListDrag } from "@/components/ui/DragHandle";
+import {
+  Button,
+  IconButton,
+  InlineBanner,
+  SpecBadge,
+} from "@/components/ui/Primitives";
+import { SegmentedControl } from "@/components/ui/SegmentedControl";
+import { Select } from "@/components/ui/Select";
+import { Switch } from "@/components/ui/Switch";
+import { dictionaries, type Locale } from "@/i18n";
 import { getLocalizedErrorMessage, parseAppError } from "@/lib/errors";
 import {
   isTauriRuntime,
@@ -29,6 +40,7 @@ import {
   rexscriptListSources,
   rexscriptRefreshSource,
   rexscriptRemoveSource,
+  rexscriptReorderModules,
   rexscriptRollbackModule,
   rexscriptSetModuleEnabled,
   rexscriptSetModuleParams,
@@ -37,6 +49,7 @@ import {
   rexscriptUninstallModule,
   rexscriptUpdateModule,
 } from "@/lib/tauri";
+import { useEnvironmentStore } from "@/stores/environmentStore";
 import { useToastStore } from "@/stores/toastStore";
 import type {
   InstalledModuleDto,
@@ -55,8 +68,16 @@ interface ModulesSettingsPaneProps {
   locale: Locale;
 }
 
+/**
+ * Pane 10: RexScript Modules Management (Upgraded for Phase 4 Spec §9.2).
+ * Zero lucide-react icons, semantic tokens only, DragHandle reorder (`rexscriptReorderModules`),
+ * duplicate widgetId conflict warning, home board reference counts & uninstall impact confirmation.
+ */
 export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
   const pushToast = useToastStore((s) => s.push);
+  const boardsByEnv = useEnvironmentStore((s) => s.boardsByEnv);
+  const environments = useEnvironmentStore((s) => s.environments);
+  const t = dictionaries[locale];
   const zh = locale === "zh-Hans";
 
   const [modules, setModules] = useState<InstalledModuleDto[]>([]);
@@ -78,7 +99,7 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
   const [importing, setImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Module params editor state (captures initial `rev` on open for optimistic CAS, Medium 4)
+  // Module params editor state
   const [editingParamsFor, setEditingParamsFor] = useState<string | null>(null);
   const [editingParamsRev, setEditingParamsRev] = useState<number | null>(null);
   const [paramsList, setParamsList] = useState<ModuleParamValueDto[]>([]);
@@ -95,9 +116,50 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
   const [testResult, setTestResult] = useState<TestInvokeResultDto | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
 
-  // Cache state
+  // Cache & Uninstall confirm state
   const [includeSharedCache, setIncludeSharedCache] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [uninstallTarget, setUninstallTarget] =
+    useState<InstalledModuleDto | null>(null);
+
+  // Compute duplicate widgetIds and home board references per module
+  const duplicateWidgetIds = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of modules) {
+      counts.set(m.widgetId, (counts.get(m.widgetId) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [id, c] of counts) {
+      if (c > 1) dups.add(id);
+    }
+    return dups;
+  }, [modules]);
+
+  const boardRefsByModule = useMemo(() => {
+    const map = new Map<string, Map<string, string>>();
+    const allBoards = environments.flatMap((env) => boardsByEnv[env.id] ?? []);
+    for (const board of allBoards) {
+      for (const sec of board.sections) {
+        const source = sec.source;
+        if (source.kind !== "rexscript" && source.kind !== "rexscript_module") continue;
+        const keys = [source.kind === "rexscript" ? source.installId : undefined, source.widgetId].filter(
+          (k): k is string => Boolean(k),
+        );
+        for (const k of keys) {
+          const references = map.get(k) ?? new Map<string, string>();
+          references.set(board.id, board.name);
+          map.set(k, references);
+        }
+      }
+    }
+    return map;
+  }, [boardsByEnv, environments]);
+
+  const getAffectedBoards = (mod: InstalledModuleDto) => {
+    const byInstall = boardRefsByModule.get(mod.installId) ?? [];
+    const byWidget = boardRefsByModule.get(mod.widgetId) ?? [];
+    return [...new Map([...byInstall, ...byWidget])];
+  };
 
   const reloadAll = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -147,6 +209,24 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
       tone: "danger",
     });
   };
+
+  // --- Reorder Handler ---
+  const handleMoveModule = async (idx: number, delta: number) => {
+    const target = idx + delta;
+    if (delta === 0 || target < 0 || target >= modules.length) return;
+    const next = [...modules];
+    const [moved] = next.splice(idx, 1);
+    next.splice(target, 0, moved);
+    setModules(next);
+    try {
+      await rexscriptReorderModules(next.map((m) => m.installId));
+    } catch (err) {
+      showError(err);
+      void reloadAll();
+    }
+  };
+
+  const moduleDrag = useListDrag(modules.map((module) => module.installId), handleMoveModule);
 
   // --- TMDB Handlers ---
   const handleSaveTmdb = async (clearKey = false) => {
@@ -296,7 +376,7 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
     }
   };
 
-  const handleUninstallModule = async (mod: InstalledModuleDto) => {
+  const executeUninstallModule = async (mod: InstalledModuleDto) => {
     setBusyId(mod.installId);
     try {
       await rexscriptUninstallModule(mod.installId);
@@ -305,6 +385,7 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
         setEditingParamsRev(null);
       }
       if (testingFor === mod.installId) setTestingFor(null);
+      setUninstallTarget(null);
       pushToast({
         message: zh
           ? `已卸载模块「${mod.title}」`
@@ -317,6 +398,10 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
     } finally {
       setBusyId(null);
     }
+  };
+
+  const requestUninstallModule = (mod: InstalledModuleDto) => {
+    setUninstallTarget(mod);
   };
 
   // --- Module Parameters Editor ---
@@ -485,23 +570,19 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
   };
 
   return (
-    <div className="space-y-6">
+    <div data-testid="settings-pane-modules" className="space-y-6">
       {/* 1. TMDB Bridge Config Card */}
       <section className="rex-card space-y-4 p-5">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <KeyRound size={17} className="text-accent" />
-            <h2 className="text-[15px] font-semibold">
-              {zh ? "TMDB 桥配置（Widget.tmdb.get）" : "TMDB Bridge (Widget.tmdb.get)"}
+            <KeyIcon size={17} className="text-accent" />
+            <h2 className="text-[16px] font-semibold">
+              {zh
+                ? "TMDB 桥配置（Widget.tmdb.get）"
+                : "TMDB Bridge (Widget.tmdb.get)"}
             </h2>
           </div>
-          <span
-            className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-              tmdb.apiKeyIsSet
-                ? "bg-accent-soft text-accent"
-                : "bg-group text-fg-subtle"
-            }`}
-          >
+          <SpecBadge tone={tmdb.apiKeyIsSet ? "accent" : "default"}>
             {tmdb.apiKeyIsSet
               ? zh
                 ? "已配置 API Key"
@@ -509,7 +590,7 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
               : zh
                 ? "未配置"
                 : "Not Configured"}
-          </span>
+          </SpecBadge>
         </div>
 
         <div className="grid gap-3">
@@ -532,7 +613,7 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
                     ? "输入 TMDB API Key"
                     : "Enter TMDB API Key"
               }
-              className="h-9 w-full rounded-control border border-line bg-group px-3 text-[13px] text-fg outline-none focus:border-accent"
+              className="h-9 w-full rounded-control border border-line bg-group px-3 text-[14px] text-fg outline-none focus:border-accent"
             />
           </label>
 
@@ -547,7 +628,7 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
               value={tmdbProxyInput}
               onChange={(e) => setTmdbProxyInput(e.target.value)}
               placeholder="https://tmdb-proxy.example.com/3"
-              className="h-9 w-full rounded-control border border-line bg-group px-3 text-[13px] text-fg outline-none focus:border-accent"
+              className="h-9 w-full rounded-control border border-line bg-group px-3 text-[14px] text-fg outline-none focus:border-accent"
             />
           </label>
 
@@ -568,60 +649,61 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={savingTmdb}
+          <Button
+            variant="primary"
+            size="sm"
+            loading={savingTmdb}
             onClick={() => void handleSaveTmdb(false)}
-            className="h-8 cursor-pointer rounded-control bg-accent px-3.5 text-[12px] font-semibold text-white disabled:opacity-50"
           >
             {zh ? "保存 TMDB 配置" : "Save TMDB Config"}
-          </button>
+          </Button>
           {tmdb.apiKeyIsSet && (
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="sm"
               disabled={savingTmdb}
               onClick={() => void handleSaveTmdb(true)}
-              className="h-8 cursor-pointer rounded-control border border-line bg-group px-3 text-[12px] font-medium text-fg-muted hover:text-fg disabled:opacity-50"
             >
               {zh ? "清除 Key" : "Clear Key"}
-            </button>
+            </Button>
           )}
         </div>
       </section>
 
       {/* 2. Import Module / Source Card */}
       <section className="rex-card space-y-4 p-5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-[15px] font-semibold">
-            {zh ? "导入 RexScript 模块（v0.0.6）" : "Import RexScript Module (v0.0.6)"}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-[16px] font-semibold">
+            {zh
+              ? "导入 RexScript 模块（v0.0.6）"
+              : "Import RexScript Module (v0.0.6)"}
           </h2>
-          <div className="flex gap-1 rounded-control bg-group p-0.5">
-            {(
-              [
-                ["url", zh ? "单脚本链接" : "Script URL", Link2],
-                ["source", zh ? "模块源 JSON" : "Source JSON", FolderGit2],
-                ["local", zh ? "本地 .js" : "Local .js", FileCode2],
-              ] as const
-            ).map(([tab, label, Icon]) => (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setImportTab(tab)}
-                className={`flex h-7 cursor-pointer items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium transition-colors ${
-                  importTab === tab
-                    ? "bg-surface text-accent shadow-xs"
-                    : "text-fg-muted hover:text-fg"
-                }`}
-              >
-                <Icon size={13} />
-                {label}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl<ImportTab>
+            size="sm"
+            value={importTab}
+            onChange={setImportTab}
+            options={[
+              {
+                value: "url",
+                label: zh ? "单脚本链接" : "Script URL",
+                icon: <LinkIcon size={13} />,
+              },
+              {
+                value: "source",
+                label: zh ? "模块源 JSON" : "Source JSON",
+                icon: <FileJsonIcon size={13} />,
+              },
+              {
+                value: "local",
+                label: zh ? "本地 .js" : "Local .js",
+                icon: <FileTextIcon size={13} />,
+              },
+            ]}
+          />
         </div>
 
         {importTab === "local" ? (
-          <div className="flex items-center justify-between rounded-control border border-dashed border-line-strong bg-group/40 p-4">
+          <div className="flex items-center justify-between gap-4 rounded-control border border-dashed border-line-strong bg-group/40 p-4">
             <div className="text-[12px] text-fg-muted">
               {zh
                 ? "选择本机 UTF-8 `.js` 插件脚本，系统将在隔离探测 VM 中校验 WidgetMetadata 与入口函数后原子安装。"
@@ -634,15 +716,15 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
               onChange={(e) => void handleLocalFileChange(e)}
               className="hidden"
             />
-            <button
-              type="button"
-              disabled={importing}
+            <Button
+              variant="primary"
+              size="sm"
+              loading={importing}
+              leftIcon={<UploadIcon size={13} />}
               onClick={() => fileInputRef.current?.click()}
-              className="ml-4 flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-control bg-accent px-3.5 text-[12px] font-semibold text-white disabled:opacity-50"
             >
-              <Upload size={13} />
               {zh ? "选择 .js 文件" : "Choose .js File"}
-            </button>
+            </Button>
           </div>
         ) : (
           <div className="flex gap-2">
@@ -658,33 +740,30 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
                   ? "https://example.com/widgets/my-module.js"
                   : "https://example.com/widgets/manifest.json"
               }
-              className="h-9 flex-1 rounded-control border border-line bg-group px-3 text-[13px] text-fg outline-none focus:border-accent"
+              className="h-9 flex-1 rounded-control border border-line bg-group px-3 text-[14px] text-fg outline-none focus:border-accent"
             />
-            <button
-              type="button"
-              disabled={importing || !importUrlInput.trim()}
+            <Button
+              variant="primary"
+              size="sm"
+              loading={importing}
+              disabled={!importUrlInput.trim()}
               onClick={() => void handleRemoteImport()}
-              className="h-9 cursor-pointer rounded-control bg-accent px-4 text-[12px] font-semibold text-white disabled:opacity-50"
             >
-              {importing
-                ? zh
-                  ? "导入中…"
-                  : "Importing…"
-                : zh
-                  ? "导入"
-                  : "Import"}
-            </button>
+              {zh ? "导入" : "Import"}
+            </Button>
           </div>
         )}
       </section>
 
       {/* 3. Installed Modules List */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-[14px] font-semibold text-fg">
-            {zh ? `已安装模块 (${modules.length})` : `Installed Modules (${modules.length})`}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-[16px] font-semibold text-fg tabular-nums">
+            {zh
+              ? `已安装模块 (${modules.length})`
+              : `Installed Modules (${modules.length})`}
           </h2>
-          <span className="text-[11px] text-fg-subtle">
+          <span className="text-[12px] text-fg-subtle">
             {zh
               ? "外部脚本拥有对其自身全局参数的访问权，请仅安装可信来源"
               : "Scripts receive their own configured parameters; install trusted modules only"}
@@ -692,17 +771,20 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
         </div>
 
         {modules.length === 0 ? (
-          <div className="rex-card p-6 text-center text-[13px] text-fg-muted">
+          <div className="rex-card p-6 text-center text-[14px] text-fg-muted">
             {zh
               ? "尚未安装任何 RexScript 模块。可通过上方链接、模块源 JSON 或本地 .js 文件导入。"
               : "No RexScript modules installed yet. Import one above via URL, source manifest JSON, or local .js file."}
           </div>
         ) : (
           <div className="space-y-3">
-            {modules.map((mod) => {
+            {modules.map((mod, modIdx) => {
               const isBusy = busyId === mod.installId;
               const isEditingParams = editingParamsFor === mod.installId;
               const isTesting = testingFor === mod.installId;
+              const isDuplicate = duplicateWidgetIds.has(mod.widgetId);
+              const affectedBoards = getAffectedBoards(mod);
+
               const allFns = [
                 ...mod.metadata.modules.map((m) => ({
                   label: `${m.title} (${m.functionName})`,
@@ -719,382 +801,389 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
               ];
 
               return (
-                <div key={mod.installId} className="rex-card space-y-3 p-4">
+                <div key={mod.installId} {...moduleDrag.targetProps(mod.installId)} className="rex-card relative space-y-3 p-4">
+                  {moduleDrag.indicator(mod.installId)}
                   <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[14px] font-semibold text-fg">
-                          {mod.title}
-                        </span>
-                        <span className="rounded bg-group px-1.5 py-0.5 font-mono text-[11px] text-fg-muted tabular-nums">
-                          v{mod.version}
-                        </span>
-                        <span className="text-[11px] text-fg-subtle">
-                          {mod.widgetId} · req {mod.requiredVersion}
-                        </span>
-                        {mod.isDisabled && (
-                          <span className="rounded-full bg-group px-2 py-0.5 text-[10px] font-medium text-fg-subtle">
-                            {zh ? "已停用" : "Disabled"}
+                    <div className="flex min-w-0 items-start gap-2.5">
+                      <DragHandle
+                        {...moduleDrag.handleProps(mod.installId)}
+                        itemLabel={mod.title}
+                        onKeyboardMove={(d) => void handleMoveModule(modIdx, d)}
+                        announcements={t.sidebar.dragAnnouncements}
+                      />
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[14px] font-semibold text-fg">
+                            {mod.title}
                           </span>
+                          <SpecBadge>v{mod.version}</SpecBadge>
+                          <span className="text-[12px] text-fg-subtle tabular-nums">
+                            {mod.widgetId} · req {mod.requiredVersion}
+                          </span>
+                          {mod.isDisabled && (
+                            <SpecBadge>
+                              {zh ? "已停用" : "Disabled"}
+                            </SpecBadge>
+                          )}
+                          {isDuplicate && (
+                            <SpecBadge tone="warning">
+                              <AlertTriangleIcon size={11} className="mr-1" />
+                              {zh ? "重复 widgetId" : "Duplicate widgetId"}
+                            </SpecBadge>
+                          )}
+                          {affectedBoards.length > 0 && (
+                            <SpecBadge tone="accent">
+                              {zh
+                                ? `首页引用 ${affectedBoards.length}`
+                                : `${affectedBoards.length} board ref(s)`}
+                            </SpecBadge>
+                          )}
+                        </div>
+                        {mod.description && (
+                          <p className="text-[12px] text-fg-muted">
+                            {mod.description}
+                          </p>
                         )}
-                      </div>
-                      {mod.description && (
-                        <p className="text-[12px] text-fg-muted">
-                          {mod.description}
-                        </p>
-                      )}
-                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        {mod.capabilities.map((cap) => (
-                          <span
-                            key={cap}
-                            className="rounded-full bg-accent-soft px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-accent"
-                          >
-                            {cap}
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          {mod.capabilities.map((cap) => (
+                            <SpecBadge key={cap} accent>
+                              {cap}
+                            </SpecBadge>
+                          ))}
+                          {mod.author && (
+                            <span className="text-[12px] text-fg-subtle">
+                              · {mod.author}
+                            </span>
+                          )}
+                          <span className="text-[12px] text-fg-subtle tabular-nums">
+                            · {mod.metadata.modules.length}{" "}
+                            {zh ? "个入口" : "entries"}
                           </span>
-                        ))}
-                        {mod.author && (
-                          <span className="text-[11px] text-fg-subtle">
-                            · {mod.author}
-                          </span>
-                        )}
-                        <span className="text-[11px] text-fg-subtle">
-                          · {mod.metadata.modules.length}{" "}
-                          {zh ? "个入口" : "entries"}
-                        </span>
+                        </div>
                       </div>
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
-                      <label className="mr-1 flex cursor-pointer items-center gap-1.5 text-[12px] text-fg-muted">
-                        <input
-                          type="checkbox"
-                          disabled={isBusy}
-                          checked={!mod.isDisabled}
-                          onChange={() => void handleToggleEnabled(mod)}
-                          className="h-4 w-4 accent-[var(--accent)]"
-                        />
-                        {zh ? "启用" : "Enabled"}
-                      </label>
+                      <Switch
+                        checked={!mod.isDisabled}
+                        loading={isBusy}
+                        ariaLabel={zh ? "启用模块" : "Enable module"}
+                        onChange={() => void handleToggleEnabled(mod)}
+                      />
 
                       {(mod.metadata.globalParams?.length ?? 0) > 0 && (
-                        <button
-                          type="button"
+                        <IconButton
+                          size="sm"
+                          variant="surface"
+                          active={isEditingParams}
+                          label={zh ? "配置全局参数" : "Configure Parameters"}
                           onClick={() => void openParamsEditor(mod)}
-                          title={zh ? "配置全局参数" : "Configure Parameters"}
-                          className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-control border border-line ${
-                            isEditingParams
-                              ? "border-accent bg-accent-soft text-accent"
-                              : "bg-group text-fg-muted hover:text-fg"
-                          }`}
                         >
-                          <Settings2 size={14} />
-                        </button>
+                          <SlidersIcon size={14} />
+                        </IconButton>
                       )}
 
-                      <button
-                        type="button"
+                      <IconButton
+                        size="sm"
+                        variant="surface"
+                        active={isTesting}
+                        label={zh ? "测试运行" : "Test Invoke"}
                         onClick={() => openTestRunner(mod)}
-                        title={zh ? "测试运行" : "Test Invoke"}
-                        className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-control border border-line ${
-                          isTesting
-                            ? "border-accent bg-accent-soft text-accent"
-                            : "bg-group text-fg-muted hover:text-fg"
-                        }`}
                       >
-                        <Play size={13} />
-                      </button>
+                        <PlayIcon size={13} />
+                      </IconButton>
 
                       {mod.sourceUrl && (
-                        <button
-                          type="button"
+                        <IconButton
+                          size="sm"
+                          variant="surface"
                           disabled={isBusy}
+                          label={zh ? "检查更新" : "Update Module"}
                           onClick={() => void handleUpdateModule(mod)}
-                          title={zh ? "检查更新" : "Update Module"}
-                          className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-control border border-line bg-group text-fg-muted hover:text-fg disabled:opacity-40"
                         >
-                          <RefreshCw size={13} />
-                        </button>
+                          <RefreshIcon size={13} />
+                        </IconButton>
                       )}
 
                       {mod.hasPreviousVersion && (
-                        <button
-                          type="button"
+                        <IconButton
+                          size="sm"
+                          variant="surface"
                           disabled={isBusy}
+                          label={zh ? "回滚至上一版本" : "Rollback"}
                           onClick={() => void handleRollbackModule(mod)}
-                          title={zh ? "回滚至上一版本" : "Rollback to Previous Version"}
-                          className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-control border border-line bg-group text-fg-muted hover:text-fg disabled:opacity-40"
                         >
-                          <RotateCcw size={13} />
-                        </button>
+                          <RotateCcwIcon size={13} />
+                        </IconButton>
                       )}
 
-                      <button
-                        type="button"
+                      <IconButton
+                        size="sm"
+                        variant="surface"
                         disabled={isBusy}
-                        onClick={() => void handleUninstallModule(mod)}
-                        title={zh ? "卸载模块" : "Uninstall Module"}
-                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-control border border-line bg-group text-fg-muted hover:text-red-400 disabled:opacity-40"
+                        label={zh ? "卸载模块" : "Uninstall Module"}
+                        onClick={() => requestUninstallModule(mod)}
                       >
-                        <Trash2 size={13} />
-                      </button>
+                        <TrashIcon size={13} className="text-danger" />
+                      </IconButton>
                     </div>
                   </div>
 
                   {/* Inline Global Parameters Editor */}
-                  {isEditingParams && (() => {
-                    const declMap = new Map(
-                      (mod.metadata.globalParams ?? []).map((d) => [d.name, d]),
-                    );
-                    const resolveEffectiveValue = (paramName: string): string => {
-                      const d = paramDrafts[paramName];
-                      if (d?.action === "set") return d.value;
-                      if (d?.action === "clear") return "";
-                      const existing = paramsList.find((item) => item.name === paramName);
-                      return existing?.value ?? existing?.defaultValue ?? declMap.get(paramName)?.value ?? "";
-                    };
-                    return (
-                    <div className="space-y-3 rounded-control border border-line bg-group/50 p-3.5">
-                      <div className="flex items-center justify-between text-[12px] font-semibold text-fg">
-                        <div className="flex items-center gap-2">
-                          <ShieldAlert size={14} className="text-accent" />
-                          {zh ? "模块全局参数配置" : "Module Global Parameters"}
-                        </div>
-                        {editingParamsRev !== null && (
-                          <span className="font-mono text-[10px] font-normal text-fg-subtle tabular-nums">
-                            rev #{editingParamsRev}
-                          </span>
-                        )}
-                      </div>
-                      {paramsList.map((p) => {
-                        const decl = declMap.get(p.name);
-                        if (decl?.belongTo) {
-                          const parentVal = resolveEffectiveValue(decl.belongTo.paramName);
-                          if (!decl.belongTo.value.includes(parentVal)) {
-                            return null;
-                          }
-                        }
-                        const draft = paramDrafts[p.name] ?? {
-                          action: "keep" as const,
-                          value: "",
-                        };
-                        const paramType = decl?.type ?? p.type;
-                        const enumOptions = decl?.enumOptions ?? [];
-                        const isConstant = paramType === "constant";
-                        const isFolder = paramType === "folder";
-                        const isEnum = paramType === "enumeration" && enumOptions.length > 0;
-                        const isNumeric =
-                          paramType === "count" ||
-                          paramType === "page" ||
-                          paramType === "offset";
-                        const datalistId =
-                          decl?.placeholders && decl.placeholders.length > 0
-                            ? `param-ph-${mod.installId}-${p.name}`
-                            : undefined;
-
+                  {isEditingParams &&
+                    (() => {
+                      const declMap = new Map(
+                        (mod.metadata.globalParams ?? []).map((d) => [
+                          d.name,
+                          d,
+                        ]),
+                      );
+                      const resolveEffectiveValue = (
+                        paramName: string,
+                      ): string => {
+                        const d = paramDrafts[paramName];
+                        if (d?.action === "set") return d.value;
+                        if (d?.action === "clear") return "";
+                        const existing = paramsList.find(
+                          (item) => item.name === paramName,
+                        );
                         return (
-                          <div key={p.name} className="space-y-1">
-                            <div className="flex items-center justify-between text-[12px]">
-                              <span className="font-medium text-fg">
-                                {p.title}{" "}
-                                <code className="text-[11px] text-fg-subtle">
-                                  ({p.name})
-                                </code>
-                              </span>
-                              <div className="flex items-center gap-2">
-                                <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle">
-                                  {paramType}
-                                </span>
-                                {p.isSensitive && (
-                                  <span className="text-[11px] text-accent">
-                                    {p.isSet
-                                      ? zh
-                                        ? "已加密保存"
-                                        : "Saved securely"
-                                      : zh
-                                        ? "敏感凭据"
-                                        : "Sensitive"}
-                                  </span>
-                                )}
-                              </div>
+                          existing?.value ??
+                          existing?.defaultValue ??
+                          declMap.get(paramName)?.value ??
+                          ""
+                        );
+                      };
+                      return (
+                        <div className="space-y-3 rounded-control border border-line bg-group/50 p-3.5">
+                          <div className="flex items-center justify-between text-[12px] font-semibold text-fg">
+                            <div className="flex items-center gap-2">
+                              <ShieldIcon size={14} className="text-accent" />
+                              {zh
+                                ? "模块全局参数配置"
+                                : "Module Global Parameters"}
                             </div>
-                            {isConstant ? (
-                              <div className="flex h-8 items-center rounded-control border border-line bg-surface/60 px-2.5 font-mono text-[12px] text-fg-muted">
-                                {p.value ?? p.defaultValue ?? decl?.value ?? "—"}
-                              </div>
-                            ) : isFolder ? (
-                              <div className="flex h-8 items-center rounded-control border border-dashed border-line bg-surface/60 px-2.5 text-[11px] text-fg-subtle">
-                                {zh
-                                  ? "宿主受控目录引用（仅支持只读展示）"
-                                  : "Host-managed folder reference (read-only)"}
-                              </div>
-                            ) : (
-                              <div className="flex gap-2">
-                                {isEnum ? (
-                                  <select
-                                    value={draft.value}
-                                    onChange={(e) =>
-                                      setParamDrafts((prev) => ({
-                                        ...prev,
-                                        [p.name]: {
-                                          action: "set",
-                                          value: e.target.value,
-                                        },
-                                      }))
-                                    }
-                                    className="h-8 flex-1 rounded-control border border-line bg-surface px-2.5 text-[12px] text-fg outline-none focus:border-accent"
-                                  >
-                                    {!enumOptions.some((o) => o.value === draft.value) && (
-                                      <option value="">
-                                        {zh ? "请选择…" : "Select…"}
-                                      </option>
-                                    )}
-                                    {enumOptions.map((opt) => (
-                                      <option key={opt.value} value={opt.value}>
-                                        {opt.title} ({opt.value})
-                                      </option>
-                                    ))}
-                                  </select>
-                                ) : (
-                                  <>
-                                    <input
-                                      type={
-                                        p.isSensitive
-                                          ? "password"
-                                          : isNumeric
-                                            ? "number"
-                                            : "text"
-                                      }
-                                      list={datalistId}
-                                      value={draft.value}
-                                      onChange={(e) =>
-                                        setParamDrafts((prev) => ({
-                                          ...prev,
-                                          [p.name]: {
-                                            action: "set",
-                                            value: e.target.value,
-                                          },
-                                        }))
-                                      }
-                                      placeholder={
-                                        p.isSensitive && p.isSet
-                                          ? zh
-                                            ? "已保存，输入新值替换"
-                                            : "Saved — enter new value to replace"
-                                          : (p.defaultValue ?? p.description ?? "")
-                                      }
-                                      className="h-8 flex-1 rounded-control border border-line bg-surface px-2.5 text-[12px] text-fg outline-none focus:border-accent"
-                                    />
-                                    {datalistId && decl?.placeholders && (
-                                      <datalist id={datalistId}>
-                                        {decl.placeholders.map((ph) => (
-                                          <option key={ph.value} value={ph.value}>
-                                            {ph.title}
-                                          </option>
-                                        ))}
-                                      </datalist>
-                                    )}
-                                  </>
-                                )}
-                                {p.isSet && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setParamDrafts((prev) => ({
-                                        ...prev,
-                                        [p.name]: { action: "clear", value: "" },
-                                      }))
-                                    }
-                                    className={`h-8 cursor-pointer rounded-control border px-2.5 text-[11px] ${
-                                      draft.action === "clear"
-                                        ? "border-red-500/60 bg-red-500/10 text-red-400"
-                                        : "border-line bg-surface text-fg-muted"
-                                    }`}
-                                  >
-                                    {zh ? "清除" : "Clear"}
-                                  </button>
-                                )}
-                              </div>
-                            )}
-                            {p.description && (
-                              <div className="text-[11px] text-fg-subtle">
-                                {p.description}
-                              </div>
+                            {editingParamsRev !== null && (
+                              <span className="font-mono-code text-[12px] font-normal text-fg-subtle tabular-nums">
+                                rev #{editingParamsRev}
+                              </span>
                             )}
                           </div>
-                        );
-                      })}
-                      <div className="flex justify-end gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingParamsFor(null);
-                            setEditingParamsRev(null);
-                          }}
-                          className="h-7 cursor-pointer rounded-control border border-line bg-surface px-3 text-[12px] text-fg-muted"
-                        >
-                          {zh ? "取消" : "Cancel"}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={savingParams}
-                          onClick={() => void saveModuleParams(mod)}
-                          className="h-7 cursor-pointer rounded-control bg-accent px-3 text-[12px] font-semibold text-white disabled:opacity-50"
-                        >
-                          {zh ? "保存参数" : "Save"}
-                        </button>
-                      </div>
-                    </div>
-                    );
-                  })()}
+                          {paramsList.map((p) => {
+                            const decl = declMap.get(p.name);
+                            if (decl?.belongTo) {
+                              const parentVal = resolveEffectiveValue(
+                                decl.belongTo.paramName,
+                              );
+                              if (!decl.belongTo.value.includes(parentVal)) {
+                                return null;
+                              }
+                            }
+                            const draft = paramDrafts[p.name] ?? {
+                              action: "keep" as const,
+                              value: "",
+                            };
+                            const paramType = decl?.type ?? p.type;
+                            const enumOptions = decl?.enumOptions ?? [];
+                            const isConstant = paramType === "constant";
+                            const isFolder = paramType === "folder";
+                            const isEnum =
+                              paramType === "enumeration" &&
+                              enumOptions.length > 0;
+                            const isNumeric =
+                              paramType === "count" ||
+                              paramType === "page" ||
+                              paramType === "offset";
+
+                            return (
+                              <div key={p.name} className="space-y-1">
+                                <div className="flex items-center justify-between text-[12px]">
+                                  <span className="font-medium text-fg">
+                                    {p.title}{" "}
+                                    <code className="font-mono-code text-[12px] text-fg-subtle">
+                                      ({p.name})
+                                    </code>
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    <SpecBadge>{paramType}</SpecBadge>
+                                    {p.isSensitive && (
+                                      <SpecBadge accent>
+                                        {p.isSet
+                                          ? zh
+                                            ? "已加密保存"
+                                            : "Saved securely"
+                                          : zh
+                                            ? "敏感凭据"
+                                            : "Sensitive"}
+                                      </SpecBadge>
+                                    )}
+                                  </div>
+                                </div>
+                                {isConstant ? (
+                                  <div className="font-mono-code flex h-8 items-center rounded-control border border-line bg-surface/60 px-2.5 text-[12px] text-fg-muted">
+                                    {p.value ??
+                                      p.defaultValue ??
+                                      decl?.value ??
+                                      "—"}
+                                  </div>
+                                ) : isFolder ? (
+                                  <div className="flex h-8 items-center rounded-control border border-dashed border-line bg-surface/60 px-2.5 text-[12px] text-fg-subtle">
+                                    {zh
+                                      ? "宿主受控目录引用（仅支持只读展示）"
+                                      : "Host-managed folder reference (read-only)"}
+                                  </div>
+                                ) : (
+                                  <div className="flex gap-2">
+                                    {isEnum ? (
+                                      <Select
+                                        size="sm"
+                                        className="flex-1"
+                                        value={draft.value}
+                                        placeholder={
+                                          zh ? "请选择…" : "Select…"
+                                        }
+                                        options={enumOptions.map((opt) => ({
+                                          value: opt.value,
+                                          label: `${opt.title} (${opt.value})`,
+                                        }))}
+                                        onChange={(val) =>
+                                          setParamDrafts((prev) => ({
+                                            ...prev,
+                                            [p.name]: {
+                                              action: "set",
+                                              value: val,
+                                            },
+                                          }))
+                                        }
+                                      />
+                                    ) : (
+                                      <input
+                                        type={
+                                          p.isSensitive
+                                            ? "password"
+                                            : isNumeric
+                                              ? "number"
+                                              : "text"
+                                        }
+                                        value={draft.value}
+                                        onChange={(e) =>
+                                          setParamDrafts((prev) => ({
+                                            ...prev,
+                                            [p.name]: {
+                                              action: "set",
+                                              value: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                        placeholder={
+                                          p.isSensitive && p.isSet
+                                            ? zh
+                                              ? "已保存，输入新值替换"
+                                              : "Saved — enter new value to replace"
+                                            : (p.defaultValue ??
+                                              p.description ??
+                                              "")
+                                        }
+                                        className="h-8 flex-1 rounded-control border border-line bg-surface px-2.5 text-[12px] text-fg outline-none focus:border-accent"
+                                      />
+                                    )}
+                                    {p.isSet && (
+                                      <Button
+                                        size="sm"
+                                        variant={
+                                          draft.action === "clear"
+                                            ? "danger"
+                                            : "secondary"
+                                        }
+                                        onClick={() =>
+                                          setParamDrafts((prev) => ({
+                                            ...prev,
+                                            [p.name]: {
+                                              action: "clear",
+                                              value: "",
+                                            },
+                                          }))
+                                        }
+                                      >
+                                        {zh ? "清除" : "Clear"}
+                                      </Button>
+                                    )}
+                                  </div>
+                                )}
+                                {p.description && (
+                                  <div className="text-[12px] text-fg-subtle">
+                                    {p.description}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                          <div className="flex justify-end gap-2 pt-1">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => {
+                                setEditingParamsFor(null);
+                                setEditingParamsRev(null);
+                              }}
+                            >
+                              {t.common.cancel}
+                            </Button>
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              loading={savingParams}
+                              onClick={() => void saveModuleParams(mod)}
+                            >
+                              {zh ? "保存参数" : "Save"}
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                   {/* Inline Test Runner Inspector */}
                   {isTesting && (
                     <div className="space-y-2.5 rounded-control border border-line bg-group/50 p-3.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <select
+                        <Select
+                          size="sm"
+                          className="flex-1"
                           value={testFnName}
-                          onChange={(e) => setTestFnName(e.target.value)}
-                          className="h-8 flex-1 rounded-control border border-line bg-surface px-2.5 text-[12px] text-fg"
-                        >
-                          {allFns.map((f, idx) => (
-                            <option key={`${f.fn}-${idx}`} value={f.fn}>
-                              {f.label}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          disabled={testRunning || !testFnName}
+                          options={allFns.map((f) => ({
+                            value: f.fn,
+                            label: f.label,
+                          }))}
+                          onChange={setTestFnName}
+                        />
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          loading={testRunning}
+                          disabled={!testFnName}
                           onClick={() => void runTestEntry(mod)}
-                          className="h-8 cursor-pointer rounded-control bg-accent px-3.5 text-[12px] font-semibold text-white disabled:opacity-50"
                         >
-                          {testRunning
-                            ? zh
-                              ? "执行中…"
-                              : "Running…"
-                            : zh
-                              ? "执行入口"
-                              : "Run Entry"}
-                        </button>
+                          {zh ? "执行入口" : "Run Entry"}
+                        </Button>
                       </div>
                       <input
                         type="text"
                         value={testParamsJson}
                         onChange={(e) => setTestParamsJson(e.target.value)}
                         placeholder='{"page":"1"}'
-                        className="h-8 w-full rounded-control border border-line bg-surface px-2.5 font-mono text-[12px] text-fg outline-none focus:border-accent"
+                        className="font-mono-code h-8 w-full rounded-control border border-line bg-surface px-2.5 text-[12px] text-fg outline-none focus:border-accent"
                       />
                       {testError && (
                         <InlineBanner tone="danger">{testError}</InlineBanner>
                       )}
                       {testResult && (
                         <div className="space-y-1.5">
-                          <div className="text-[11px] text-fg-subtle tabular-nums">
+                          <div className="text-[12px] text-fg-subtle tabular-nums">
                             {zh
                               ? `耗时 ${testResult.durationMs} ms · 日志 ${testResult.logs.length} 条`
                               : `Completed in ${testResult.durationMs} ms · ${testResult.logs.length} log(s)`}
                           </div>
-                          <pre className="rex-scroll max-h-52 overflow-auto rounded-control border border-line bg-surface p-2.5 font-mono text-[11px] text-fg">
+                          <pre className="rex-scroll font-mono-code max-h-52 overflow-auto rounded-control border border-line bg-surface p-2.5 text-[12px] text-fg">
                             {JSON.stringify(testResult.payload, null, 2)}
                           </pre>
                         </div>
@@ -1111,8 +1200,10 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
       {/* 4. Script Sources */}
       {sources.length > 0 && (
         <section className="space-y-2.5">
-          <h2 className="text-[14px] font-semibold text-fg">
-            {zh ? `模块来源 (${sources.length})` : `Module Sources (${sources.length})`}
+          <h2 className="text-[16px] font-semibold text-fg tabular-nums">
+            {zh
+              ? `模块来源 (${sources.length})`
+              : `Module Sources (${sources.length})`}
           </h2>
           <div className="rex-card divide-y divide-line">
             {sources.map((src) => (
@@ -1121,38 +1212,40 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
                 className="flex items-center justify-between gap-3 px-4 py-3"
               >
                 <div className="min-w-0">
-                  <div className="truncate text-[13px] font-medium text-fg">
+                  <div className="truncate text-[14px] font-medium text-fg">
                     {src.title || src.normalizedUri}
                   </div>
-                  <div className="truncate text-[11px] text-fg-subtle">
+                  <div className="truncate text-[12px] text-fg-subtle">
                     [{src.kind}] {src.normalizedUri}
                   </div>
                   {src.lastError && (
-                    <div className="truncate text-[11px] text-red-400">
+                    <div className="truncate text-[12px] text-danger">
                       {src.lastError}
                     </div>
                   )}
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {(src.kind === "single_url" || src.kind === "source_json") && (
-                    <button
-                      type="button"
+                  {(src.kind === "single_url" ||
+                    src.kind === "source_json") && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       disabled={busyId === src.id}
+                      leftIcon={<RefreshIcon size={12} />}
                       onClick={() => void handleRefreshSource(src)}
-                      className="flex h-7 cursor-pointer items-center gap-1 rounded-control border border-line bg-group px-2.5 text-[11px] text-fg-muted hover:text-fg disabled:opacity-40"
                     >
-                      <RefreshCw size={12} />
-                      {zh ? "刷新" : "Refresh"}
-                    </button>
+                      {t.common.refresh}
+                    </Button>
                   )}
-                  <button
-                    type="button"
+                  <IconButton
+                    size="sm"
+                    variant="surface"
                     disabled={busyId === src.id}
+                    label={t.common.delete}
                     onClick={() => void handleRemoveSource(src)}
-                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-control border border-line bg-group text-fg-muted hover:text-red-400 disabled:opacity-40"
                   >
-                    <Trash2 size={12} />
-                  </button>
+                    <TrashIcon size={13} className="text-danger" />
+                  </IconButton>
                 </div>
               </div>
             ))}
@@ -1162,31 +1255,83 @@ export function ModulesSettingsPane({ locale }: ModulesSettingsPaneProps) {
 
       {/* 5. Module Cache Maintenance */}
       <section className="rex-card flex flex-wrap items-center justify-between gap-3 p-4">
-        <div className="space-y-1">
-          <div className="text-[13px] font-semibold text-fg">
+        <div className="min-w-0 flex-1 space-y-2">
+          <div className="text-[14px] font-semibold text-fg">
             {zh ? "模块缓存清理" : "Module Cache Maintenance"}
           </div>
-          <label className="flex cursor-pointer items-center gap-2 text-[12px] text-fg-muted">
-            <input
-              type="checkbox"
-              checked={includeSharedCache}
-              onChange={(e) => setIncludeSharedCache(e.target.checked)}
-              className="h-3.5 w-3.5 accent-[var(--accent)]"
-            />
-            {zh
-              ? "同时清理跨脚本共享缓存（Widget.sharedCache，不影响各模块独立存储）"
-              : "Also clear shared cache (Widget.sharedCache; per-module storage is preserved)"}
-          </label>
+          <Switch
+            checked={includeSharedCache}
+            onChange={setIncludeSharedCache}
+            label={
+              zh
+                ? "同时清理跨脚本共享缓存（Widget.sharedCache，不影响各模块独立存储）"
+                : "Also clear shared cache (Widget.sharedCache; per-module storage is preserved)"
+            }
+          />
         </div>
-        <button
-          type="button"
-          disabled={busyId === "clear-caches"}
+        <Button
+          variant="secondary"
+          size="sm"
+          loading={busyId === "clear-caches"}
           onClick={() => void handleClearCaches()}
-          className="h-8 cursor-pointer rounded-control border border-line bg-group px-3.5 text-[12px] font-medium text-fg hover:border-accent hover:text-accent disabled:opacity-50"
         >
           {zh ? "清理模块缓存" : "Clear Caches"}
-        </button>
+        </Button>
       </section>
+
+      {/* Uninstall Confirmation Dialog when referenced by Home Boards */}
+      <Dialog
+        open={Boolean(uninstallTarget)}
+        onClose={() => setUninstallTarget(null)}
+        busy={busyId !== null}
+        width={440}
+        title={
+          zh
+            ? `确认卸载「${uninstallTarget?.title ?? ""}」？`
+            : `Uninstall "${uninstallTarget?.title ?? ""}"?`
+        }
+        footer={
+          <>
+            <div />
+            <div className="flex items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setUninstallTarget(null)}
+              >
+                {t.common.cancel}
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                loading={busyId !== null}
+                onClick={() => {
+                  if (uninstallTarget)
+                    void executeUninstallModule(uninstallTarget);
+                }}
+              >
+                {zh ? "确认卸载" : "Uninstall"}
+              </Button>
+            </div>
+          </>
+        }
+      >
+        <div className="space-y-3 text-[14px] leading-[22px] text-fg-muted">
+          <p>
+            {uninstallTarget && getAffectedBoards(uninstallTarget).length > 0
+              ? (zh ? "以下首页配置正在引用此模块，卸载后对应区块将显示缺失提示：" : "The following home boards reference this module. Their sections will display a missing-module notice after uninstall:")
+              : (zh ? "\u786e\u8ba4\u5378\u8f7d\u6b64\u6a21\u5757\uff1f" : "Uninstall this module?")}
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {uninstallTarget &&
+              getAffectedBoards(uninstallTarget).map(([id, name]) => (
+                <SpecBadge key={id} tone="warning">
+                  {name}
+                </SpecBadge>
+              ))}
+          </div>
+        </div>
+      </Dialog>
     </div>
   );
 }

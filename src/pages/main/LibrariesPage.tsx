@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDownIcon,
@@ -6,6 +6,7 @@ import {
   DrivembyMark,
   ExternalLinkIcon,
   FilmIcon,
+  FolderIcon,
   FolderNetworkIcon,
   MoreHorizontalIcon,
   PlusIcon,
@@ -18,6 +19,7 @@ import { CloudNasIllustration } from "@/design-system/illustrations";
 import { DrivembyConnectDialog } from "@/components/library/DrivembyConnectDialog";
 import { SmbShareDialog } from "@/components/library/SmbShareDialog";
 import { Dialog } from "@/components/ui/Dialog";
+import { DragHandle, useListDrag } from "@/components/ui/DragHandle";
 import { FloatingMenu, type MenuItemSpec } from "@/components/ui/Menu";
 import {
   Button,
@@ -30,7 +32,12 @@ import {
   StatusPill,
   type ConnectionStatus,
 } from "@/components/ui/Primitives";
-import { useCatalogs, useDrivembyViews, useSmbShares } from "@/data/hooks";
+import {
+  useCatalogs,
+  useDrivembyViews,
+  useLocalFolders,
+  useSmbShares,
+} from "@/data/hooks";
 import { qk } from "@/data/keys";
 import { dictionaries, fmt } from "@/i18n";
 import { getLocalizedErrorMessage, parseAppError } from "@/lib/errors";
@@ -39,13 +46,29 @@ import {
   formatShortTime,
   getDriveDisplayName,
 } from "@/lib/format";
-import { smbShareDelete, smbShareTest } from "@/lib/tauri";
+import {
+  localFolderPickAndAdd,
+  localFolderRemove,
+  smbShareDelete,
+  smbShareTest,
+} from "@/lib/tauri";
 import { useAppStore } from "@/stores/appStore";
 import { useNavStore } from "@/stores/navStore";
 import { useToastStore } from "@/stores/toastStore";
 import type { CatalogView, SmbShareView } from "@/types/phase1";
+import type { LocalFolderDto } from "@/types/phase4";
 
 const COLLAPSE_STORAGE_KEY = "rex.libraries.collapsed";
+const ORDER_STORAGE_KEY = "rex.libraries.order";
+
+type LibraryGroupId = "drivemby" | "smb" | "local";
+const DEFAULT_GROUP_ORDER: LibraryGroupId[] = ["drivemby", "smb", "local"];
+
+interface LibrariesOrderPref {
+  groups: LibraryGroupId[];
+  smbIds: string[];
+  localIds: string[];
+}
 
 function loadCollapsedGroups(): Record<string, boolean> {
   try {
@@ -54,6 +77,48 @@ function loadCollapsedGroups(): Record<string, boolean> {
   } catch {
     return {};
   }
+}
+
+function loadOrderPref(): LibrariesOrderPref {
+  try {
+    const raw = window.localStorage.getItem(ORDER_STORAGE_KEY);
+    if (!raw) {
+      return { groups: [...DEFAULT_GROUP_ORDER], smbIds: [], localIds: [] };
+    }
+    const parsed = JSON.parse(raw) as Partial<LibrariesOrderPref>;
+    const validGroups = Array.isArray(parsed.groups)
+      ? parsed.groups.filter((g): g is LibraryGroupId =>
+          DEFAULT_GROUP_ORDER.includes(g as LibraryGroupId),
+        )
+      : [];
+    for (const g of DEFAULT_GROUP_ORDER) {
+      if (!validGroups.includes(g)) validGroups.push(g);
+    }
+    return {
+      groups: validGroups,
+      smbIds: Array.isArray(parsed.smbIds) ? parsed.smbIds : [],
+      localIds: Array.isArray(parsed.localIds) ? parsed.localIds : [],
+    };
+  } catch {
+    return { groups: [...DEFAULT_GROUP_ORDER], smbIds: [], localIds: [] };
+  }
+}
+
+function saveOrderPref(pref: LibrariesOrderPref) {
+  try {
+    window.localStorage.setItem(ORDER_STORAGE_KEY, JSON.stringify(pref));
+  } catch {
+    // ignore
+  }
+}
+
+function moveInArray<T>(list: T[], index: number, delta: number): T[] {
+  const target = index + delta;
+  if (target < 0 || target >= list.length) return list;
+  const next = [...list];
+  const [item] = next.splice(index, 1);
+  next.splice(target, 0, item);
+  return next;
 }
 
 function DrivembyCard({
@@ -279,7 +344,7 @@ function DrivembyCard({
         </button>
       </div>
 
-      {/* Cloud Sources Row */}
+      {/* Cloud Sources & Console Scrape Row */}
       <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2.5">
           <span className="text-[12px] text-fg-subtle">
@@ -291,7 +356,7 @@ function DrivembyCard({
               return (
                 <span
                   key={drive}
-                  className="inline-flex items-center gap-1.5 text-[13px] text-fg"
+                  className="inline-flex items-center gap-1.5 text-[14px] text-fg"
                 >
                   <SourceMonogram kind={kind} size="sm" />
                   <span>{getDriveDisplayName(drive, false, locale)}</span>
@@ -316,7 +381,7 @@ function DrivembyCard({
           rel="noreferrer"
           className="inline-flex items-center gap-1 text-[12px] font-medium text-accent hover:underline"
         >
-          <span>{t.library.drivemby.openConsole}</span>
+          <span>{t.librariesExtra.drivembyMetrics.manageInConsole}</span>
           <ExternalLinkIcon size={12} />
         </a>
       </div>
@@ -340,12 +405,22 @@ function DrivembyCard({
   );
 }
 
+type CardReorder = ReturnType<typeof useListDrag<string>>;
+
 function SmbShareCard({
   share,
+  reordering,
+  drag,
+  onMove,
+  onBrowseFiles,
   onEdit,
   onRequestDelete,
 }: {
   share: SmbShareView;
+  reordering: boolean;
+  drag: CardReorder;
+  onMove?: (delta: -1 | 1) => void;
+  onBrowseFiles: (share: SmbShareView) => void;
   onEdit: (share: SmbShareView) => void;
   onRequestDelete: (share: SmbShareView) => void;
 }) {
@@ -415,10 +490,20 @@ function SmbShareCard({
   ];
 
   return (
-    <div className="rex-card flex min-h-[128px] flex-col justify-between p-4">
+    <div {...drag.targetProps(share.id)} className="rex-card relative flex min-h-[128px] flex-col justify-between p-4">
+      {drag.indicator(share.id)}
       <div className="space-y-2">
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2.5">
+            {reordering && (
+              <DragHandle
+                {...drag.handleProps(share.id)}
+                itemLabel={share.name}
+                orientation="horizontal"
+                onKeyboardMove={onMove}
+                announcements={t.sidebar.dragAnnouncements}
+              />
+            )}
             <SourceMonogram kind="smb" size="lg" />
             <div className="min-w-0">
               <div className="truncate text-[14px] font-semibold text-fg">
@@ -452,7 +537,15 @@ function SmbShareCard({
         </div>
       </div>
 
-      <div className="mt-3 flex items-center justify-end gap-1.5">
+      <div className="mt-3 flex flex-wrap items-center justify-end gap-1.5">
+        <Button
+          variant="secondary"
+          size="sm"
+          leftIcon={<FolderIcon size={13} />}
+          onClick={() => onBrowseFiles(share)}
+        >
+          {t.librariesExtra.browseFiles}
+        </Button>
         <Button
           variant="ghost"
           size="sm"
@@ -484,6 +577,74 @@ function SmbShareCard({
   );
 }
 
+function LocalFolderCard({
+  folder,
+  reordering,
+  drag,
+  onMove,
+  onBrowseFiles,
+  onRequestRemove,
+}: {
+  folder: LocalFolderDto;
+  reordering: boolean;
+  drag: CardReorder;
+  onMove?: (delta: -1 | 1) => void;
+  onBrowseFiles: (folder: LocalFolderDto) => void;
+  onRequestRemove: (folder: LocalFolderDto) => void;
+}) {
+  const locale = useAppStore((s) => s.locale);
+  const t = dictionaries[locale];
+
+  return (
+    <div {...drag.targetProps(folder.id)} className="rex-card relative flex min-h-[128px] flex-col justify-between p-4">
+      {drag.indicator(folder.id)}
+      <div className="flex items-start gap-2.5">
+        {reordering && (
+          <DragHandle
+            {...drag.handleProps(folder.id)}
+            itemLabel={folder.name}
+            orientation="horizontal"
+            onKeyboardMove={onMove}
+            announcements={t.sidebar.dragAnnouncements}
+          />
+        )}
+        <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] bg-accent-soft text-accent">
+          <FolderIcon size={20} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[14px] font-semibold text-fg">
+            {folder.name}
+          </div>
+          <div
+            title={folder.rootPath}
+            className="font-mono-code mt-0.5 truncate text-[12px] text-fg-muted"
+          >
+            {folder.rootPath}
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-3 flex items-center justify-end gap-1.5">
+        <Button
+          variant="secondary"
+          size="sm"
+          leftIcon={<FolderIcon size={13} />}
+          onClick={() => onBrowseFiles(folder)}
+        >
+          {t.librariesExtra.browseFiles}
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => onRequestRemove(folder)}
+        >
+          {t.librariesExtra.removeFolder}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function LibrariesPage() {
   const locale = useAppStore((s) => s.locale);
   const t = dictionaries[locale];
@@ -493,11 +654,16 @@ export function LibrariesPage() {
 
   const { data: catalogs = [], isPending: catalogsLoading } = useCatalogs();
   const { data: shares = [], isPending: sharesLoading } = useSmbShares();
+  const { data: localFolders = [], isPending: localLoading } =
+    useLocalFolders();
 
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(
     loadCollapsedGroups,
   );
+  const [orderPref, setOrderPref] = useState<LibrariesOrderPref>(loadOrderPref);
+  const [reordering, setReordering] = useState(false);
   const [addMenuAnchor, setAddMenuAnchor] = useState<DOMRect | null>(null);
+  const [pickingFolder, setPickingFolder] = useState(false);
 
   const [drivembyDialog, setDrivembyDialog] = useState<{
     open: boolean;
@@ -513,7 +679,73 @@ export function LibrariesPage() {
   }>({ open: false, mode: "add" });
 
   const [deleteTarget, setDeleteTarget] = useState<SmbShareView | null>(null);
+  const [deleteFolderTarget, setDeleteFolderTarget] =
+    useState<LocalFolderDto | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  const orderedShares = useMemo(() => {
+    const rank = new Map(orderPref.smbIds.map((id, i) => [id, i]));
+    return [...shares].sort((a, b) => {
+      const ra = rank.has(a.id) ? rank.get(a.id)! : 9999;
+      const rb = rank.has(b.id) ? rank.get(b.id)! : 9999;
+      return ra - rb || a.createdAt - b.createdAt;
+    });
+  }, [shares, orderPref.smbIds]);
+
+  const orderedLocalFolders = useMemo(() => {
+    const rank = new Map(orderPref.localIds.map((id, i) => [id, i]));
+    return [...localFolders].sort((a, b) => {
+      const ra = rank.has(a.id) ? rank.get(a.id)! : 9999;
+      const rb = rank.has(b.id) ? rank.get(b.id)! : 9999;
+      return ra - rb || a.sortOrder - b.sortOrder || a.createdAt - b.createdAt;
+    });
+  }, [localFolders, orderPref.localIds]);
+
+  const updateOrder = (next: LibrariesOrderPref) => {
+    setOrderPref(next);
+    saveOrderPref(next);
+  };
+
+  const handleMoveGroup = (groupId: LibraryGroupId, delta: number) => {
+    const idx = orderPref.groups.indexOf(groupId);
+    if (idx < 0) return;
+    updateOrder({
+      ...orderPref,
+      groups: moveInArray(orderPref.groups, idx, delta),
+    });
+  };
+
+  const handleMoveShare = (shareId: string, delta: number) => {
+    const ids = orderedShares.map((s) => s.id);
+    const idx = ids.indexOf(shareId);
+    if (idx < 0) return;
+    updateOrder({ ...orderPref, smbIds: moveInArray(ids, idx, delta) });
+  };
+
+  const handleMoveLocalFolder = (folderId: string, delta: number) => {
+    const ids = orderedLocalFolders.map((f) => f.id);
+    const idx = ids.indexOf(folderId);
+    if (idx < 0) return;
+    updateOrder({ ...orderPref, localIds: moveInArray(ids, idx, delta) });
+  };
+
+  const groupDrag = useListDrag(orderPref.groups, (index, delta) => {
+    handleMoveGroup(orderPref.groups[index], delta);
+  });
+  const shareDrag = useListDrag(orderedShares.map((share) => share.id), (index, delta) => {
+    handleMoveShare(orderedShares[index].id, delta);
+  }, { horizontal: true });
+  const folderDrag = useListDrag(orderedLocalFolders.map((folder) => folder.id), (index, delta) => {
+    handleMoveLocalFolder(orderedLocalFolders[index].id, delta);
+  }, { horizontal: true });
+
+  const handleResetOrder = () => {
+    updateOrder({
+      groups: [...DEFAULT_GROUP_ORDER],
+      smbIds: [],
+      localIds: [],
+    });
+  };
 
   const toggleGroup = (id: string) => {
     setCollapsed((prev) => {
@@ -527,6 +759,31 @@ export function LibrariesPage() {
     });
   };
 
+  const handleAddLocalFolder = async () => {
+    if (pickingFolder) return;
+    setPickingFolder(true);
+    try {
+      const added = await localFolderPickAndAdd();
+      if (added) {
+        await qc.invalidateQueries({ queryKey: qk.localFolders() });
+        pushToast({
+          message: `${t.librariesExtra.addLocalFolder}: ${added.name}`,
+          tone: "success",
+        });
+      }
+    } catch (err) {
+      const parsed = parseAppError(err);
+      if (parsed.code !== "localFolder.cancelled") {
+        pushToast({
+          message: getLocalizedErrorMessage(parsed, locale),
+          tone: "danger",
+        });
+      }
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
   const handleConfirmDeleteShare = async () => {
     if (!deleteTarget) return;
     setDeleting(true);
@@ -535,6 +792,24 @@ export function LibrariesPage() {
       await qc.invalidateQueries({ queryKey: qk.smbShares() });
       pushToast({ message: t.library.smb.remove, tone: "info" });
       setDeleteTarget(null);
+    } catch (err) {
+      pushToast({
+        message: getLocalizedErrorMessage(parseAppError(err), locale),
+        tone: "danger",
+      });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleConfirmDeleteFolder = async () => {
+    if (!deleteFolderTarget) return;
+    setDeleting(true);
+    try {
+      await localFolderRemove(deleteFolderTarget.id);
+      await qc.invalidateQueries({ queryKey: qk.localFolders() });
+      pushToast({ message: t.librariesExtra.removeFolder, tone: "info" });
+      setDeleteFolderTarget(null);
     } catch (err) {
       pushToast({
         message: getLocalizedErrorMessage(parseAppError(err), locale),
@@ -566,6 +841,12 @@ export function LibrariesPage() {
       onSelect: () => setSmbDialog({ open: true, mode: "add" }),
     },
     {
+      id: "add-local-folder",
+      label: t.librariesExtra.addLocalFolder,
+      icon: <FolderIcon size={16} />,
+      onSelect: () => void handleAddLocalFolder(),
+    },
+    {
       id: "add-115",
       label: t.library.add115Native,
       sublabel: t.common.phaseLater,
@@ -575,27 +856,296 @@ export function LibrariesPage() {
     },
   ];
 
-  const isLoading = catalogsLoading && sharesLoading;
-  const isEmpty = !isLoading && catalogs.length === 0 && shares.length === 0;
+  const isLoading = catalogsLoading && sharesLoading && localLoading;
+  const isEmpty =
+    !isLoading &&
+    catalogs.length === 0 &&
+    shares.length === 0 &&
+    localFolders.length === 0;
+
+  const renderGroupSection = (groupId: LibraryGroupId) => {
+    if (groupId === "drivemby") {
+      if (catalogs.length === 0) return null;
+      return (
+        <section key="drivemby">
+          <div {...groupDrag.targetProps(groupId)} className="relative mb-3 flex h-9 items-center justify-between">
+            {groupDrag.indicator(groupId)}
+            <div className="flex items-center gap-1.5">
+              {reordering && (
+                <DragHandle
+                  {...groupDrag.handleProps(groupId)}
+                  itemLabel={t.library.group.drivemby}
+                  onKeyboardMove={(d) => handleMoveGroup("drivemby", d)}
+                  announcements={t.sidebar.dragAnnouncements}
+                />
+              )}
+              <button
+                type="button"
+                aria-expanded={!collapsed.drivemby}
+                onClick={() => toggleGroup("drivemby")}
+                className="inline-flex cursor-pointer items-center gap-2 text-[14px] font-semibold text-fg"
+              >
+                <ChevronDownIcon
+                  size={16}
+                  className={`transition-transform duration-[180ms] ${
+                    collapsed.drivemby ? "-rotate-90" : ""
+                  }`}
+                />
+                <span>{t.library.group.drivemby}</span>
+                <span className="inline-flex h-5 items-center rounded-full bg-group px-2 text-[12px] font-medium text-fg-muted tabular-nums">
+                  {catalogs.length}
+                </span>
+              </button>
+            </div>
+          </div>
+          {!collapsed.drivemby && (
+            <div className="space-y-4">
+              {catalogs.map((cat) => (
+                <DrivembyCard
+                  key={cat.id}
+                  catalog={cat}
+                  onManage={(c, focusPw) =>
+                    setDrivembyDialog({
+                      open: true,
+                      mode: "manage",
+                      catalog: c,
+                      focusPassword: focusPw,
+                    })
+                  }
+                  onBrowse={(cid, kind, viewId) =>
+                    push({
+                      name: "libraryBrowse",
+                      catalogId: cid,
+                      kind,
+                      viewId,
+                    })
+                  }
+                />
+              ))}
+            </div>
+          )}
+        </section>
+      );
+    }
+
+    if (groupId === "smb") {
+      return (
+        <section key="smb">
+          <div {...groupDrag.targetProps(groupId)} className="relative mb-3 flex h-9 items-center justify-between">
+            {groupDrag.indicator(groupId)}
+            <div className="flex items-center gap-1.5">
+              {reordering && (
+                <DragHandle
+                  {...groupDrag.handleProps(groupId)}
+                  itemLabel={t.library.group.smb}
+                  onKeyboardMove={(d) => handleMoveGroup("smb", d)}
+                  announcements={t.sidebar.dragAnnouncements}
+                />
+              )}
+              <button
+                type="button"
+                aria-expanded={!collapsed.smb}
+                onClick={() => toggleGroup("smb")}
+                className="inline-flex cursor-pointer items-center gap-2 text-[14px] font-semibold text-fg"
+              >
+                <ChevronDownIcon
+                  size={16}
+                  className={`transition-transform duration-[180ms] ${
+                    collapsed.smb ? "-rotate-90" : ""
+                  }`}
+                />
+                <span>{t.library.group.smb}</span>
+                <span className="inline-flex h-5 items-center rounded-full bg-group px-2 text-[12px] font-medium text-fg-muted tabular-nums">
+                  {orderedShares.length}
+                </span>
+              </button>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              leftIcon={<PlusIcon size={14} />}
+              onClick={() => setSmbDialog({ open: true, mode: "add" })}
+            >
+              {t.library.group.addShare}
+            </Button>
+          </div>
+          {!collapsed.smb && (
+            <div
+              className="grid gap-4"
+              style={{
+                gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))",
+              }}
+            >
+              {orderedShares.map((s) => (
+                <SmbShareCard
+                  key={s.id}
+                  share={s}
+                  reordering={reordering}
+                  drag={shareDrag}
+                  onMove={(d) => handleMoveShare(s.id, d)}
+                  onBrowseFiles={(target) =>
+                    push({
+                      name: "rawFiles",
+                      rootKind: "smb_share",
+                      rootId: target.id,
+                      sourceName: target.name,
+                      relSegments: [],
+                    })
+                  }
+                  onEdit={(target) =>
+                    setSmbDialog({ open: true, mode: "edit", share: target })
+                  }
+                  onRequestDelete={(target) => setDeleteTarget(target)}
+                />
+              ))}
+
+              {/* Dashed Add Share Card */}
+              <button
+                type="button"
+                onClick={() => setSmbDialog({ open: true, mode: "add" })}
+                className="flex min-h-[128px] cursor-pointer flex-col items-center justify-center gap-2 rounded-card border-[1.5px] border-dashed border-line-strong text-[14px] font-medium text-fg-muted transition-colors hover:bg-group hover:text-fg"
+              >
+                <PlusIcon size={20} />
+                <span>{t.library.group.addShare}</span>
+              </button>
+            </div>
+          )}
+        </section>
+      );
+    }
+
+    // Local Media Folders Group
+    return (
+      <section key="local">
+        <div {...groupDrag.targetProps(groupId)} className="relative mb-3 flex h-9 items-center justify-between">
+          {groupDrag.indicator(groupId)}
+          <div className="flex items-center gap-1.5">
+            {reordering && (
+              <DragHandle
+                {...groupDrag.handleProps(groupId)}
+                itemLabel={t.librariesExtra.localFoldersGroup}
+                onKeyboardMove={(d) => handleMoveGroup("local", d)}
+                announcements={t.sidebar.dragAnnouncements}
+              />
+            )}
+            <button
+              type="button"
+              aria-expanded={!collapsed.local}
+              onClick={() => toggleGroup("local")}
+              className="inline-flex cursor-pointer items-center gap-2 text-[14px] font-semibold text-fg"
+            >
+              <ChevronDownIcon
+                size={16}
+                className={`transition-transform duration-[180ms] ${
+                  collapsed.local ? "-rotate-90" : ""
+                }`}
+              />
+              <span>{t.librariesExtra.localFoldersGroup}</span>
+              <span className="inline-flex h-5 items-center rounded-full bg-group px-2 text-[12px] font-medium text-fg-muted tabular-nums">
+                {orderedLocalFolders.length}
+              </span>
+            </button>
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            loading={pickingFolder}
+            leftIcon={<PlusIcon size={14} />}
+            onClick={() => void handleAddLocalFolder()}
+          >
+            {t.librariesExtra.addLocalFolder}
+          </Button>
+        </div>
+
+        {!collapsed.local && (
+          <div
+            className="grid gap-4"
+            style={{
+              gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))",
+            }}
+          >
+            {orderedLocalFolders.map((folder) => (
+              <LocalFolderCard
+                key={folder.id}
+                folder={folder}
+                reordering={reordering}
+                drag={folderDrag}
+                onMove={(d) => handleMoveLocalFolder(folder.id, d)}
+                onBrowseFiles={(target) =>
+                  push({
+                    name: "rawFiles",
+                    rootKind: "local_folder",
+                    rootId: target.id,
+                    sourceName: target.name,
+                    relSegments: [],
+                  })
+                }
+                onRequestRemove={(target) => setDeleteFolderTarget(target)}
+              />
+            ))}
+
+            <button
+              type="button"
+              disabled={pickingFolder}
+              onClick={() => void handleAddLocalFolder()}
+              className="flex min-h-[128px] cursor-pointer flex-col items-center justify-center gap-2 rounded-card border-[1.5px] border-dashed border-line-strong text-[14px] font-medium text-fg-muted transition-colors hover:bg-group hover:text-fg disabled:opacity-50"
+            >
+              <FolderIcon size={20} />
+              <span>{t.librariesExtra.addLocalFolder}</span>
+            </button>
+          </div>
+        )}
+      </section>
+    );
+  };
 
   return (
-    <div className="rex-page-pad mx-auto max-w-[1120px] py-6">
+    <div
+      data-testid="libraries-page"
+      className="rex-page-pad mx-auto max-w-[1120px] py-6 pb-14"
+    >
       {/* Page Action Header */}
-      <div className="mb-6 flex items-center justify-between gap-3">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-[28px] font-bold leading-[34px] text-fg">
           {t.library.title}
         </h1>
-        <Button
-          variant="primary"
-          size="sm"
-          leftIcon={<PlusIcon size={15} />}
-          rightIcon={<ChevronDownIcon size={14} />}
-          onClick={(e) =>
-            setAddMenuAnchor(e.currentTarget.getBoundingClientRect())
-          }
-        >
-          {t.library.add}
-        </Button>
+        <div className="flex items-center gap-2">
+          {!isEmpty &&
+            (reordering ? (
+              <>
+                <Button variant="ghost" size="sm" onClick={handleResetOrder}>
+                  {t.librariesExtra.reorderReset}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => setReordering(false)}
+                >
+                  {t.librariesExtra.reorderDone}
+                </Button>
+              </>
+            ) : (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setReordering(true)}
+              >
+                {t.common.reorder}
+              </Button>
+            ))}
+
+          <Button
+            variant="primary"
+            size="sm"
+            leftIcon={<PlusIcon size={15} />}
+            rightIcon={<ChevronDownIcon size={14} />}
+            onClick={(e) =>
+              setAddMenuAnchor(e.currentTarget.getBoundingClientRect())
+            }
+          >
+            {t.library.add}
+          </Button>
+        </div>
       </div>
 
       {isLoading ? (
@@ -613,7 +1163,7 @@ export function LibrariesPage() {
             title={t.library.empty.title}
             description={t.library.empty.desc}
           />
-          <div className="mt-2 grid w-full max-w-[520px] grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="mt-2 grid w-full max-w-[780px] grid-cols-1 gap-4 sm:grid-cols-3">
             <button
               type="button"
               onClick={() =>
@@ -647,121 +1197,30 @@ export function LibrariesPage() {
                 </div>
               </div>
             </button>
+
+            <button
+              type="button"
+              disabled={pickingFolder}
+              onClick={() => void handleAddLocalFolder()}
+              className="rex-card flex h-[124px] cursor-pointer flex-col items-start justify-between p-4 text-left hover:-translate-y-0.5"
+            >
+              <span className="inline-flex h-9 w-9 items-center justify-center rounded-control bg-accent-soft text-accent">
+                <FolderIcon size={18} />
+              </span>
+              <div>
+                <div className="text-[14px] font-semibold text-fg">
+                  {t.librariesExtra.addLocalFolder}
+                </div>
+                <div className="mt-0.5 text-[12px] text-fg-muted">
+                  {t.librariesExtra.localFoldersGroup}
+                </div>
+              </div>
+            </button>
           </div>
         </div>
       ) : (
         <div className="space-y-7">
-          {/* Drivemby Group */}
-          {catalogs.length > 0 && (
-            <section>
-              <div className="mb-3 flex h-9 items-center justify-between">
-                <button
-                  type="button"
-                  aria-expanded={!collapsed.drivemby}
-                  onClick={() => toggleGroup("drivemby")}
-                  className="inline-flex cursor-pointer items-center gap-2 text-[14px] font-semibold text-fg"
-                >
-                  <ChevronDownIcon
-                    size={16}
-                    className={`transition-transform duration-[180ms] ${
-                      collapsed.drivemby ? "-rotate-90" : ""
-                    }`}
-                  />
-                  <span>{t.library.group.drivemby}</span>
-                  <span className="inline-flex h-5 items-center rounded-full bg-group px-2 text-[12px] font-medium text-fg-muted tabular-nums">
-                    {catalogs.length}
-                  </span>
-                </button>
-              </div>
-              {!collapsed.drivemby && (
-                <div className="space-y-4">
-                  {catalogs.map((cat) => (
-                    <DrivembyCard
-                      key={cat.id}
-                      catalog={cat}
-                      onManage={(c, focusPw) =>
-                        setDrivembyDialog({
-                          open: true,
-                          mode: "manage",
-                          catalog: c,
-                          focusPassword: focusPw,
-                        })
-                      }
-                      onBrowse={(cid, kind, viewId) =>
-                        push({
-                          name: "libraryBrowse",
-                          catalogId: cid,
-                          kind,
-                          viewId,
-                        })
-                      }
-                    />
-                  ))}
-                </div>
-              )}
-            </section>
-          )}
-
-          {/* Local SMB Shares Group */}
-          <section>
-            <div className="mb-3 flex h-9 items-center justify-between">
-              <button
-                type="button"
-                aria-expanded={!collapsed.smb}
-                onClick={() => toggleGroup("smb")}
-                className="inline-flex cursor-pointer items-center gap-2 text-[14px] font-semibold text-fg"
-              >
-                <ChevronDownIcon
-                  size={16}
-                  className={`transition-transform duration-[180ms] ${
-                    collapsed.smb ? "-rotate-90" : ""
-                  }`}
-                />
-                <span>{t.library.group.smb}</span>
-                <span className="inline-flex h-5 items-center rounded-full bg-group px-2 text-[12px] font-medium text-fg-muted tabular-nums">
-                  {shares.length}
-                </span>
-              </button>
-              <Button
-                variant="ghost"
-                size="sm"
-                leftIcon={<PlusIcon size={14} />}
-                onClick={() => setSmbDialog({ open: true, mode: "add" })}
-              >
-                {t.library.group.addShare}
-              </Button>
-            </div>
-            {!collapsed.smb && (
-              <div
-                className="grid gap-4"
-                style={{
-                  gridTemplateColumns:
-                    "repeat(auto-fill, minmax(300px, 1fr))",
-                }}
-              >
-                {shares.map((s) => (
-                  <SmbShareCard
-                    key={s.id}
-                    share={s}
-                    onEdit={(target) =>
-                      setSmbDialog({ open: true, mode: "edit", share: target })
-                    }
-                    onRequestDelete={(target) => setDeleteTarget(target)}
-                  />
-                ))}
-
-                {/* Dashed Add Share Card */}
-                <button
-                  type="button"
-                  onClick={() => setSmbDialog({ open: true, mode: "add" })}
-                  className="flex min-h-[128px] cursor-pointer flex-col items-center justify-center gap-2 rounded-card border-[1.5px] border-dashed border-line-strong text-[13px] font-medium text-fg-muted transition-colors hover:bg-group hover:text-fg"
-                >
-                  <PlusIcon size={20} />
-                  <span>{t.library.group.addShare}</span>
-                </button>
-              </div>
-            )}
-          </section>
+          {orderPref.groups.map((gid) => renderGroupSection(gid))}
         </div>
       )}
 
@@ -789,6 +1248,7 @@ export function LibrariesPage() {
         onClose={() => setSmbDialog((prev) => ({ ...prev, open: false }))}
       />
 
+      {/* Delete SMB Share Confirm */}
       <Dialog
         open={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
@@ -804,7 +1264,6 @@ export function LibrariesPage() {
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={deleting}
                 onClick={() => setDeleteTarget(null)}
               >
                 {t.common.cancel}
@@ -823,6 +1282,43 @@ export function LibrariesPage() {
       >
         <p className="text-[14px] leading-[22px] text-fg-muted">
           {t.library.smb.removeConfirmDesc}
+        </p>
+      </Dialog>
+
+      {/* Delete Local Folder Confirm */}
+      <Dialog
+        open={Boolean(deleteFolderTarget)}
+        onClose={() => setDeleteFolderTarget(null)}
+        busy={deleting}
+        width={420}
+        title={fmt(t.librariesExtra.removeFolderConfirmTitle, {
+          name: deleteFolderTarget?.name ?? "",
+        })}
+        footer={
+          <>
+            <div />
+            <div className="flex items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setDeleteFolderTarget(null)}
+              >
+                {t.common.cancel}
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                loading={deleting}
+                onClick={() => void handleConfirmDeleteFolder()}
+              >
+                {t.librariesExtra.removeFolder}
+              </Button>
+            </div>
+          </>
+        }
+      >
+        <p className="text-[14px] leading-[22px] text-fg-muted">
+          {t.librariesExtra.removeFolderConfirmDesc}
         </p>
       </Dialog>
     </div>

@@ -103,6 +103,7 @@ export function getLocalizedErrorMessage(
   locale: Locale,
 ): string {
   const e = dictionaries[locale].errors;
+  const e4 = dictionaries[locale].errorsExtra;
   const host = typeof err.details?.host === "string" ? err.details.host : "";
   const share = typeof err.details?.share === "string" ? err.details.share : "";
   const port = typeof err.details?.port === "number" ? err.details.port : 445;
@@ -164,6 +165,53 @@ export function getLocalizedErrorMessage(
     case "playback.noMediaSources":
     case "playback.unsupportedSource":
       return err.message || e.playbackFailed;
+    case "settings.unknownKey":
+      return e4.settingsUnknownKey;
+    case "settings.shortcutReserved":
+      return e4.shortcutReserved;
+    case "settings.shortcutConflict":
+      return e4.shortcutConflict;
+    case "environment.cannotDeleteLast":
+      return e4.envCannotDeleteLast;
+    case "environment.avatarInvalid":
+      return e4.envAvatarInvalid;
+    case "board.locked":
+      return e4.boardLocked;
+    case "board.subscribedReadOnly":
+      return e4.boardSubscribedReadOnly;
+    case "board.cannotDeleteLast":
+      return e4.boardCannotDeleteLast;
+    case "board.importTooLarge":
+      return e4.boardImportTooLarge;
+    case "board.invalidSchema":
+      return e4.boardInvalidSchema;
+    case "board.unsupportedSchemaVersion":
+      return e4.boardUnsupportedVersion;
+    case "board.prototypePollutionBlocked":
+      return e4.boardPrototypePollution;
+    case "localFolder.driveRootForbidden":
+      return e4.localFolderDriveRoot;
+    case "localFolder.systemDirForbidden":
+      return e4.localFolderSystemDir;
+    case "localFolder.reparsePointRejected":
+      return e4.localFolderReparse;
+    case "rawFiles.outsideRoot":
+      return e4.rawFilesOutsideRoot;
+    case "rawFiles.unsupportedMediaType":
+      return e4.rawFilesUnsupportedMedia;
+    case "download.activeCannotDelete":
+      return e4.downloadActiveCannotDelete;
+    case "service.invalidConfig":
+    case "service.proxyInvalidUrl":
+      return e4.serviceInvalidConfig;
+    case "service.testFailed":
+      return e4.serviceTestFailed;
+    case "backup.invalidFormat":
+    case "backup.tooLarge":
+      return e4.backupInvalidFormat;
+    case "cache.clearFailed":
+    case "cache.busy":
+      return e4.cacheClearFailed;
     default:
       return err.message || e.unknown;
   }

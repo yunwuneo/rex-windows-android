@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-board-detach-subscription"
+description = "Enables the board_detach_subscription command without any pre-configured scope."
+commands.allow = ["board_detach_subscription"]
+
+[[permission]]
+identifier = "deny-board-detach-subscription"
+description = "Denies the board_detach_subscription command without any pre-configured scope."
+commands.deny = ["board_detach_subscription"]

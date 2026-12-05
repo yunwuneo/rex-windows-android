@@ -19,6 +19,21 @@
     "allow-rexscript-clear-caches",
     "allow-rexscript-get-tmdb-config",
     "allow-rexscript-set-tmdb-config",
-    "allow-rexscript-test-invoke"
+    "allow-rexscript-test-invoke",
+    "allow-rexscript-reorder-modules",
+    "allow-window-save-settings-pane",
+    "allow-settings-reset-group",
+    "allow-service-config-list",
+    "allow-service-config-get",
+    "allow-service-config-upsert",
+    "allow-service-config-delete",
+    "allow-service-config-test",
+    "allow-cache-get-stats",
+    "allow-cache-clear-category",
+    "allow-feedback-list",
+    "allow-feedback-create",
+    "allow-feedback-delete",
+    "allow-config-backup-export",
+    "allow-config-backup-import"
   ]
 }
