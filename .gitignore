@@ -8,6 +8,7 @@ dist-ssr/
 *.local
 
 # Rust / Tauri
+/target/
 src-tauri/target/
 src-tauri/gen/
 src-tauri/resources/*.dll
@@ -21,3 +22,14 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 .idea/
+
+# Android build outputs
+android/.gradle/
+android/**/build/
+android/local.properties
+android/keystore.properties
+android/**/jniLibs/**/*.so
+*.jks
+*.keystore
+*.apk
+*.aab

@@ -504,6 +504,7 @@ export interface Dictionary extends Phase4Dictionary {
       cleared: string;
       deleted: string;
       watchedPercent: string;
+      watchedAt: string;
       completed: string;
       thisDevice: string;
       resume: string;
@@ -549,6 +550,8 @@ export interface Dictionary extends Phase4Dictionary {
     authExpired: string;
     rateLimited: string;
     server: string;
+    pluginNonPublicDns: string;
+    pluginAccessDenied: string;
     unknown: string;
     smbHostUnreachable: string;
     smbPortBlocked: string;
@@ -1104,6 +1107,7 @@ export const dictionaries: Record<Locale, Dictionary> = {
         cleared: "已清空",
         deleted: "已删除 1 条记录",
         watchedPercent: "观看 {p}%",
+        watchedAt: "看到 {time}",
         completed: "已看完",
         thisDevice: "此设备",
         resume: "继续播放",
@@ -1150,6 +1154,8 @@ export const dictionaries: Record<Locale, Dictionary> = {
       authExpired: "登录已过期，请更新连接密码后重新登录。",
       rateLimited: "请求过于频繁，请在 {seconds} 秒后重试。",
       server: "服务器暂时不可用（{code}）。",
+      pluginNonPublicDns: "插件服务器被解析到了非公网地址。若使用代理的 Fake-IP 模式，请为该域名启用真实公网 IP 解析。",
+      pluginAccessDenied: "插件服务器拒绝访问（HTTP {code}）。请检查接口授权或更换服务器。",
       unknown: "出现未知错误。",
       smbHostUnreachable: "找不到主机 {host}，请检查网络与 NAS 状态。",
       smbPortBlocked: "端口 {port} 无法连接，可能被防火墙阻止。",
@@ -1777,6 +1783,7 @@ export const dictionaries: Record<Locale, Dictionary> = {
         cleared: "History cleared",
         deleted: "Entry deleted",
         watchedPercent: "{p}% watched",
+        watchedAt: "At {time}",
         completed: "Completed",
         thisDevice: "This Device",
         resume: "Resume",
@@ -1824,6 +1831,8 @@ export const dictionaries: Record<Locale, Dictionary> = {
       authExpired: "Your sign-in has expired. Please update your password and sign in again.",
       rateLimited: "Too many requests. Try again in {seconds}s.",
       server: "Server unavailable ({code}).",
+      pluginNonPublicDns: "The plugin server resolves to a non-public address. If your proxy uses Fake-IP mode, configure it to return the public IP for this domain.",
+      pluginAccessDenied: "The plugin server denied access (HTTP {code}). Check the API authorization or change the server.",
       unknown: "Something went wrong.",
       smbHostUnreachable: "Can't find host {host}.",
       smbPortBlocked: "Port {port} is unreachable. It may be blocked by a firewall.",

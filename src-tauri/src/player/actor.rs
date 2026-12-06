@@ -247,6 +247,7 @@ pub enum PlayerLifecycle {
     TimelineChanged {
         gen: u64,
         duration_became_known: bool,
+        duration: f64,
     },
     Progress {
         gen: u64,
@@ -3336,6 +3337,7 @@ fn handle_property_change(
                         PlayerLifecycle::TimelineChanged {
                             gen: tracker.snapshot.generation,
                             duration_became_known,
+                            duration: tracker.snapshot.duration,
                         },
                     );
                 }
@@ -3440,6 +3442,7 @@ fn handle_property_change(
                     PlayerLifecycle::TimelineChanged {
                         gen: tracker.snapshot.generation,
                         duration_became_known: false,
+                        duration: tracker.snapshot.duration,
                     },
                 );
             }

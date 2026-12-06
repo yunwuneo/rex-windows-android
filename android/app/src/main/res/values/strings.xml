@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="secrets_degraded">Secure credential storage is unavailable. Credentials are kept in memory. You may need to sign in again after restarting.</string>
+</resources>

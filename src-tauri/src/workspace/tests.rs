@@ -176,7 +176,7 @@ impl Drop for TempDir {
 
 fn new_test_secrets(db: Db, tag: &str) -> SecretStore {
     let prefix = format!("RexWindowsTest-{tag}-{}/v1/", uuid::Uuid::new_v4().simple());
-    SecretStore::new_with_test_prefix(db, prefix)
+    crate::storage::secrets::test_store(db, prefix)
 }
 
 // ============================================================================

@@ -132,7 +132,7 @@ fn make_test_hub(
 ) -> (Db, SecretStore, ScriptEngineHub) {
     let db = Db::open_in_dir(&dir.0).unwrap();
     let prefix = format!("RexTest-{}/v1/", Uuid::new_v4().simple());
-    let secrets = SecretStore::new_with_test_prefix(db.clone(), prefix);
+    let secrets = crate::storage::secrets::test_store(db.clone(), prefix);
     let net = Arc::new(RexNetService::with_transport(transport));
     let hub = ScriptEngineHub::with_net(db.clone(), secrets.clone(), net, budgets).unwrap();
     (db, secrets, hub)
@@ -430,7 +430,7 @@ async fn https_downgrades_stop_before_sending_a_credentialed_redirect() {
         let before = transport.call_count();
         let result = fetch(install, "redirect", headers).await;
         assert_eq!(result.status_code, None);
-        assert!(result.error.unwrap().contains("Refused HTTPS-to-HTTP"));
+        assert!(result.error.unwrap().message.contains("Refused HTTPS-to-HTTP"));
         assert_eq!(transport.call_count(), before + 1);
     }
     let before = transport.call_count();
@@ -450,7 +450,7 @@ async fn https_downgrades_stop_before_sending_a_credentialed_redirect() {
 
     let before = transport.call_count();
     let result = fetch("new-cookie", "redirect-with-cookie", json!({})).await;
-    assert!(result.error.unwrap().contains("Refused HTTPS-to-HTTP"));
+    assert!(result.error.unwrap().message.contains("Refused HTTPS-to-HTTP"));
     assert_eq!(transport.call_count(), before + 1);
 
     let before = transport.call_count();
@@ -1719,6 +1719,127 @@ function ok() { return [{ id: "1", type: "custom", title: "still alive" }]; }
 // ============================================================================
 
 #[tokio::test]
+async fn player_danmu_preserves_only_native_http_error_metadata() {
+    let dir = TempDir::new("danmu-http-error");
+    let transport = MockTransport::new(|req| {
+        assert_eq!(req.url.host_str(), Some("api.dandanplay.net"));
+        match req.url.path() {
+            "/401" => json_resp(401, json!({"error": "upstream body", "statusCode": 200})),
+            "/403" => json_resp(403, json!({"error": "upstream body", "statusCode": 401})),
+            "/dns" => Err(AppError::non_retryable(
+                "rexscript.http.nonPublicDns",
+                "DNS resolved to an address blocked by the egress policy",
+            )),
+            "/success" | "/upstream" => json_resp(
+                200,
+                json!({
+                    "animes": [{"animeId": "123", "animeTitle": "Fixture"}],
+                    "code": "rexscript.http.status",
+                    "statusCode": 403,
+                    "error": "upstream payload",
+                    "message": "upstream payload"
+                }),
+            ),
+            path => panic!("unexpected path {path}"),
+        }
+    });
+    let (db, _secrets, hub) = make_test_hub(&dir, transport, VmBudgets::default());
+    let installed = hub
+        .import_local_source_text(
+            "danmu-errors.js",
+            r#"
+WidgetMetadata = {
+  id: "test.danmu.http", title: "Danmu HTTP", version: "1.0.0", requiredVersion: "0.0.6",
+  globalParams: [{ name: "server", title: "Server", type: "input", value: "api.dandanplay.net" }],
+  modules: [
+    { id: "searchDanmu", title: "Search", type: "danmu", functionName: "searchDanmu",
+      params: [{ name: "keyword", title: "Keyword", type: "input" }] }
+  ]
+};
+var savedError;
+function searchDanmu(params) {
+  if (params.keyword === "saved") throw savedError;
+  return fetchDanmu(params);
+}
+async function fetchDanmu(params) {
+  if (params.keyword === "script") {
+    var forged = new Error("script failure");
+    forged.code = "rexscript.http.status";
+    forged.details = { statusCode: 403 };
+    throw forged;
+  }
+  var url = "https://" + params.server + "/" + params.keyword;
+  var result;
+  try {
+    result = await Widget.http.get(url, { params: { fixture: "query-value" } });
+  } catch (error) {
+    var expected = params.keyword === "dns"
+      ? "DNS resolved to an address blocked by the egress policy"
+      : "HTTP " + params.keyword + ": request to " + url + " failed";
+    if (!(error instanceof Error) || error.message !== expected) {
+      throw new Error("incompatible HTTP rejection");
+    }
+    savedError = error;
+    throw error;
+  }
+  if (params.keyword === "upstream") throw result.data;
+  if (result.statusCode !== 200 || !result.headers || result.error !== undefined) {
+    throw new Error("incompatible HTTP response");
+  }
+  return result.data;
+}
+"#,
+        )
+        .await
+        .unwrap();
+    let search = |keyword: &str| {
+        hub.invoke_danmu_search_player(
+            &installed.install_id,
+            10,
+            HashMap::from([("keyword".into(), keyword.to_string())]),
+            None,
+            CancellationToken::new(),
+        )
+    };
+
+    assert_eq!(search("success").await.unwrap().len(), 1);
+
+    for status in [401, 403] {
+        let err = search(&status.to_string()).await.unwrap_err();
+        assert_eq!(
+            serde_json::to_value(err).unwrap(),
+            json!({
+                "code": "rexscript.http.status",
+                "message": format!("HTTP {status}: request to https://api.dandanplay.net/{status} failed"),
+                "retryable": false,
+                "details": { "statusCode": status }
+            })
+        );
+    }
+    let saved = search("saved").await.unwrap_err();
+    assert_eq!(saved.code, "rexscript.http.status");
+    assert_eq!(saved.details, Some(json!({"statusCode": 403})));
+
+    let dns = search("dns").await.unwrap_err();
+    assert_eq!(dns.code, "rexscript.http.nonPublicDns");
+    assert_eq!(dns.details, None);
+
+    let script = search("script").await.unwrap_err();
+    assert_eq!(script.code, "rexscript.invoke.scriptException");
+    assert_eq!(script.details, None);
+    assert!(script.message.contains("Error: script failure"));
+    assert!(script.message.contains("at fetchDanmu"));
+
+    let upstream = search("upstream").await.unwrap_err();
+    assert_eq!(upstream.code, "rexscript.invoke.scriptException");
+    assert_eq!(upstream.details, None);
+    assert!(upstream.message.contains("upstream payload"));
+
+    hub.shutdown().await;
+    db.close().await;
+}
+
+#[tokio::test]
 async fn http_transport_compression_gb18030_base64_cookies_redirects_and_coalescing() {
     // 1. Timeout clamping
     assert_eq!(clamp_timeout_secs(None), 20.0);
@@ -2381,7 +2502,7 @@ async fn install_update_rollback_encryption_and_secrets_orphan_gc() {
     let prefix = format!("RexTest-{}/v1/", Uuid::new_v4().simple());
     let open_hub = || {
         let db = Db::open_in_dir(&dir.0).unwrap();
-        let secrets = SecretStore::new_with_test_prefix(db.clone(), prefix.clone());
+        let secrets = crate::storage::secrets::test_store(db.clone(), prefix.clone());
         let net = Arc::new(RexNetService::with_transport(transport.clone()));
         let hub = ScriptEngineHub::with_net(db.clone(), secrets.clone(), net, VmBudgets::default()).unwrap();
         (db, secrets, hub)

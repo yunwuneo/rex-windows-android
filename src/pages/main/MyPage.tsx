@@ -36,7 +36,13 @@ import {
   useRexScriptModules,
 } from "@/data/hooks";
 import { dictionaries, fmt } from "@/i18n";
-import { computeProgressPercent, formatShortTime } from "@/lib/format";
+import {
+  computeProgressPercent,
+  formatShortTime,
+  formatWatchedPosition,
+  hasKnownProgressPercent,
+  parseBigIntSafe,
+} from "@/lib/format";
 import { buildAvatarImgUrl, buildRexImgUrl } from "@/lib/rexImg";
 import { environmentSetActive, openSettingsWindow } from "@/lib/tauri";
 import { useAppStore } from "@/stores/appStore";
@@ -392,6 +398,14 @@ export function MyPage({ getScrollTop }: MyPageProps) {
                 entry.runTimeTicks,
                 entry.playedPercentage,
               );
+              const posTicks = parseBigIntSafe(entry.playbackPositionTicks);
+              const knownPct = hasKnownProgressPercent(
+                entry.playbackPositionTicks,
+                entry.runTimeTicks,
+                entry.playedPercentage,
+              );
+              const showWatchedPosition =
+                !entry.completed && !knownPct && posTicks > 0n;
               const thumbUrl = catalog
                 ? buildRexImgUrl(catalog.id, entry.itemId, "Primary")
                 : null;
@@ -432,17 +446,24 @@ export function MyPage({ getScrollTop }: MyPageProps) {
                       {entry.name}
                     </div>
                     <div className="flex items-center gap-2">
-                      <ProgressBar
-                        percent={entry.completed ? 100 : pct}
-                        height={2}
-                        className="max-w-[140px]"
-                      />
+                      {!showWatchedPosition && (
+                        <ProgressBar
+                          percent={entry.completed ? 100 : pct}
+                          height={2}
+                          className="max-w-[140px]"
+                        />
+                      )}
                       <span className="text-[12px] text-fg-subtle tabular-nums">
                         {entry.completed
                           ? t.watch.history.completed
-                          : fmt(t.watch.history.watchedPercent, {
-                              percent: Math.round(pct),
-                            })}
+                          : showWatchedPosition
+                            ? formatWatchedPosition(
+                                entry.playbackPositionTicks,
+                                locale,
+                              )
+                            : fmt(t.watch.history.watchedPercent, {
+                                p: Math.round(pct),
+                              })}
                       </span>
                     </div>
                   </div>

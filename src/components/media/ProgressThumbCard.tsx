@@ -15,6 +15,7 @@ import {
   computeProgressPercent,
   formatDuration,
   formatRemaining,
+  formatWatchedPosition,
 } from "@/lib/format";
 import { useAppStore } from "@/stores/appStore";
 import type { ItemDto } from "@/types/phase1";
@@ -60,11 +61,9 @@ export function ProgressThumbCard({
     item.runTimeTicks,
     ud?.playedPercentage,
   );
-  const remaining = formatRemaining(
-    item.runTimeTicks,
-    ud?.playbackPositionTicks,
-    locale,
-  );
+  const resumeLabel =
+    formatRemaining(item.runTimeTicks, ud?.playbackPositionTicks, locale) ||
+    formatWatchedPosition(ud?.playbackPositionTicks, locale);
 
   const primaryTitle = isEpisode ? item.seriesName ?? item.name : item.name;
   const epCode =
@@ -194,24 +193,24 @@ export function ProgressThumbCard({
             )}
           </div>
 
-          {/* Bottom-left remaining text or Up Next pill */}
+          {/* Playback time or Up Next pill */}
           <div className="pointer-events-none absolute bottom-2.5 left-2.5">
             {variant === "nextUp" ? (
               <span className="inline-flex h-5 items-center rounded-[6px] bg-accent px-1.5 text-[11px] font-semibold text-on-accent">
                 {t.detail.upNext}
               </span>
-            ) : remaining ? (
+            ) : resumeLabel ? (
               <span
                 className="text-[12px] font-medium text-white tabular-nums"
                 style={{ textShadow: "0 1px 4px rgb(0 0 0 / 0.7)" }}
               >
-                {remaining}
+                {resumeLabel}
               </span>
             ) : null}
           </div>
 
           {/* Flush bottom 4px progress bar */}
-          {variant === "resume" && (
+          {variant === "resume" && pct > 0 && (
             <div className="pointer-events-none absolute inset-x-0 bottom-0">
               <ProgressBar
                 percent={pct}

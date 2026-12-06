@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="file" path="rex.db" />
+    <exclude domain="file" path="rex.db-wal" />
+    <exclude domain="file" path="rex.db-shm" />
+    <exclude domain="file" path="rex.db-journal" />
+    <exclude domain="file" path="cache.db" />
+    <exclude domain="file" path="cache.db-wal" />
+    <exclude domain="file" path="cache.db-shm" />
+    <exclude domain="file" path="cache.db-journal" />
+    <exclude domain="file" path="imported-scripts/" />
+    <exclude domain="file" path="imported-scripts-staging/" />
+</full-backup-content>

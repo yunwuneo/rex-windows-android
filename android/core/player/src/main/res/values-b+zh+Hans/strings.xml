@@ -1,0 +1,13 @@
+<resources>
+    <string name="player_loading">正在加载视频</string>
+    <string name="player_skip_intro">片头</string>
+    <string name="player_skip_credits">片尾</string>
+    <string name="player_skip_recap">前情回顾</string>
+    <string name="player_skip_preview">下集预告</string>
+    <string name="player_skip_segment">片段</string>
+    <string name="player_skip_manual">跳过%1$s · %2$s</string>
+    <string name="player_skip_countdown">%2$d 秒后跳过%1$s</string>
+    <string name="player_skip_now">立即跳过</string>
+    <string name="player_skip_cancel">取消</string>
+    <string name="player_skip_undo">撤销跳过</string>
+</resources>

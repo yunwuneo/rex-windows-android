@@ -4,6 +4,7 @@ import {
   deriveSourceBadges,
   formatDuration,
   formatRemaining,
+  formatWatchedPosition,
 } from "@/lib/format";
 import { buildExtImgUrl } from "@/lib/rexImg";
 import type { ItemDto, PersonDto } from "@/types/phase1";
@@ -267,11 +268,9 @@ export function adaptDrivembyItem(
     item.runTimeTicks,
     ud?.playedPercentage,
   );
-  const remainingText = formatRemaining(
-    item.runTimeTicks,
-    ud?.playbackPositionTicks,
-    locale,
-  );
+  const remainingText =
+    formatRemaining(item.runTimeTicks, ud?.playbackPositionTicks, locale) ||
+    formatWatchedPosition(ud?.playbackPositionTicks, locale);
   const epLabel =
     isEpisode && item.parentIndexNumber != null && item.indexNumber != null
       ? `S${item.parentIndexNumber} · E${item.indexNumber}`

@@ -1,0 +1,17 @@
+Rex uses io.github.abdallahmehiz:mpv-android-lib:0.2.2 and its Android AAR.
+
+The Java and JNI wrapper is published under the MIT License. The AAR
+bundles GPL-enabled libmpv and FFmpeg. Its FFmpeg configuration enables
+GPL and version 3. The build includes libass (ISC) and libplacebo
+(LGPL-2.1-or-later).
+
+The upstream source, build recipes, license texts, and component list
+are available at the exact release tag.
+
+https://github.com/abdallahmehiz/mpv-android/tree/v0.2.2
+https://github.com/abdallahmehiz/mpv-android/blob/v0.2.2/LICENSE
+https://github.com/abdallahmehiz/mpv-android/blob/v0.2.2/docs/licenses.html
+https://github.com/abdallahmehiz/mpv-android/tree/v0.2.2/buildscripts
+
+The published Android AAR SHA-256 is
+4436e94ed57bf67406c5442569ac513a0e3efc1bb99b71260d7b33d780be8044.

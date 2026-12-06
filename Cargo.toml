@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/rex-core", "crates/rex-ffi", "src-tauri"]
+default-members = ["crates/rex-core", "src-tauri"]
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+# Retain the ELF symbol table for UniFFI binding generation and symbolication.
+strip = "debuginfo"

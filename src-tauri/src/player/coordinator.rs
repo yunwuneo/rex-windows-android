@@ -57,6 +57,8 @@ pub struct SessionEndedEvent {
     pub item_id: Option<String>,
     pub session_uuid: String,
     pub position_ticks: Ticks,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_ticks: Option<Ticks>,
     pub completed: bool,
     pub reason: String,
 }
@@ -1289,8 +1291,42 @@ impl PlaybackCoordinator {
             PlayerLifecycle::TimelineChanged {
                 gen,
                 duration_became_known,
+                duration,
             } => {
                 self.schedule_segments(gen, duration_became_known);
+                if !duration_became_known {
+                    return;
+                }
+                let runtime_ticks = Ticks::from_secs_f64(duration).raw();
+                if runtime_ticks <= 0 {
+                    return;
+                }
+                let session_uuid = {
+                    let mut sessions = self.inner.sessions_by_gen.lock().await;
+                    let Some(sess) = sessions.get_mut(&gen) else {
+                        return;
+                    };
+                    if sess.runtime_ticks <= 0 {
+                        sess.runtime_ticks = runtime_ticks;
+                    }
+                    sess.session_uuid.clone()
+                };
+                let write_res = self
+                    .inner
+                    .db
+                    .write(move |tx| {
+                        tx.execute(
+                            "UPDATE playback_events SET runtime_ticks = ?1
+                             WHERE session_uuid = ?2 AND runtime_ticks <= 0",
+                            rusqlite::params![runtime_ticks, session_uuid],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        Ok(())
+                    })
+                    .await;
+                if let Err(err) = write_res {
+                    warn!(gen, error = %err, "Failed saving playback duration to SQLite");
+                }
             }
             PlayerLifecycle::Progress {
                 gen,
@@ -1559,6 +1595,7 @@ impl PlaybackCoordinator {
                     item_id: sess.item_id.clone(),
                     session_uuid: sess.session_uuid.clone(),
                     position_ticks: Ticks(final_ticks),
+                    runtime_ticks: (sess.runtime_ticks > 0).then_some(Ticks(sess.runtime_ticks)),
                     completed,
                     reason: reason.as_str().to_string(),
                 };
@@ -1962,7 +1999,7 @@ mod tests {
         let dir = TempDir::new();
         let db = Db::open_in_dir(&dir.0).unwrap();
         let test_prefix = format!("RexWindowsTest-{}/v1/", Uuid::new_v4().simple());
-        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+        let secrets = crate::storage::secrets::test_store(db.clone(), test_prefix);
         let (cat_id, tok_ref) = seed_test_catalog(&db, &secrets, port).await;
 
         let registry = DrivembyRegistry::new(db.clone(), secrets.clone(), None).unwrap();
@@ -2007,6 +2044,7 @@ mod tests {
         assert_eq!(ended_ev.catalog_id.as_deref(), Some(cat_id.as_str()));
         assert_eq!(ended_ev.item_id.as_deref(), Some("ep-1"));
         assert_eq!(ended_ev.position_ticks, Ticks(425_000_000));
+        assert_eq!(ended_ev.runtime_ticks, Some(Ticks(1_000_000_000)));
         assert!(!ended_ev.completed);
         let persisted = db
             .get_user_media_state(&cat_id, "ep-1")
@@ -2072,7 +2110,7 @@ mod tests {
         let dir = TempDir::new();
         let db = Db::open_in_dir(&dir.0).unwrap();
         let test_prefix = format!("RexWindowsTest-{}/v1/", Uuid::new_v4().simple());
-        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+        let secrets = crate::storage::secrets::test_store(db.clone(), test_prefix);
         let (cat_id, tok_ref) = seed_test_catalog(&db, &secrets, 1).await;
 
         // Pre-seed an existing resume position of 123 seconds (1_230_000_000 ticks).
@@ -2221,7 +2259,7 @@ mod tests {
         let dir = TempDir::new();
         let db = Db::open_in_dir(&dir.0).unwrap();
         let test_prefix = format!("RexWindowsTest-CoordExit-{}/v1/", Uuid::new_v4().simple());
-        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+        let secrets = crate::storage::secrets::test_store(db.clone(), test_prefix);
         let registry = DrivembyRegistry::new(db.clone(), secrets.clone(), None).unwrap();
         let sync_worker = SyncOutboxWorker::new(db.clone(), registry.clone(), None);
         let (coord, _ended_rx) = build_test_coordinator(db.clone(), secrets, registry, sync_worker);
@@ -2245,7 +2283,7 @@ mod tests {
         let dir = TempDir::new();
         let db = Db::open_in_dir(&dir.0).unwrap();
         let test_prefix = format!("RexWindowsTest-RevokeBound-{}/v1/", Uuid::new_v4().simple());
-        let secrets = SecretStore::new_with_test_prefix(db.clone(), test_prefix);
+        let secrets = crate::storage::secrets::test_store(db.clone(), test_prefix);
         let registry = DrivembyRegistry::new(db.clone(), secrets.clone(), None).unwrap();
         let sync_worker = SyncOutboxWorker::new(db.clone(), registry.clone(), None);
         let (coord, _ended_rx) = build_test_coordinator(db.clone(), secrets, registry, sync_worker);
@@ -2290,6 +2328,66 @@ mod tests {
         let r_inflight = client.get(&inflight_url).send().await.unwrap();
         assert_eq!(r_inflight.status(), reqwest::StatusCode::OK);
 
+        coord.inner.proxy.shutdown();
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn timeline_changed_persists_late_duration_before_session_ends() {
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let test_prefix = format!("RexWindowsTest-TimelineDur-{}/v1/", Uuid::new_v4().simple());
+        let secrets = crate::storage::secrets::test_store(db.clone(), test_prefix);
+        let (cat_id, tok_ref) = seed_test_catalog(&db, &secrets, 9).await;
+        let registry = DrivembyRegistry::new(db.clone(), secrets.clone(), None).unwrap();
+        let sync_worker = SyncOutboxWorker::new(db.clone(), registry.clone(), None);
+        let (coord, mut ended_rx) =
+            build_test_coordinator(db.clone(), secrets.clone(), registry, sync_worker);
+
+        register_session(&coord, 1, &cat_id, "ep-late", "sess-late", "ps-late", 0, 0).await;
+        coord
+            .handle_lifecycle_event(PlayerLifecycle::FileLoaded {
+                gen: 1,
+                duration: 0.0,
+            })
+            .await;
+        assert!(db
+            .get_known_runtime_ticks_map(&cat_id, &["ep-late".to_string()])
+            .await
+            .unwrap()
+            .is_empty());
+
+        coord
+            .handle_lifecycle_event(PlayerLifecycle::TimelineChanged {
+                gen: 1,
+                duration_became_known: true,
+                duration: 2700.0,
+            })
+            .await;
+
+        let known = db
+            .get_known_runtime_ticks_map(&cat_id, &["ep-late".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(known.get("ep-late"), Some(&27_000_000_000));
+
+        coord
+            .handle_lifecycle_event(PlayerLifecycle::Ended {
+                gen: 1,
+                reason: EndReason::Stop,
+                last_pos: 300.0,
+                duration: 0.0,
+                reached_file_loaded: true,
+                playback_restarted: true,
+                error: None,
+            })
+            .await;
+
+        let ended_ev = ended_rx.try_recv().expect("session-ended must be emitted");
+        assert_eq!(ended_ev.runtime_ticks, Some(Ticks(27_000_000_000)));
+        assert!(!ended_ev.completed);
+
+        let _ = secrets.delete(&tok_ref).await;
         coord.inner.proxy.shutdown();
         db.close().await;
     }

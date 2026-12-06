@@ -1,0 +1,6 @@
+<resources>
+    <string name="pip_rewind">Rewind 10 seconds</string>
+    <string name="pip_play">Play</string>
+    <string name="pip_pause">Pause</string>
+    <string name="pip_forward">Fast-forward 15 seconds</string>
+</resources>

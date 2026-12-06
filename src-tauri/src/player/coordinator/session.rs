@@ -371,6 +371,12 @@ pub(super) fn source_dto(
 
 fn episode(item: ItemDto) -> PlayerEpisodeSummary {
     let state = item.user_data.unwrap_or_default();
+    let played_percentage = state.played_percentage.or_else(|| {
+        let position = state.playback_position_ticks.raw();
+        let runtime = item.run_time_ticks?.raw();
+        (position > 0 && runtime > 0)
+            .then(|| ((position as f64 / runtime as f64) * 100.0).clamp(0.0, 100.0))
+    });
     PlayerEpisodeSummary {
         item_id: item.id,
         name: item.name,
@@ -380,7 +386,7 @@ fn episode(item: ItemDto) -> PlayerEpisodeSummary {
         runtime_ticks: item.run_time_ticks,
         position_ticks: state.playback_position_ticks,
         played: state.played,
-        played_percentage: state.played_percentage,
+        played_percentage,
         thumb_url: item.images.primary_url.or(item.images.backdrop_url),
     }
 }

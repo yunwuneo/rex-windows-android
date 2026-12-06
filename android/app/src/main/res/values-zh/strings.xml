@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="secrets_degraded">安全凭据存储不可用。凭据暂存在内存中，重启后可能需要重新登录。</string>
+</resources>

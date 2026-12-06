@@ -1113,7 +1113,7 @@ function DrivembyMediaDetail({
               <span className="tabular-nums">{primaryBtnLabel}</span>
 
               {/* Embedded 2px resume bar */}
-              {hasResume && !isBindRequired && (
+              {hasResume && resumePct > 0 && !isBindRequired && (
                 <span
                   className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px]"
                   style={{ backgroundColor: "rgb(255 255 255 / 0.25)" }}
@@ -1631,7 +1631,7 @@ function DrivembyMediaDetail({
                           </span>
                         )}
 
-                        {epInProgress && (
+                        {epInProgress && epPct > 0 && (
                           <div className="pointer-events-none absolute inset-x-0 bottom-0">
                             <ProgressBar
                               percent={epPct}
@@ -1654,7 +1654,10 @@ function DrivembyMediaDetail({
                           )}
                           <span>{epMeta}</span>
                           {epInProgress && (
-                            <SpecBadge accent>{t.detail.nowWatching}</SpecBadge>
+                            <SpecBadge accent>
+                              {t.detail.nowWatching}
+                              {epPct === 0 && ` · ${formatClockTime(ticksToSeconds(epUd?.playbackPositionTicks))}`}
+                            </SpecBadge>
                           )}
                           {!epInProgress && isUpNext && (
                             <SpecBadge accent>{t.detail.upNext}</SpecBadge>

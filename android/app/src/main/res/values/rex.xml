@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Rex</string>
+    <style name="Theme.Rex" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#121723</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:navigationBarColor">#121723</item>
+        <item name="android:statusBarColor">#121723</item>
+    </style>
+</resources>

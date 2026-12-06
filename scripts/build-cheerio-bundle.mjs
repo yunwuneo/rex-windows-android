@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Reproducible build script for `src-tauri/resources/cheerio.bundle.js`.
+ * Reproducible build script for `crates/rex-core/resources/cheerio.bundle.js`.
  *
  * Bundles MIT-licensed `cheerio@1.2.0` (`dist/browser/index.js`) as a classic IIFE
  * exposing `globalThis.cheerio = { load, contains, merge }` with zero Node or DOM
@@ -24,9 +24,9 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
-const outDir = resolve(rootDir, "src-tauri", "resources");
+const outDir = resolve(rootDir, "crates", "rex-core", "resources");
 const outFile = resolve(outDir, "cheerio.bundle.js");
-const licenseOut = resolve(outDir, "cheerio.LICENSE.txt");
+const licenseOut = resolve(rootDir, "src-tauri", "resources", "cheerio.LICENSE.txt");
 
 mkdirSync(outDir, { recursive: true });
 

@@ -1,0 +1,13 @@
+<resources>
+    <string name="player_loading">Loading video</string>
+    <string name="player_skip_intro">intro</string>
+    <string name="player_skip_credits">credits</string>
+    <string name="player_skip_recap">recap</string>
+    <string name="player_skip_preview">preview</string>
+    <string name="player_skip_segment">segment</string>
+    <string name="player_skip_manual">Skip %1$s · %2$s</string>
+    <string name="player_skip_countdown">Skipping %1$s in %2$d s</string>
+    <string name="player_skip_now">Skip now</string>
+    <string name="player_skip_cancel">Cancel</string>
+    <string name="player_skip_undo">Undo skip</string>
+</resources>

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="rex.db" />
+        <exclude domain="file" path="rex.db-wal" />
+        <exclude domain="file" path="rex.db-shm" />
+        <exclude domain="file" path="rex.db-journal" />
+        <exclude domain="file" path="cache.db" />
+        <exclude domain="file" path="cache.db-wal" />
+        <exclude domain="file" path="cache.db-shm" />
+        <exclude domain="file" path="cache.db-journal" />
+        <exclude domain="file" path="imported-scripts/" />
+        <exclude domain="file" path="imported-scripts-staging/" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="rex.db" />
+        <exclude domain="file" path="rex.db-wal" />
+        <exclude domain="file" path="rex.db-shm" />
+        <exclude domain="file" path="rex.db-journal" />
+        <exclude domain="file" path="cache.db" />
+        <exclude domain="file" path="cache.db-wal" />
+        <exclude domain="file" path="cache.db-shm" />
+        <exclude domain="file" path="cache.db-journal" />
+        <exclude domain="file" path="imported-scripts/" />
+        <exclude domain="file" path="imported-scripts-staging/" />
+    </device-transfer>
+</data-extraction-rules>

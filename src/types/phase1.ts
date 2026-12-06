@@ -483,6 +483,7 @@ export interface SessionEndedEvent {
   itemId?: string | null;
   sessionUuid: string;
   positionTicks: TicksStr;
+  runtimeTicks?: TicksStr | null;
   completed: boolean;
   reason: string;
 }

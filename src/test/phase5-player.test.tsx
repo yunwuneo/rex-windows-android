@@ -8,7 +8,7 @@ import { PlayerTimeline } from "@/components/player/PlayerTimeline";
 import { StartupSpecHud } from "@/components/player/StartupSpecHud";
 import { danmuDefaults } from "@/components/player/panels/DanmuPanel";
 import { usePlayerPreferences } from "@/components/player/usePlayerPreferences";
-import { dictionaries } from "@/i18n";
+import { dictionaries, fmt } from "@/i18n";
 import { PlayerWindow } from "@/pages/PlayerWindow";
 import { useAppStore } from "@/stores/appStore";
 import { INITIAL_PLAYER_SNAPSHOT, INITIAL_WINDOW_STATE, type PlayerPreferenceRequest, type PlayerSessionContextDto, type PlayerSnapshot, type PlayerWritableSettingKey, type ThumbnailCapabilityDto, type TrackInfo } from "@/types/player";
@@ -473,6 +473,17 @@ describe("shortcuts, gestures and drawers", () => {
     expect(screen.getByTestId("player-root")).toHaveAttribute("data-chrome", "false");
   });
 
+  it("shows episode progress from position and runtime ticks without a percentage", async () => {
+    const partial = { ...episode, positionTicks: "1200000000" as TicksStr };
+    mountPlayer(movie, { ...context, episodes: [partial] });
+    await ready();
+    fireEvent.click(screen.getByTestId("player-panel-btn-sources"));
+    fireEvent.click(screen.getByTestId("drawer-tab-episodes"));
+    const panel = within(screen.getByTestId("drawer-panel-episodes"));
+    const row = panel.getByRole("button", { name: /E8/ });
+    expect(row.querySelector(".player-episode-progress")).toHaveStyle({ width: "40%" });
+  });
+
   it("renders all seven panels, preserves failed sources, gates tuning and persists allowlisted changes", async () => {
     mountPlayer();
     await ready();
@@ -643,6 +654,36 @@ describe("subtitles, danmu, segments and autoplay", () => {
     });
     fireEvent.click(panel.getByRole("button", { name: t.danmu.reload }));
     await waitFor(() => expect(ipc("rexscript_get_danmu_comments")).toHaveLength(2));
+  });
+
+  it("explains danmu DNS and access failures and clears the message after a successful retry", async () => {
+    mountPlayer();
+    await ready();
+    stubCommand("player_list_media_modules", () => [{ installId: "module", widgetId: "danmu", version: "1", title: "Module" }]);
+    stubCommand("rexscript_search_danmu", () => {
+      throw { code: "rexscript.http.nonPublicDns", message: "Non-public DNS address" };
+    });
+    fireEvent.click(screen.getByTestId("toolbar-item-danmu"));
+    const panel = within(screen.getByTestId("danmu-panel"));
+    fireEvent.click(panel.getByRole("button", { name: t.danmu.searchSource }));
+    const search = await panel.findByRole("button", { name: t.labels.search });
+    await waitFor(() => expect(search).toBeEnabled());
+    fireEvent.click(search);
+    const { pluginNonPublicDns, pluginAccessDenied } = dictionaries.en.errors;
+    await panel.findByText(pluginNonPublicDns);
+
+    stubCommand("rexscript_search_danmu", () => {
+      throw { code: "rexscript.http.status", message: "HTTP 403", details: { statusCode: 403 } };
+    });
+    fireEvent.click(search);
+    const accessDenied = fmt(pluginAccessDenied, { code: 403 });
+    await panel.findByText(accessDenied);
+    expect(panel.queryByText(pluginNonPublicDns)).not.toBeInTheDocument();
+
+    stubCommand("rexscript_search_danmu", () => [{ animeRef: "anime", animeTitle: "Anime" }]);
+    fireEvent.click(search);
+    await panel.findByRole("button", { name: "Anime" });
+    expect(panel.queryByText(accessDenied)).not.toBeInTheDocument();
   });
 
   it("discards legacy stored danmu handles and never reloads an online handle across generations", async () => {

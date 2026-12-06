@@ -15,7 +15,7 @@ import { RexImage } from "@/components/media/RexImage";
 import { FloatingMenu, type MenuItemSpec } from "@/components/ui/Menu";
 import { ProgressBar } from "@/components/ui/Primitives";
 import { dictionaries, fmt, plural } from "@/i18n";
-import { computeProgressPercent, parseBigIntSafe } from "@/lib/format";
+import { computeProgressPercent } from "@/lib/format";
 import { useAppStore } from "@/stores/appStore";
 import type { ItemDto } from "@/types/phase1";
 
@@ -64,14 +64,12 @@ export function PosterCard({
   const ud = item.userData;
   const isPlayed = Boolean(ud?.played);
   const unplayedCount = ud?.unplayedItemCount ?? null;
-  const posTicks = parseBigIntSafe(ud?.playbackPositionTicks);
   const progressPct = computeProgressPercent(
     ud?.playbackPositionTicks,
     item.runTimeTicks,
     ud?.playedPercentage,
   );
-  const showProgress =
-    !isPlayed && (posTicks > 0n || (progressPct > 0 && progressPct < 100));
+  const showProgress = !isPlayed && progressPct > 0 && progressPct < 100;
 
   const isPlaying =
     activePlayback?.catalogId === item.catalogId &&

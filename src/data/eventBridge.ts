@@ -1,7 +1,10 @@
 import { useEffect, useRef } from "react";
 import { queryClient } from "@/data/queryClient";
 import { qk } from "@/data/keys";
-import { computeProgressPercent } from "@/lib/format";
+import {
+  computeProgressPercent,
+  parseBigIntSafe,
+} from "@/lib/format";
 import {
   appGetAboutInfo,
   boardList,
@@ -37,24 +40,20 @@ interface InfiniteItemListData {
   pageParams: unknown[];
 }
 
-function patchItemUserData(
-  item: ItemDto,
-  itemId: string,
-  patcher: (prev: UserDataDto) => UserDataDto,
-): ItemDto {
-  if (item.id !== itemId) return item;
-  const base: UserDataDto = item.userData ?? {
-    isFavorite: false,
-    isWatchlisted: false,
-    played: false,
-    playbackPositionTicks: "0" as TicksStr,
-    playCount: 0,
-  };
-  return {
-    ...item,
-    userData: patcher(base),
-  };
-}
+const ITEM_ARRAY_QUERY_KEYS = new Set(["latest"]);
+const ITEM_LIST_QUERY_KEYS = new Set([
+  "views",
+  "resume",
+  "nextUp",
+  "seasons",
+  "episodes",
+  "watchlist",
+  "favorites",
+  "similar",
+  "personItems",
+  "upcoming",
+]);
+const INFINITE_ITEM_LIST_QUERY_KEYS = new Set(["items"]);
 
 /**
  * Step 1 of two-phase flicker-free refresh:
@@ -65,11 +64,29 @@ export function patchCachedItemUserData(
   catalogId: string,
   itemId: string,
   patcher: (prev: UserDataDto, item: ItemDto) => UserDataDto,
+  runtimeTicks?: TicksStr | null,
 ): void {
+  const knownRuntime =
+    parseBigIntSafe(runtimeTicks) > 0n ? runtimeTicks : undefined;
+  const patchItem = (item: ItemDto): ItemDto => {
+    if (item.id !== itemId) return item;
+    const updated =
+      knownRuntime && parseBigIntSafe(item.runTimeTicks) <= 0n
+        ? { ...item, runTimeTicks: knownRuntime }
+        : item;
+    const base: UserDataDto = item.userData ?? {
+      isFavorite: false,
+      isWatchlisted: false,
+      played: false,
+      playbackPositionTicks: "0" as TicksStr,
+      playCount: 0,
+    };
+    return { ...updated, userData: patcher(base, updated) };
+  };
   const cache = queryClient.getQueryCache();
   for (const query of cache.getAll()) {
     const key = query.queryKey;
-    if (!Array.isArray(key) || key[1] !== catalogId) continue;
+    if (!Array.isArray(key) || typeof key[0] !== "string" || key[1] !== catalogId) continue;
 
     const data = query.state.data;
     if (!data) continue;
@@ -77,29 +94,27 @@ export function patchCachedItemUserData(
     // Single ItemDto (`["item", cid, itemId]`)
     if (key[0] === "item" && key[2] === itemId) {
       const item = data as ItemDto;
-      queryClient.setQueryData(
-        key,
-        patchItemUserData(item, itemId, (prev) => patcher(prev, item)),
-      );
+      queryClient.setQueryData(key, patchItem(item));
       continue;
     }
 
     // ItemDto[] (`["latest", cid, ...]`)
-    if (Array.isArray(data) && data.length > 0 && "id" in data[0]) {
+    if (
+      ITEM_ARRAY_QUERY_KEYS.has(key[0]) &&
+      Array.isArray(data) &&
+      data.length > 0 &&
+      "id" in data[0]
+    ) {
       const list = data as ItemDto[];
       if (list.some((it) => it.id === itemId)) {
-        queryClient.setQueryData(
-          key,
-          list.map((it) =>
-            patchItemUserData(it, itemId, (prev) => patcher(prev, it)),
-          ),
-        );
+        queryClient.setQueryData(key, list.map(patchItem));
       }
       continue;
     }
 
-    // ItemListDto (`resume`, `nextUp`, `episodes`, `watchlist`, `favorites`)
+    // ItemListDto (`resume`, `nextUp`, `episodes`, `watchlist`, `favorites`, ...)
     if (
+      ITEM_LIST_QUERY_KEYS.has(key[0]) &&
       typeof data === "object" &&
       "items" in data &&
       Array.isArray((data as ItemListDto).items)
@@ -108,9 +123,7 @@ export function patchCachedItemUserData(
       if (listDto.items.some((it) => it.id === itemId)) {
         queryClient.setQueryData<ItemListDto>(key, {
           ...listDto,
-          items: listDto.items.map((it) =>
-            patchItemUserData(it, itemId, (prev) => patcher(prev, it)),
-          ),
+          items: listDto.items.map(patchItem),
         });
       }
       continue;
@@ -118,6 +131,7 @@ export function patchCachedItemUserData(
 
     // InfiniteData<ItemListDto> (`items` infinite query)
     if (
+      INFINITE_ITEM_LIST_QUERY_KEYS.has(key[0]) &&
       typeof data === "object" &&
       "pages" in data &&
       Array.isArray((data as InfiniteItemListData).pages)
@@ -131,9 +145,7 @@ export function patchCachedItemUserData(
           ...inf,
           pages: inf.pages.map((p) => ({
             ...p,
-            items: p.items.map((it) =>
-              patchItemUserData(it, itemId, (prev) => patcher(prev, it)),
-            ),
+            items: p.items.map(patchItem),
           })),
         });
       }
@@ -537,25 +549,32 @@ export function usePhase1EventBridge(windowKind: "main" | "settings" | "player")
             listenPlaybackSessionEnded((ev) => {
               setActivePlayback(null);
               if (!ev.catalogId || !ev.itemId) return;
-              patchCachedItemUserData(ev.catalogId, ev.itemId, (prev, item) => {
-                const nextPos = ev.completed
-                  ? ("0" as TicksStr)
-                  : ev.positionTicks;
-                const pct = ev.completed
-                  ? 100
-                  : computeProgressPercent(
-                      nextPos,
-                      item.runTimeTicks,
-                      prev.playedPercentage,
-                    );
-                return {
-                  ...prev,
-                  played: ev.completed ? true : prev.played,
-                  playbackPositionTicks: nextPos,
-                  playedPercentage: pct,
-                  lastPlayedDate: new Date().toISOString(),
-                };
-              });
+              patchCachedItemUserData(
+                ev.catalogId,
+                ev.itemId,
+                (prev, item) => {
+                  const nextPos = ev.completed
+                    ? ("0" as TicksStr)
+                    : ev.positionTicks;
+                  const effectiveRuntime = item.runTimeTicks;
+                  const hasRuntime = parseBigIntSafe(effectiveRuntime) > 0n;
+                  const playedPercentage = ev.completed
+                    ? 100
+                    : hasRuntime
+                      ? parseBigIntSafe(nextPos) > 0n
+                        ? computeProgressPercent(nextPos, effectiveRuntime)
+                        : 0
+                      : undefined;
+                  return {
+                    ...prev,
+                    played: ev.completed || prev.played,
+                    playbackPositionTicks: nextPos,
+                    playedPercentage,
+                    lastPlayedDate: new Date().toISOString(),
+                  };
+                },
+                ev.runtimeTicks,
+              );
               dirtyCatalogsRef.current.add(ev.catalogId);
             }),
           ))

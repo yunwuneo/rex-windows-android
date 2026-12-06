@@ -135,24 +135,7 @@ pub struct SeekableRange {
     pub end: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChapterInfo {
-    pub id: String,
-    pub title: String,
-    pub start: f64,
-    pub end: Option<f64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentInfo {
-    pub id: String,
-    pub kind: String,
-    pub start: f64,
-    pub end: f64,
-    pub source: String,
-}
+pub use rex_core::skip::{ChapterInfo, SegmentInfo};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -840,9 +823,9 @@ pub async fn player_attach(
 ) -> AppResult<PlayerSnapshot> {
     require_window_label(&window, &["player"], "player_attach")?;
     let guard = state.init_lock.lock().await;
-    let rt = state
-        .get_runtime()
-        .ok_or_else(|| AppError::non_retryable("player.unavailable", "Player runtime unavailable"))?;
+    let rt = state.get_runtime().ok_or_else(|| {
+        AppError::non_retryable("player.unavailable", "Player runtime unavailable")
+    })?;
     let reply = rt
         .actor
         .client
@@ -881,7 +864,11 @@ pub async fn player_get_status(
     window: tauri::WebviewWindow,
     state: State<'_, PlayerState>,
 ) -> AppResult<PlayerSnapshot> {
-    require_window_label(&window, &["main", "settings", "player"], "player_get_status")?;
+    require_window_label(
+        &window,
+        &["main", "settings", "player"],
+        "player_get_status",
+    )?;
     if let Some(rt) = state.get_runtime() {
         rt.actor
             .client
@@ -913,7 +900,11 @@ pub async fn player_close_window(
     window: tauri::WebviewWindow,
     state: State<'_, PlayerState>,
 ) -> AppResult<()> {
-    require_window_label(&window, &["main", "settings", "player"], "player_close_window")?;
+    require_window_label(
+        &window,
+        &["main", "settings", "player"],
+        "player_close_window",
+    )?;
     state
         .hide_and_stop(&app)
         .await
@@ -926,7 +917,11 @@ pub async fn player_toggle_pause(
     state: State<'_, PlayerState>,
     gen: Option<u64>,
 ) -> AppResult<PlayerSnapshot> {
-    require_window_label(&window, &["main", "settings", "player"], "player_toggle_pause")?;
+    require_window_label(
+        &window,
+        &["main", "settings", "player"],
+        "player_toggle_pause",
+    )?;
     let Some(rt) = state.get_runtime() else {
         return Ok(PlayerSnapshot::default());
     };
@@ -971,7 +966,11 @@ pub async fn player_set_volume(
     volume: u8,
     gen: Option<u64>,
 ) -> AppResult<PlayerSnapshot> {
-    require_window_label(&window, &["main", "settings", "player"], "player_set_volume")?;
+    require_window_label(
+        &window,
+        &["main", "settings", "player"],
+        "player_set_volume",
+    )?;
     let Some(rt) = state.get_runtime() else {
         return Ok(PlayerSnapshot::default());
     };
@@ -1047,7 +1046,11 @@ pub async fn player_set_topmost(
     state: State<'_, PlayerState>,
     topmost: bool,
 ) -> AppResult<WindowStatePayload> {
-    require_window_label(&window, &["main", "settings", "player"], "player_set_topmost")?;
+    require_window_label(
+        &window,
+        &["main", "settings", "player"],
+        "player_set_topmost",
+    )?;
     let Some(rt) = state.get_runtime() else {
         return Ok(WindowStatePayload::default());
     };

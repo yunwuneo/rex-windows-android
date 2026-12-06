@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="catalog_tls_help">HTTPS 使用内置的公共根证书，不信任系统中手动安装的私有或自签 CA。局域网服务器可开启允许 HTTP，或安装公共受信任证书。</string>
+</resources>

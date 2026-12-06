@@ -33,6 +33,9 @@ import {
   computeProgressPercent,
   formatHistoryDayHeader,
   formatShortTime,
+  formatWatchedPosition,
+  hasKnownProgressPercent,
+  parseBigIntSafe,
 } from "@/lib/format";
 import { buildRexImgUrl } from "@/lib/rexImg";
 import {
@@ -307,6 +310,12 @@ export function HistoryPage({
                     entry.runTimeTicks,
                     entry.playedPercentage,
                   );
+                  const posTicks = parseBigIntSafe(entry.playbackPositionTicks);
+                  const knownPct = hasKnownProgressPercent(
+                    entry.playbackPositionTicks,
+                    entry.runTimeTicks,
+                    entry.playedPercentage,
+                  );
                   const timeSpan = [
                     entry.startedAt
                       ? formatShortTime(entry.startedAt, locale)
@@ -357,14 +366,16 @@ export function HistoryPage({
                           fallbackMode="backdrop"
                           className="object-cover"
                         />
-                        <div className="pointer-events-none absolute inset-x-0 bottom-0">
-                          <ProgressBar
-                            percent={entry.completed ? 100 : pct}
-                            height={3}
-                            onMedia
-                            className="rounded-none"
-                          />
-                        </div>
+                        {(entry.completed || pct > 0) && (
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0">
+                            <ProgressBar
+                              percent={entry.completed ? 100 : pct}
+                              height={3}
+                              onMedia
+                              className="rounded-none"
+                            />
+                          </div>
+                        )}
                       </div>
 
                       {/* Middle Info */}
@@ -407,9 +418,14 @@ export function HistoryPage({
                               </SpecBadge>
                             ) : (
                               <span className="text-[12px] text-fg-subtle">
-                                {fmt(t.watch.history.watchedPercent, {
-                                  p: Math.round(pct),
-                                })}
+                                {!knownPct && posTicks > 0n
+                                  ? formatWatchedPosition(
+                                      entry.playbackPositionTicks,
+                                      locale,
+                                    )
+                                  : fmt(t.watch.history.watchedPercent, {
+                                      p: Math.round(pct),
+                                    })}
                               </span>
                             )}
                           </div>

@@ -3,6 +3,7 @@ import { CheckIcon, SourceSwitchIcon, SpinnerIcon } from "@/design-system/icons"
 import { InlineBanner } from "@/components/ui/Primitives";
 import { Switch } from "@/components/ui/Switch";
 import { fmt } from "@/i18n";
+import { computeProgressPercent, ticksToSeconds } from "@/lib/format";
 import { resolveRexImageUrl } from "@/lib/rexImg";
 import { openSettingsWindow, playerListSeasonEpisodes, playerSetAudioDelay, playerSetTracks } from "@/lib/tauri";
 import type { PlayerEpisodeSummary, PlayerMediaSourceItem, TrackInfo } from "@/types/player";
@@ -102,8 +103,12 @@ export function EpisodesPanel({ t, context, snapshot, locale, reducedMotion, epi
     {episodes?.map((episode) => {
       const playing = episode.itemId === context?.itemId;
       const image = resolveRexImageUrl(episode.thumbUrl);
-      const minutes = episode.runtimeTicks ? Math.floor(Number(episode.runtimeTicks) / 600_000_000) : 0;
-      const progress = Math.min(100, Math.max(0, episode.playedPercentage ?? 0));
+      const minutes = Math.floor(ticksToSeconds(episode.runtimeTicks) / 60);
+      const progress = computeProgressPercent(
+        episode.positionTicks,
+        episode.runtimeTicks,
+        episode.playedPercentage,
+      );
       return <button key={episode.itemId} ref={playing ? current : null} className="player-episode player-list-row"
         aria-current={playing ? "true" : undefined} disabled={episodePending || playing} onClick={() => switchEpisode(episode.itemId)} lang={locale}>
         <span className="player-episode-image">
@@ -112,7 +117,7 @@ export function EpisodesPanel({ t, context, snapshot, locale, reducedMotion, epi
           {playing && <span className="player-equalizer" aria-hidden="true"><i /><i /><i /></span>}
           {progress > 0 && <i className="player-episode-progress" style={{ width: `${progress}%` }} />}
         </span>
-        <span><small>{[episode.episodeNumber != null ? `E${String(episode.episodeNumber).padStart(2, "0")}` : "", minutes ? `${minutes}m` : ""].filter(Boolean).join(" · ")}
+        <span><small>{[episode.episodeNumber != null ? `E${String(episode.episodeNumber).padStart(2, "0")}` : "", minutes > 0 ? `${minutes}m` : ""].filter(Boolean).join(" · ")}
           {playing && <span className="player-badge">{t.episodes.nowPlaying}</span>}</small><strong className="line-clamp-2">{episode.name}</strong></span>
       </button>;
     })}

@@ -59,7 +59,11 @@ export function parseAppError(err: unknown): ParsedAppError {
         : undefined;
 
   const httpStatus =
-    typeof details?.status === "number" ? details.status : undefined;
+    typeof details?.status === "number"
+      ? details.status
+      : typeof details?.statusCode === "number"
+        ? details.statusCode
+        : undefined;
 
   const currentRev =
     typeof details?.currentRev === "number" ? details.currentRev : undefined;
@@ -126,8 +130,16 @@ export function getLocalizedErrorMessage(
       return e.network;
     case "drivemby.timeout":
     case "smb.timeout":
+    case "rexscript.http.timeout":
     case "timeout":
       return e.timeout;
+    case "rexscript.http.nonPublicDns":
+      return e.pluginNonPublicDns;
+    case "rexscript.http.status":
+      if (err.httpStatus === 401 || err.httpStatus === 403) {
+        return fmt(e.pluginAccessDenied, { code: err.httpStatus });
+      }
+      return err.message || e.unknown;
     case "drivemby.httpError":
       if (err.httpStatus === 401 || err.httpStatus === 403) return e.authExpired;
       if (err.httpStatus === 429) {

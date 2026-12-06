@@ -134,6 +134,29 @@ export function computeProgressPercent(
   return 0;
 }
 
+export function hasKnownProgressPercent(
+  _positionTicks: TicksStr | string | null | undefined,
+  runTimeTicks: TicksStr | string | null | undefined,
+  fallbackPercent?: number | null,
+): boolean {
+  return (
+    parseBigIntSafe(runTimeTicks) > 0n ||
+    (typeof fallbackPercent === "number" &&
+      Number.isFinite(fallbackPercent) &&
+      fallbackPercent >= 0)
+  );
+}
+
+export function formatWatchedPosition(
+  positionTicks: TicksStr | string | null | undefined,
+  locale: Locale,
+): string {
+  if (parseBigIntSafe(positionTicks) <= 0n) return "";
+  return fmt(dictionaries[locale].watch.history.watchedAt, {
+    time: formatClockTime(ticksToSeconds(positionTicks)),
+  });
+}
+
 export function formatShortTime(ts: number | string | Date, locale: Locale): string {
   const d = ts instanceof Date ? ts : new Date(ts);
   if (Number.isNaN(d.getTime())) return "";

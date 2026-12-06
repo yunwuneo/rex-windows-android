@@ -1,0 +1,37 @@
+[versions]
+agp = "8.7.3"
+kotlin = "2.3.0"
+media3 = "1.5.1"
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+android-library = { id = "com.android.library", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
+
+[libraries]
+compose-bom = "androidx.compose:compose-bom:2024.12.01"
+compose-foundation = { module = "androidx.compose.foundation:foundation" }
+compose-material3 = { module = "androidx.compose.material3:material3" }
+compose-ui = { module = "androidx.compose.ui:ui" }
+activity-compose = "androidx.activity:activity-compose:1.9.3"
+tv-material = "androidx.tv:tv-material:1.0.0"
+lifecycle-viewmodel = "androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7"
+coroutines-android = "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2"
+coroutines-test = "org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2"
+serialization = "org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1"
+desugar = "com.android.tools:desugar_jdk_libs:2.1.5"
+jna = "net.java.dev.jna:jna:5.17.0"
+coil = "io.coil-kt.coil3:coil:3.1.0"
+coil-compose = "io.coil-kt.coil3:coil-compose:3.1.0"
+okhttp = "com.squareup.okhttp3:okhttp:4.12.0"
+smbj = "com.hierynomus:smbj:0.14.0"
+media3-exoplayer = { module = "androidx.media3:media3-exoplayer", version.ref = "media3" }
+media3-hls = { module = "androidx.media3:media3-exoplayer-hls", version.ref = "media3" }
+media3-dash = { module = "androidx.media3:media3-exoplayer-dash", version.ref = "media3" }
+media3-okhttp = { module = "androidx.media3:media3-datasource-okhttp", version.ref = "media3" }
+media3-session = { module = "androidx.media3:media3-session", version.ref = "media3" }
+media3-ui = { module = "androidx.media3:media3-ui", version.ref = "media3" }
+mpv = "io.github.abdallahmehiz:mpv-android-lib:0.2.2"
+junit = "junit:junit:4.13.2"

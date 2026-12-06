@@ -5,6 +5,7 @@
 - [Drivemby 与四大媒体源协议规格](./specs/01-drivemby-and-sources.md)
 - [RexScript 插件运行时与官方模块规格](./specs/02-rexscript-runtime.md)
 - [UI/UX 与播放器界面规格](./specs/03-ui-ux-and-player.md)
+- [Android 与 Android TV 跨平台架构规格](./specs/04-android-and-tv.md)
 - [多智能体协作与子代理分配规范](../AGENTS.md)
 
 ---

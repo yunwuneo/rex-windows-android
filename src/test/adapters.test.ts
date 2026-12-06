@@ -49,6 +49,21 @@ describe("board item adapters", () => {
     });
   });
 
+  it("shows elapsed playback time when the Drivemby item is missing a duration", () => {
+    const item = movie(undefined, {
+      userData: {
+        isFavorite: false,
+        isWatchlisted: false,
+        played: false,
+        playbackPositionTicks: "7540000000" as TicksStr,
+        playCount: 0,
+      },
+    });
+    expect(adaptDrivembyItem(item, "zh-Hans").progress).toMatchObject({
+      remainingText: "看到 12:34",
+    });
+  });
+
   it.each(["javascript:example", "file:///example.jpg", "data:image/png;base64,AAAA", "http://example.com/p.jpg", "//example.com/p.jpg"])(
     "blocks %s in all external artwork adapters",
     (url) => {
