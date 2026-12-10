@@ -58,6 +58,7 @@ fn default_for_platform(key: &str, source: &str) -> AppResult<JsonValue> {
 }
 
 pub const ALLOWED_SETTING_KEYS: &[&str] = &[
+    "updates.channel",
     // 首组 · Rex PRO
     "pro.bannerDismissed",
     // 首组 · 存储与缓存
@@ -611,6 +612,7 @@ fn validate_opt_bounded_str(key: &str, value: &JsonValue, max_chars: usize) -> A
 /// Validate a setting key against the allowlist and parse its value into its canonical typed JSON.
 pub fn validate_setting_value(key: &str, value: &JsonValue) -> AppResult<String> {
     match key {
+        "updates.channel" => validate_enum_str(key, value, &["beta", "stable"]),
         "player.androidEngine" => validate_enum_str(key, value, &["auto", "media3", "libmpv"]),
         "player.autoFrameRate" => validate_enum_str(key, value, &["off", "seamless", "always"]),
         // Booleans
@@ -964,6 +966,7 @@ pub fn validate_setting_value(key: &str, value: &JsonValue) -> AppResult<String>
 /// Default JSON value for an allowlisted setting key when unset in DB.
 pub fn default_setting_value(key: &str) -> AppResult<JsonValue> {
     let val = match key {
+        "updates.channel" => JsonValue::String(crate::default_update_channel().into()),
         "player.androidEngine" => JsonValue::String("auto".into()),
         "player.autoFrameRate" => JsonValue::String("seamless".into()),
         "audio.passthrough" => JsonValue::Bool(false),
@@ -1170,6 +1173,7 @@ pub fn setting_keys_for_group(group: &str) -> AppResult<Vec<&'static str>> {
             .copied()
             .filter(|k| k.starts_with("proxy."))
             .collect(),
+        "updates" => vec!["updates.channel"],
         "onboarding" => ALLOWED_SETTING_KEYS
             .iter()
             .copied()

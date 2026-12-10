@@ -1,10 +1,9 @@
 package com.rex.android
 
 import android.content.ActivityNotFoundException
-import android.content.Context
-import android.content.ContextWrapper
 import android.content.Intent
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.os.Bundle
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -38,6 +37,7 @@ import com.rex.android.core.model.MediaItem
 import com.rex.android.core.player.AndroidPlaybackCoordinator
 import com.rex.android.core.player.PlaybackMediaRequest
 import com.rex.android.core.player.PlaybackPhase
+import com.rex.android.feature.shared.LocalAppUpdater
 import com.rex.android.feature.shared.PlayerViewModel
 import com.rex.android.feature.shared.SharedPlayer
 import com.rex.android.feature.shared.ScriptPlaybackSelection
@@ -61,12 +61,20 @@ abstract class RexActivity : ComponentActivity() {
             override fun <T : ViewModel> create(modelClass: Class<T>): T = PlayerViewModel(runtime.coordinator, rexApp.core) as T
         }
     }
+    private val updater by viewModels<AndroidAppUpdater> {
+        object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = AndroidAppUpdater(rexApp) as T
+        }
+    }
     private var playingId: String?
         get() = runtime.mediaId
         set(value) { runtime.mediaId = value }
     private var foreground by mutableStateOf(false)
     private var pip by mutableStateOf(false)
-    private var message by mutableStateOf<String?>(null)
+    private var message by mutableStateOf<Int?>(null)
+    @Volatile private var preferredLocale: Locale? = null
+    private var localizedResources: Pair<Locale, Resources>? = null
     private var mpvSession: MediaSession? = null
     private val openVideo = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -120,6 +128,25 @@ abstract class RexActivity : ComponentActivity() {
         playbackVisibilityChanged(true)
     }
 
+    private fun resolveLocale(system: Configuration): Locale = preferredLocale
+        ?: if (system.locales[0]?.language == "zh") Locale.SIMPLIFIED_CHINESE else Locale.ENGLISH
+
+    // Compose dialogs obtain their window context from the host view's Activity.
+    override fun getResources(): Resources {
+        val base = super.getResources()
+        val locale = resolveLocale(base.configuration)
+        localizedResources?.let { (cachedLocale, resources) -> if (cachedLocale == locale) return resources }
+        val localeOverride = Configuration().apply { setLocale(locale) }
+        return baseContext.createConfigurationContext(localeOverride).resources.also {
+            localizedResources = locale to it
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        localizedResources = null
+        super.onConfigurationChanged(newConfig)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         lifecycleScope.launch {
@@ -144,7 +171,13 @@ abstract class RexActivity : ComponentActivity() {
             val settings by produceState(emptyMap<String, JsonElement>()) {
                 suspend fun refresh() {
                     try {
-                        value = rexApp.core.settings().associate { it.key to it.value }
+                        val updated = rexApp.core.settings().associate { it.key to it.value }
+                        preferredLocale = when ((updated["appearance.language"] as? JsonPrimitive)?.content) {
+                            "zh-Hans", "zh-CN" -> Locale.SIMPLIFIED_CHINESE
+                            "en" -> Locale.ENGLISH
+                            else -> null
+                        }
+                        value = updated
                     } catch (error: CancellationException) {
                         throw error
                     } catch (_: Exception) {
@@ -162,19 +195,18 @@ abstract class RexActivity : ComponentActivity() {
             }
             fun flag(key: String, default: Boolean = false) =
                 (settings[key] as? JsonPrimitive)?.booleanOrNull ?: default
-            val context = LocalContext.current
             val configuration = LocalConfiguration.current
-            val locale = when ((settings["appearance.language"] as? JsonPrimitive)?.content) {
-                "zh-Hans", "zh-CN" -> "zh-Hans"
-                "en" -> "en"
-                else -> if (configuration.locales[0]?.language == "zh") "zh-Hans" else "en"
+            val selectedLocale = resolveLocale(super.getResources().configuration)
+            val locale = if (selectedLocale == Locale.SIMPLIFIED_CHINESE) "zh-Hans" else "en"
+            val localized = remember(configuration, selectedLocale) {
+                Configuration(configuration).apply { setLocale(selectedLocale) }
             }
-            val localized = remember(configuration, locale) {
-                Configuration(configuration).apply { setLocale(Locale.forLanguageTag(locale)) }
-            }
-            val resources = remember(context, localized) { LocalizedRexContext(context, localized) }
             val motion = (settings["interface.reducedMotion"] as? JsonPrimitive)?.content
-            CompositionLocalProvider(LocalContext provides resources, LocalConfiguration provides localized) {
+            CompositionLocalProvider(
+                LocalContext provides this@RexActivity,
+                LocalConfiguration provides localized,
+                LocalAppUpdater provides updater,
+            ) {
                 RexTheme(tv = tv, dark = dark, cinema = current != null,
                     tvCinemaPriority = flag("tv.cinemaDarkPriority", preferCinemaDark),
                     reducedMotion = motion == "on" || motion == "true", followSystemMotion = motion != "off",
@@ -188,8 +220,9 @@ abstract class RexActivity : ComponentActivity() {
                         }
                         Box(Modifier.weight(1f).fillMaxWidth(), propagateMinConstraints = true) {
                             if (current == null) {
-                                if (tv) navigationState.SaveableStateProvider("tv-navigation") { Root(::pickVideo, message) }
-                                else Root(::pickVideo, message)
+                                val pickerMessage = message?.let { stringResource(it) }
+                                if (tv) navigationState.SaveableStateProvider("tv-navigation") { Root(::pickVideo, pickerMessage) }
+                                else Root(::pickVideo, pickerMessage)
                             } else {
                                 BackHandler { closeVideo() }
                                 PlayerContent(current, pip, foreground || pip, locale, ::closeVideo)
@@ -204,7 +237,7 @@ abstract class RexActivity : ComponentActivity() {
     private fun pickVideo() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("video/*")
         if (!launchDocumentPicker(intent.resolveActivity(packageManager) != null) { openVideo.launch(arrayOf("video/*")) }) {
-            message = "This device has no document picker. Use a network library."
+            message = R.string.document_picker_unavailable
         }
     }
 
@@ -219,6 +252,11 @@ abstract class RexActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         foreground = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updater.onResume()
     }
 
     override fun onStop() {
@@ -295,10 +333,4 @@ abstract class RexActivity : ComponentActivity() {
             }
         }
     }
-}
-
-private class LocalizedRexContext(base: Context, configuration: Configuration) : ContextWrapper(base) {
-    private val localized = base.createConfigurationContext(configuration)
-    override fun getResources() = localized.resources
-    override fun getAssets() = localized.assets
 }

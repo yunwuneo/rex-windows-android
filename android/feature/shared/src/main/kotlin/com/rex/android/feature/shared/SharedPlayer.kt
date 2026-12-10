@@ -93,7 +93,7 @@ fun SharedPlayer(
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .padding(horizontal = horizontal, vertical = spacing.pageVertical)
                 .rexOverlaySurface(3).padding(horizontal = 12.dp, vertical = 6.dp)) {
-                val status = error?.message ?: snapshot.error ?: snapshot.warning
+                val status = error?.message ?: snapshot.localizedPlaybackError() ?: snapshot.warning
                 if (status != null) Text(status, style = LocalRexTypography.current.caption, color = LocalRexColors.current.warning)
                 PlayerTimeline(PlayerTimelineModel(tick.durationMs, tick.positionMs, tick.bufferedMs, chapters,
                     snapshot.skipSegments, trickplay, catalogId, mediaId, sourceId), ::seek, preview = { TrickplayPreview(it) })

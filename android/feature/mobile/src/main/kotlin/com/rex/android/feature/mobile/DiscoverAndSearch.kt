@@ -544,7 +544,7 @@ internal fun SearchScreen(environment: ViewingEnvironment?, catalogs: List<Catal
                 if (result.data?.fromCache == true) InlineNotice(stringResource(R.string.offline), { submit() })
                 val cards = result.data?.cards.orEmpty()
                 if (cards.isEmpty() && result.error == null) Secondary(stringResource(R.string.no_results))
-                val groups = if (ai) mapOf("" to cards) else cards.groupBy { it.subtitle.orEmpty() }
+                val groups = if (ai) mapOf("" to cards) else cards.groupBy { it.localizedSubtitle().orEmpty() }
                 groups.forEach { (name, items) ->
                     if (name.isNotBlank()) Secondary(name, Modifier.padding(top = 8.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {

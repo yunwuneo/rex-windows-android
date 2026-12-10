@@ -4,7 +4,10 @@ package com.rex.android.core.player
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import android.view.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.res.stringResource
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -68,9 +71,14 @@ class Media3Engine(private val context: Context) : RexPlayerEngine {
     }
 
     override fun detachSurface() {
-        player?.clearVideoSurface()
-        prober.applyFrameRate(surface, 0f, AutoFrameRate.OFF)
-        surface = null
+        try {
+            player?.clearVideoSurface()
+        } catch (_: Throwable) {
+            Log.w(TAG, "Media3 could not detach the video surface")
+        } finally {
+            prober.applyFrameRate(surface, 0f, AutoFrameRate.OFF)
+            surface = null
+        }
     }
 
     override fun resizeSurface(width: Int, height: Int) = Unit
@@ -89,7 +97,10 @@ class Media3Engine(private val context: Context) : RexPlayerEngine {
         val url = request.uri.toHttpUrlOrNull()
         val dataSource = if (url == null) DefaultDataSource.Factory(context, PlaceholderDataSource.FACTORY) else {
             val client = SafeRedirectInterceptor.client(url, request.allowHttp, request.trustedLoopback, request.allowPrivateSource)
-            val http = OkHttpDataSource.Factory(client).setDefaultRequestProperties(request.headers.toMap())
+            val (userAgents, headers) = request.headers.entries.partition { it.key.equals("User-Agent", ignoreCase = true) }
+            val http = OkHttpDataSource.Factory(client)
+                .setUserAgent(userAgents.lastOrNull()?.value)
+                .setDefaultRequestProperties(headers.associate { it.key to it.value })
             DefaultDataSource.Factory(context, http)
         }
         val renderers = if (request.passthrough) DefaultRenderersFactory(context) else PcmRenderers(context)
@@ -153,7 +164,15 @@ class Media3Engine(private val context: Context) : RexPlayerEngine {
 
         override fun onPlayerError(error: PlaybackException) {
             if (player !== exo) return
-            state.update { it.copy(phase = PlaybackPhase.FAILED, error = error.errorCodeName) }
+            val code = when {
+                isMedia3CodecError(error.errorCode) -> error.errorCode
+                error.isMedia3CodecException() -> PlaybackException.ERROR_CODE_DECODING_FAILED
+                else -> error.errorCode
+            }
+            state.update {
+                it.copy(phase = PlaybackPhase.FAILED, error = context.getString(media3ErrorMessage(code)),
+                    errorCode = "$MEDIA3_ERROR_PREFIX$code")
+            }
         }
 
         override fun onTracksChanged(tracks: Tracks) {
@@ -249,19 +268,31 @@ class Media3Engine(private val context: Context) : RexPlayerEngine {
     override fun stop() { player?.stop() }
 
     private fun releasePlayer() {
-        mediaSession?.release()
+        val session = mediaSession
         mediaSession = null
-        player?.let {
-            player = null
-            it.clearVideoSurface()
-            it.release()
+        try {
+            session?.release()
+        } finally {
+            player?.let {
+                player = null
+                try {
+                    it.clearVideoSurface()
+                } catch (_: Throwable) {
+                    Log.w(TAG, "Media3 could not clear the video surface during release")
+                } finally {
+                    it.release()
+                }
+            }
         }
     }
 
     override fun release() {
         scope.cancel()
-        releasePlayer()
-        prober.close()
+        try {
+            releasePlayer()
+        } finally {
+            prober.close()
+        }
     }
 
     private fun subtitleConfiguration(url: String, explicitMimeType: String?): MediaItem.SubtitleConfiguration? {
@@ -285,6 +316,7 @@ class Media3Engine(private val context: Context) : RexPlayerEngine {
     }
 
     private companion object {
+        const val TAG = "Media3Engine"
         val BITMAP_SUBTITLES = setOf("application/pgs", "application/vobsub", "application/dvbsubs")
     }
 }
@@ -295,4 +327,72 @@ internal fun subtitleMimeType(fileName: String?): String? = when (fileName?.subs
     "ssa", "ass" -> "text/x-ssa"
     "vtt" -> "text/vtt"
     else -> null
+}
+
+private const val MEDIA3_ERROR_PREFIX = "media3."
+internal const val MEDIA3_DECODER_ERROR_CODE = "$MEDIA3_ERROR_PREFIX${PlaybackException.ERROR_CODE_DECODING_FAILED}"
+
+private fun String?.media3ErrorNumber(): Int? = this?.takeIf { it.startsWith(MEDIA3_ERROR_PREFIX) }
+    ?.removePrefix(MEDIA3_ERROR_PREFIX)?.toIntOrNull()
+
+internal fun isMedia3CodecError(code: String?): Boolean = isMedia3CodecError(code.media3ErrorNumber())
+
+private fun isMedia3CodecError(code: Int?): Boolean = when (code) {
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+    PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+    PlaybackException.ERROR_CODE_DECODING_FAILED,
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED,
+    PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+    PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED,
+    PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_INIT_FAILED,
+    PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_WRITE_FAILED,
+    PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED,
+    PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED -> true
+    else -> false
+}
+
+internal fun Throwable.isMedia3CodecException(): Boolean = generateSequence(this) { it.cause }.take(16).any { cause ->
+    cause.javaClass.name.startsWith("android.media.MediaCodec") || cause.stackTrace.any {
+        it.className.startsWith("android.media.MediaCodec") || it.className.endsWith(".LoudnessCodecController")
+    }
+}
+
+@Composable
+fun PlayerSnapshot.localizedPlaybackError(): String? {
+    val media3Code = errorCode.media3ErrorNumber()
+    return if (media3Code == null) error else stringResource(media3ErrorMessage(media3Code))
+}
+
+private fun media3ErrorMessage(code: Int): Int = when (code) {
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> R.string.player_error_network
+    PlaybackException.ERROR_CODE_TIMEOUT,
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> R.string.player_error_timeout
+    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+    PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE -> R.string.player_error_server
+    PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> R.string.player_error_missing
+    PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> R.string.player_error_permission
+    PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> R.string.player_error_cleartext
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES -> R.string.player_error_unsupported
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED -> R.string.player_error_malformed
+    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+    PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+    PlaybackException.ERROR_CODE_DECODING_FAILED,
+    PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED,
+    PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+    PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED,
+    PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_INIT_FAILED,
+    PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_WRITE_FAILED,
+    PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED,
+    PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED -> R.string.player_error_decoder
+    else -> R.string.player_error_generic
 }

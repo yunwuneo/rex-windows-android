@@ -985,16 +985,11 @@ impl PlaybackCoordinator {
                 })
                 .cloned()
         };
-        let start = if auto_play || self.setting_bool("player.alwaysPlayFromStart").await {
-            Some(Ticks(0))
-        } else {
-            None
-        };
         self.start_item_internal(
             StartItemRequest {
                 catalog_id: dto.catalog_id.ok_or_else(forbidden)?,
                 item_id: target,
-                start_ticks: start,
+                start_ticks: auto_play.then_some(Ticks(0)),
                 media_source_id: None,
                 title: None,
             },

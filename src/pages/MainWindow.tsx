@@ -3,10 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
-  CommandIcon,
-  PlayFillIcon,
   SearchIcon,
-  SettingsIcon,
 } from "@/design-system/icons";
 import {
   ImportBoardDialog,
@@ -16,11 +13,11 @@ import { Sidebar } from "@/components/layout/Sidebar";
 import { DrivembyConnectDialog } from "@/components/library/DrivembyConnectDialog";
 import { SmbShareDialog } from "@/components/library/SmbShareDialog";
 import { CommandPalette } from "@/components/ui/CommandPalette";
-import { Button, IconButton } from "@/components/ui/Primitives";
+import { IconButton } from "@/components/ui/Primitives";
 import { ToastContainer } from "@/components/ui/ToastContainer";
-import { usePrimaryCatalog } from "@/data/hooks";
+import { useCatalogs } from "@/data/hooks";
 import { dictionaries } from "@/i18n";
-import { listenPlayerSmbBinding, openSettingsWindow, playerOpenWindow } from "@/lib/tauri";
+import { listenPlayerSmbBinding } from "@/lib/tauri";
 import { CalendarPage } from "@/pages/main/CalendarPage";
 import { DiscoverPage } from "@/pages/main/DiscoverPage";
 import { DownloadPage } from "@/pages/main/DownloadPage";
@@ -61,7 +58,7 @@ export function MainWindow() {
   const goForward = useNavStore((s) => s.goForward);
   const navigateRoot = useNavStore((s) => s.navigateRoot);
 
-  const { catalog } = usePrimaryCatalog();
+  const { data: catalogs } = useCatalogs();
   const mainScrollRef = useRef<HTMLElement | null>(null);
 
   const [drivembyModal, setDrivembyModal] = useState<{
@@ -211,8 +208,10 @@ export function MainWindow() {
         return route.sourceName;
       case "sectionAll":
         return route.title;
-      case "libraryBrowse":
-        return route.boxSetName ?? `${catalog?.name ?? "Drivemby"} · ${t.browse.kind[route.kind]}`;
+      case "libraryBrowse": {
+        const catalogName = catalogs?.find((catalog) => catalog.id === route.catalogId)?.name || "Drivemby";
+        return route.boxSetName ?? `${catalogName} · ${route.viewName ?? t.browse.kind[route.kind]}`;
+      }
       case "detail":
         return "";
     }
@@ -243,6 +242,7 @@ export function MainWindow() {
             catalogId={route.catalogId}
             initialKind={route.kind}
             viewId={route.viewId}
+            viewName={route.viewName}
             boxSetId={route.boxSetId}
             boxSetName={route.boxSetName}
             initialSortBy={route.sortBy}
@@ -387,48 +387,14 @@ export function MainWindow() {
               </h1>
             </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setCommandPaletteOpen(true)}
-                className="hidden h-8 cursor-pointer items-center gap-1.5 rounded-control border border-line bg-group px-2.5 text-[12px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg sm:flex"
-              >
-                <CommandIcon size={13} />
-                <span>{t.sidebar.goOpen}</span>
-                <kbd className="rounded bg-surface px-1 py-0.5 font-mono-code text-[12px] text-fg-subtle tabular-nums">
-                  {t.sidebar.goOpenShortcut}
-                </kbd>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => navigateRoot("search")}
-                className="hidden h-8 cursor-pointer items-center gap-2 rounded-control border border-line bg-group px-3 text-[12px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg md:flex"
-              >
-                <SearchIcon size={14} />
-                <span>{t.toolbar.quickSearch}</span>
-              </button>
-
-              <Button
-                variant="secondary"
-                size="sm"
-                leftIcon={<SettingsIcon size={14} />}
-                onClick={() => void openSettingsWindow()}
-              >
-                {t.toolbar.openSettings}
-              </Button>
-
-              {import.meta.env.DEV && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  leftIcon={<PlayFillIcon size={13} />}
-                  onClick={() => void playerOpenWindow()}
-                >
-                  {t.toolbar.openPlayerTest}
-                </Button>
-              )}
-            </div>
+            <button
+              type="button"
+              onClick={() => navigateRoot("search")}
+              className="hidden h-8 shrink-0 cursor-pointer items-center gap-2 rounded-control border border-line bg-group px-3 text-[12px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg md:flex"
+            >
+              <SearchIcon size={14} />
+              <span>{t.toolbar.quickSearch}</span>
+            </button>
           </header>
         )}
 

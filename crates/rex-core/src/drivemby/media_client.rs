@@ -287,13 +287,17 @@ pub async fn probe_server(
     allow_http: bool,
 ) -> AppResult<ProbeResult> {
     let base = normalize_base_url(raw_url, allow_http)?;
-    let mut candidates = vec![base.clone()];
-    if !base.to_ascii_lowercase().ends_with("/emby") {
-        candidates.push(format!("{base}/emby"));
-    }
+    let fallback = match base.rsplit_once('/') {
+        Some((root, segment))
+            if segment.eq_ignore_ascii_case("emby") && Url::parse(root).is_ok() =>
+        {
+            root.to_owned()
+        }
+        _ => format!("{base}/emby"),
+    };
 
     let mut last_err = None;
-    for candidate in candidates {
+    for candidate in [base.clone(), fallback] {
         let probe_url = format!("{candidate}/System/Info/Public");
         match api_client
             .get(&probe_url)
@@ -2373,6 +2377,19 @@ impl DrivembySession {
         if let Some(t) = tag.filter(|s| !s.is_empty()) {
             query.push(("tag".into(), t.to_string()));
         }
+        // The image proxy supplies only an optional cache tag; add one size per image type.
+        let sizing: &[(&str, &str)] = match image_type {
+            "Primary" | "Thumb" | "Banner" => &[("maxWidth", "600"), ("quality", "90")],
+            "Backdrop" => &[("maxWidth", "1280"), ("quality", "88")],
+            "Logo" => &[("maxWidth", "600")],
+            "Chapter" => &[("maxWidth", "480"), ("quality", "85")],
+            _ => &[],
+        };
+        query.extend(
+            sizing
+                .iter()
+                .map(|&(key, value)| (key.into(), value.into())),
+        );
         let path = format!("/Items/{item_id}/Images/{image_type}/{index}");
         let (bytes, content_type) = self.fetch_raster(&path, &query).await?;
         let content_type = if image_type == "Chapter" {
@@ -3249,6 +3266,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_server_falls_back_to_root_from_emby_prefix() {
+        let (port, server) = start_mock_http(|req| async move {
+            let (status, body) = match req.uri().path() {
+                "/System/Info/Public" => (200, r#"{"Id":"root-only"}"#),
+                _ => (404, ""),
+            };
+            http::Response::builder()
+                .status(status)
+                .body(Full::new(bytes::Bytes::from_static(body.as_bytes())))
+                .unwrap()
+        })
+        .await;
+
+        let root = format!("http://127.0.0.1:{port}");
+        let client = crate::http_client::builder().no_proxy().build().unwrap();
+        let probe = probe_server(&client, &format!("{root}/emby/"), true)
+            .await
+            .unwrap();
+        assert_eq!(probe.resolved_base_url, root);
+        assert_eq!(probe.server_id.as_deref(), Some("root-only"));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn fifty_concurrent_401_requests_trigger_exactly_one_relogin() {
         let login_calls = Arc::new(AtomicUsize::new(0));
         let login_calls_srv = login_calls.clone();
@@ -3527,6 +3568,15 @@ mod tests {
         // First origin: Emby server returning 302 to CDN origin.
         let (api_port, api_srv) = start_mock_http(move |req| async move {
             assert!(req.headers().contains_key("x-emby-token"));
+            match req.uri().path() {
+                "/emby/Items/item-1/Images/Primary/0" => {
+                    assert_eq!(req.uri().query(), Some("tag=tag1&maxWidth=600&quality=90"));
+                }
+                "/emby/Items/item-1/Images/Chapter/0" => {
+                    assert_eq!(req.uri().query(), Some("tag=ch&maxWidth=480&quality=85"));
+                }
+                _ => {}
+            }
             let filename = if req.uri().path().ends_with("/Chapter/9") {
                 "poster.svg"
             } else {

@@ -256,9 +256,10 @@ fn local_interface_ips() -> Option<Vec<IpAddr>> {
 /// Unified egress IP check: must be globally routable public IP AND not assigned to a local host interface (H3).
 /// Fails closed if local interface enumeration fails on Windows.
 pub fn is_allowed_egress_ip(ip: IpAddr) -> bool {
-    if !is_public_ip(ip) {
-        return false;
-    }
+    is_public_ip(ip) && is_not_local_interface_ip(ip)
+}
+
+fn is_not_local_interface_ip(ip: IpAddr) -> bool {
     let Some(local_ips) = local_interface_ips() else {
         return false;
     };
@@ -273,6 +274,14 @@ pub fn is_allowed_egress_ip(ip: IpAddr) -> bool {
         };
         local_norm == normalized
     })
+}
+
+// Benchmarking addresses are also used by OS TUN Fake-IP DNS.
+fn is_benchmark_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => matches!(ip.octets(), [198, 18 | 19, ..]),
+        IpAddr::V6(ip) => matches!(ip.segments(), [0x2001, 2, 0, ..]),
+    }
 }
 
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
@@ -318,7 +327,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         return false;
     }
     // 198.18.0.0/15 (benchmarking)
-    if a == 198 && (b == 18 || b == 19) {
+    if is_benchmark_ip(ip.into()) {
         return false;
     }
     // 198.51.100.0/24 (TEST-NET-2)
@@ -379,7 +388,7 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         return false;
     }
     // Benchmarking 2001:2::/48
-    if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0 {
+    if is_benchmark_ip(ip.into()) {
         return false;
     }
     // Discard 100::/64
@@ -473,7 +482,7 @@ pub fn validate_egress_url(raw: &str, require_https: bool) -> AppResult<Url> {
     Ok(url)
 }
 
-/// Custom DNS resolver enforcing `is_public_ip` on EVERY resolved address prior to TCP connect (B4).
+/// Validates every OS DNS answer before TCP connect (B4), including TUN Fake-IP answers.
 #[derive(Debug, Default)]
 pub struct ValidatedDnsResolver;
 
@@ -490,7 +499,8 @@ fn validate_dns_addresses(
 ) -> Result<Addrs, DnsResolutionError> {
     let mut allowed = Vec::new();
     for addr in resolved {
-        if !is_allowed_egress_ip(addr.ip()) {
+        let ip = addr.ip();
+        if !(is_public_ip(ip) || is_benchmark_ip(ip)) || !is_not_local_interface_ip(ip) {
             return Err(DnsResolutionError::BlockedAddress);
         }
         allowed.push(addr);
@@ -2290,6 +2300,56 @@ pub fn bytes_to_js_data(bytes: &[u8], base64_data: bool, decodable: bool) -> App
 mod tests {
     use super::*;
 
+    #[test]
+    fn dns_accepts_tun_fake_ips_but_literal_urls_reject_them() {
+        validate_egress_url("https://cdn.example.com/", true).unwrap();
+        let answers = ["198.18.0.44:0", "[2001:2::26]:0"].map(|addr| addr.parse().unwrap());
+        let resolved: Vec<_> = validate_dns_addresses(answers).unwrap().collect();
+        assert_eq!(resolved, answers);
+
+        for url in ["http://198.18.0.1/", "http://[2001:2::1]/"] {
+            assert_eq!(
+                validate_egress_url(url, false).unwrap_err().code,
+                "rexscript.http.blockedTarget"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_rejects_mixed_answers_with_private_or_reserved_addresses() {
+        let fake_ip = "198.18.0.44:0".parse().unwrap();
+        for address in [
+            "0.0.0.0:0",
+            "10.0.0.1:0",
+            "100.64.0.1:0",
+            "127.0.0.1:0",
+            "169.254.169.254:0",
+            "172.16.0.1:0",
+            "192.168.0.1:0",
+            "192.0.2.1:0",
+            "198.51.100.1:0",
+            "203.0.113.1:0",
+            "224.0.0.1:0",
+            "[::]:0",
+            "[::1]:0",
+            "[fc00::1]:0",
+            "[fe80::1]:0",
+            "[ff02::1]:0",
+            "[2001:db8::1]:0",
+            "[::ffff:127.0.0.1]:0",
+            "[::169.254.169.254]:0",
+            "[::ffff:198.18.0.44]:0",
+        ] {
+            assert!(
+                matches!(
+                    validate_dns_addresses([fake_ip, address.parse().unwrap()]),
+                    Err(DnsResolutionError::BlockedAddress)
+                ),
+                "{address}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn reqwest_preserves_typed_dns_egress_rejection() {
         struct FixtureResolver(Option<SocketAddr>);
@@ -2302,9 +2362,9 @@ mod tests {
         }
 
         for (answer, code) in [
-            (Some("198.18.0.1:0"), "rexscript.http.nonPublicDns"),
-            (Some("[2001:2::1]:0"), "rexscript.http.nonPublicDns"),
             (Some("10.0.0.1:0"), "rexscript.http.nonPublicDns"),
+            (Some("127.0.0.1:0"), "rexscript.http.nonPublicDns"),
+            (Some("169.254.169.254:0"), "rexscript.http.nonPublicDns"),
             (None, "rexscript.http.connect"),
         ] {
             let resolver = Arc::new(FixtureResolver(answer.map(|addr| addr.parse().unwrap())));

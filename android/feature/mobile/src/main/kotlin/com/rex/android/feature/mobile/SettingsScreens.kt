@@ -19,6 +19,7 @@ import com.rex.android.core.model.ServiceConfig
 import com.rex.android.core.player.DeviceCapabilityProber
 import com.rex.android.core.player.EngineCapabilities
 import com.rex.android.feature.shared.*
+import com.rex.android.feature.shared.R as SharedR
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -168,8 +169,57 @@ internal fun PreferenceScreen(page: PreferencePage) {
                         data.string(key)?.takeIf { it.isNotBlank() }?.let { Secondary(it) }
                     }
                 }
+                LocalAppUpdater.current?.let { MobileAppUpdates(it) }
             }
         }
+    }
+}
+
+@Composable
+private fun MobileAppUpdates(updater: AppUpdaterController) {
+    val state by updater.state.collectAsState()
+    val channels = appUpdateChannels()
+    val channelLabel = stringResource(SharedR.string.update_channel)
+    HorizontalDivider(Modifier.padding(vertical = 6.dp))
+    Text(channelLabel, style = LocalRexTypography.current.bodyStrong)
+    if (state.busy) {
+        OutlinedButton(onClick = {}, enabled = false) { Text(channels.first { it.first == state.channel }.second) }
+    } else {
+        ChoiceField(channelLabel, channels, state.channel, updater::setChannel)
+    }
+    Button(onClick = updater::checkForUpdates, enabled = state.tokenConfigured && !state.busy) {
+        Text(stringResource(SharedR.string.update_check))
+    }
+    appUpdateStatus(state)?.let {
+        if (state.phase == AppUpdatePhase.Error) Text(it, color = MaterialTheme.colorScheme.error) else Secondary(it)
+    }
+    when (state.phase) {
+        AppUpdatePhase.Available -> {
+            if (state.critical) Text(stringResource(SharedR.string.update_critical), color = MaterialTheme.colorScheme.error)
+            if (state.changelog.isNotBlank()) Text(state.changelog, style = LocalRexTypography.current.body)
+            Button(onClick = updater::downloadAndInstall) { Text(stringResource(SharedR.string.update_download_install)) }
+        }
+        AppUpdatePhase.Downloading -> {
+            val fraction = state.downloadFraction
+            if (fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+        }
+        AppUpdatePhase.PermissionRequired -> {
+            Button(onClick = updater::openInstallPermissionSettings) { Text(stringResource(SharedR.string.update_open_settings)) }
+            OutlinedButton(onClick = updater::retryInstall) { Text(stringResource(SharedR.string.update_install)) }
+        }
+        AppUpdatePhase.ReadyToInstall -> {
+            Button(onClick = updater::retryInstall) { Text(stringResource(SharedR.string.update_install)) }
+        }
+        AppUpdatePhase.Error -> {
+            if (state.downloadedSha256 != null) {
+                OutlinedButton(onClick = updater::retryInstall) { Text(stringResource(SharedR.string.update_install)) }
+            }
+        }
+        else -> Unit
+    }
+    if (!state.tokenConfigured || state.phase == AppUpdatePhase.Error) {
+        Secondary(stringResource(SharedR.string.update_portal_hint, state.portalUrl))
     }
 }
 

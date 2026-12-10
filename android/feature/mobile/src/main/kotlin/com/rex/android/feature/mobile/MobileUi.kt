@@ -28,6 +28,10 @@ import coil3.compose.AsyncImage
 import com.rex.android.core.designsystem.*
 import com.rex.android.feature.shared.FeedCard
 import com.rex.android.feature.shared.UiState
+import com.rex.android.feature.shared.isCollectionFolder
+import com.rex.android.feature.shared.episodeCardSubtitle
+import com.rex.android.feature.shared.localizedSubtitle
+import com.rex.android.feature.shared.wideArtwork
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -72,19 +76,22 @@ internal fun CoverImage(url: String?, modifier: Modifier = Modifier, crop: Conte
 @Composable
 internal fun PosterTile(card: FeedCard, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val shape = LocalRexShapes.current.card
-    Column(modifier.clip(shape).clickable(onClick = onClick)) {
-        CoverImage(card.poster, Modifier.fillMaxWidth().aspectRatio(2f / 3).clip(shape)
+    Column(modifier.clickable(onClick = onClick)) {
+        val collection = card.item?.isCollectionFolder == true
+        val artwork = if (collection) card.wideArtwork else card.poster
+        CoverImage(artwork, Modifier.fillMaxWidth().aspectRatio(if (collection) 16f / 9 else 2f / 3).clip(shape)
             .border(1.dp, LocalRexColors.current.line, shape))
         Text(card.title, Modifier.padding(top = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = LocalRexTypography.current.bodyStrong)
         val meta = card.meta()
-        if (meta.isNotEmpty()) Secondary(meta, maxLines = 1)
+        if (meta.isNotEmpty()) Secondary(meta, Modifier.padding(top = 2.dp), maxLines = 1)
     }
 }
 
+@Composable
 internal fun FeedCard.meta() = listOfNotNull(year, rating?.takeIf { it > 0 }?.let {
     "★ ${java.lang.String.format(java.util.Locale.ROOT, "%.1f", it)}"
-}, subtitle?.takeIf { it.isNotBlank() }).joinToString(" · ")
+}, (episodeCardSubtitle() ?: localizedSubtitle())?.takeIf { it.isNotBlank() }).joinToString(" · ")
 
 @Composable
 internal fun InlineNotice(text: String, retry: (() -> Unit)? = null, modifier: Modifier = Modifier) {

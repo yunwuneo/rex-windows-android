@@ -19,6 +19,7 @@ kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarg
 dependencies {
     api(project(":core:player"))
     api(libs.lifecycle.viewmodel)
+    implementation(libs.coil.compose)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
 }

@@ -35,7 +35,7 @@ pub fn validate_header_pair(key: &str, value: &str) -> Result<String, HeaderErro
     Ok(format!("{trimmed_key}: {value}"))
 }
 
-/// - mpv verbose option-setting lines for `http-header-fields*` and `referrer`
+/// Redact sensitive HTTP values, including mpv request header options.
 pub fn sanitize_log_message(input: &str) -> String {
     let mut lines_out = Vec::new();
     for line in input.lines() {
@@ -104,20 +104,15 @@ fn sanitize_single_line(line: &str) -> String {
     let mut result = redact_inline_tokens_and_passwords(&result);
     let lower = result.to_ascii_lowercase();
 
-    // 2. Mask verbose mpv option-setting lines that may contain custom auth headers or referrers.
-    for opt in [
+    // 2. Mask everything after the first sensitive mpv option or HTTP header.
+    let first_sensitive = [
         "http-header-fields-append",
         "http-header-fields",
         "referrer",
-    ] {
-        if let Some(pos) = lower.find(opt) {
-            let prefix = &result[..pos + opt.len()];
-            return format!("{prefix} [REDACTED]");
-        }
-    }
-
-    // 3. Mask sensitive HTTP headers anywhere on the line.
-    for header in [
+        "setting option 'user-agent'",
+        "file-local-options/user-agent",
+        "user-agent:",
+        "referer:",
         "authorization:",
         "proxy-authorization:",
         "x-emby-authorization:",
@@ -130,14 +125,16 @@ fn sanitize_single_line(line: &str) -> String {
         "x-emby-token:",
         "x-mediabrowser-token:",
         "x-plex-token:",
-    ] {
-        if let Some(pos) = lower.find(header) {
-            let prefix = &result[..pos + header.len()];
-            return format!("{prefix} [REDACTED]");
-        }
+    ]
+    .into_iter()
+    .filter_map(|marker| lower.find(marker).map(|pos| (pos, marker.len())))
+    .min_by_key(|&(pos, _)| pos);
+    if let Some((pos, len)) = first_sensitive {
+        let prefix = &result[..pos + len];
+        return format!("{prefix} [REDACTED]");
     }
 
-    // 4. Mask bare `/v1/s/<token>` path fragments even without a scheme prefix (B6).
+    // 3. Mask bare `/v1/s/<token>` path fragments even without a scheme prefix (B6).
     result = redact_proxy_token_segments(&result);
 
     result
@@ -348,6 +345,34 @@ const SAFE_LOG_QUERY_KEYS: &[&str] = &[
     "container",
     "v",
 ];
+
+#[cfg(test)]
+#[test]
+fn source_headers_and_mpv_options_are_redacted() {
+    for (line, prefix) in [
+        (
+            "Setting option 'user-agent' = 'private-ua'",
+            "Setting option 'user-agent'",
+        ),
+        (
+            "Set file-local-options/user-agent=private-ua",
+            "Set file-local-options/user-agent",
+        ),
+        ("Request USER-AGENT: private-ua", "Request USER-AGENT:"),
+        ("Referer: https://example.com/private", "Referer:"),
+        ("Set referrer=https://example.com/private", "Set referrer"),
+        (
+            "User-Agent: private-ua referrer=private-referrer",
+            "User-Agent:",
+        ),
+        (
+            "Authorization: private-token file-local-options/user-agent=private-ua",
+            "Authorization:",
+        ),
+    ] {
+        assert_eq!(sanitize_log_message(line), format!("{prefix} [REDACTED]"));
+    }
+}
 
 #[cfg(test)]
 #[test]

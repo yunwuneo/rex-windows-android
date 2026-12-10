@@ -5,18 +5,16 @@ import {
   CopyIcon,
   DrivembyMark,
   ExternalLinkIcon,
-  FilmIcon,
   FolderIcon,
   FolderNetworkIcon,
   MoreHorizontalIcon,
   PlusIcon,
   RefreshIcon,
-  StackIcon,
   TrashIcon,
-  TvIcon,
 } from "@/design-system/icons";
 import { CloudNasIllustration } from "@/design-system/illustrations";
 import { DrivembyConnectDialog } from "@/components/library/DrivembyConnectDialog";
+import { RexImage } from "@/components/media/RexImage";
 import { SmbShareDialog } from "@/components/library/SmbShareDialog";
 import { Dialog } from "@/components/ui/Dialog";
 import { DragHandle, useListDrag } from "@/components/ui/DragHandle";
@@ -53,9 +51,9 @@ import {
   smbShareTest,
 } from "@/lib/tauri";
 import { useAppStore } from "@/stores/appStore";
-import { useNavStore } from "@/stores/navStore";
+import { useNavStore, type BrowseKind } from "@/stores/navStore";
 import { useToastStore } from "@/stores/toastStore";
-import type { CatalogView, SmbShareView } from "@/types/phase1";
+import type { CatalogView, ItemDto, SmbShareView } from "@/types/phase1";
 import type { LocalFolderDto } from "@/types/phase4";
 
 const COLLAPSE_STORAGE_KEY = "rex.libraries.collapsed";
@@ -128,16 +126,10 @@ function DrivembyCard({
 }: {
   catalog: CatalogView;
   onManage: (catalog: CatalogView, focusPassword?: boolean) => void;
-  onBrowse: (
-    catalogId: string,
-    kind: "movies" | "tvshows" | "boxsets" | "all",
-    viewId?: string,
-  ) => void;
+  onBrowse: (view?: ItemDto) => void;
 }) {
   const locale = useAppStore((s) => s.locale);
-  const discoveredDrives = useAppStore(
-    (s) => s.discoveredDrives[catalog.id] ?? [],
-  );
+  const discoveredDrives = useAppStore((s) => s.discoveredDrives[catalog.id]) ?? [];
   const t = dictionaries[locale];
   const qc = useQueryClient();
 
@@ -147,8 +139,7 @@ function DrivembyCard({
   const [menuAnchor, setMenuAnchor] = useState<DOMRect | null>(null);
 
   const status: ConnectionStatus =
-    catalog.authState === "password_invalid" ||
-    catalog.authState === "needs_login"
+    catalog.authState !== "ok"
       ? "authExpired"
       : isError
         ? "offline"
@@ -166,12 +157,6 @@ function DrivembyCard({
           : t.status.connected;
 
   const views = viewsData?.items ?? [];
-  const movieView = views.find(
-    (v) => v.collectionType?.toLowerCase() === "movies",
-  );
-  const tvView = views.find(
-    (v) => v.collectionType?.toLowerCase() === "tvshows",
-  );
 
   const handleRefresh = () => {
     void qc.invalidateQueries({ queryKey: qk.views(catalog.id) });
@@ -231,7 +216,7 @@ function DrivembyCard({
             variant="secondary"
             size="sm"
             disabled={status === "authExpired"}
-            onClick={() => onBrowse(catalog.id, "all")}
+            onClick={() => onBrowse()}
           >
             {t.library.drivemby.browse}
           </Button>
@@ -287,62 +272,39 @@ function DrivembyCard({
         </InlineBanner>
       )}
 
-      {/* Divider */}
-      <div className="my-4 border-t border-line" />
-
-      {/* Library View Tiles */}
-      <div
-        className="grid gap-3"
-        style={{ gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))" }}
-      >
-        <button
-          type="button"
-          onClick={() => onBrowse(catalog.id, "movies", movieView?.id)}
-          className="flex h-16 cursor-pointer items-center gap-3 rounded-control border border-transparent bg-group px-3.5 text-left transition-colors hover:border-line-strong"
-        >
-          <FilmIcon size={20} className="shrink-0 text-accent" />
-          <div className="min-w-0">
-            <div className="truncate text-[14px] font-semibold text-fg">
-              {movieView?.name ?? t.library.drivemby.viewMovies}
-            </div>
-            <div className="text-[12px] text-fg-muted">
-              {t.browse.kind.movies}
-            </div>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onBrowse(catalog.id, "tvshows", tvView?.id)}
-          className="flex h-16 cursor-pointer items-center gap-3 rounded-control border border-transparent bg-group px-3.5 text-left transition-colors hover:border-line-strong"
-        >
-          <TvIcon size={20} className="shrink-0 text-accent" />
-          <div className="min-w-0">
-            <div className="truncate text-[14px] font-semibold text-fg">
-              {tvView?.name ?? t.library.drivemby.viewShows}
-            </div>
-            <div className="text-[12px] text-fg-muted">
-              {t.browse.kind.tvshows}
-            </div>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onBrowse(catalog.id, "boxsets")}
-          className="flex h-16 cursor-pointer items-center gap-3 rounded-control border border-transparent bg-group px-3.5 text-left transition-colors hover:border-line-strong"
-        >
-          <StackIcon size={20} className="shrink-0 text-accent" />
-          <div className="min-w-0">
-            <div className="truncate text-[14px] font-semibold text-fg">
-              {t.library.drivemby.viewCollections}
-            </div>
-            <div className="text-[12px] text-fg-muted">
-              {t.browse.kind.boxsets}
-            </div>
-          </div>
-        </button>
-      </div>
+      {(views.length > 0 || status === "checking") && (
+        <div className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(min(100%,200px),1fr))] gap-3 border-t border-line pt-4">
+          {status === "checking"
+            ? Array.from({ length: 3 }, (_, index) => (
+                <Skeleton key={index} className="aspect-video rounded-card" />
+              ))
+            : views.map((view) => (
+                <button
+                  key={view.id}
+                  type="button"
+                  onClick={() => onBrowse(view)}
+                  title={view.name}
+                  className="group/view min-w-0 cursor-pointer rounded-card text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                >
+                  <div className="aspect-video overflow-hidden rounded-card border border-line bg-group transition-colors group-hover/view:border-line-strong">
+                    <RexImage
+                      src={view.images.primaryUrl || view.images.backdropUrl}
+                      fallbackMode="backdrop"
+                      className="object-cover object-left"
+                    />
+                  </div>
+                  <div className="mt-2 truncate px-0.5 text-[14px] font-semibold text-fg group-hover/view:text-accent">
+                    {view.name}
+                  </div>
+                </button>
+              ))}
+        </div>
+      )}
+      {status === "connected" && views.length === 0 && (
+        <p className="mt-4 border-t border-line pt-4 text-[14px] text-fg-muted">
+          {t.browse.empty.library}
+        </p>
+      )}
 
       {/* Cloud Sources & Console Scrape Row */}
       <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
@@ -912,14 +874,19 @@ export function LibrariesPage() {
                       focusPassword: focusPw,
                     })
                   }
-                  onBrowse={(cid, kind, viewId) =>
+                  onBrowse={(view) => {
+                    const type = view?.collectionType?.toLowerCase();
+                    const kind: BrowseKind = type === "movies" || type === "tvshows" || type === "boxsets"
+                      ? type
+                      : "all";
                     push({
                       name: "libraryBrowse",
-                      catalogId: cid,
+                      catalogId: cat.id,
                       kind,
-                      viewId,
-                    })
-                  }
+                      viewId: view?.id,
+                      viewName: view?.name,
+                    });
+                  }}
                 />
               ))}
             </div>

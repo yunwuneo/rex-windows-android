@@ -215,33 +215,24 @@ html.window-player #root {
   container-name: main;
 }
 
-/* @container/main 4-tier responsive padding:
-   <660px: 20px | 660-919px: 28px | 920-1219px: 28px | >=1220px: 36px */
 .rex-page-pad {
-  padding-inline: 28px;
+  --rex-page-gutter: 28px;
+  padding-inline: var(--rex-page-gutter);
 }
 
-@container main (max-width: 659px) {
-  .rex-page-pad {
-    padding-inline: 20px;
-  }
+.rex-rail-scroll.rex-page-pad {
+  scroll-padding-inline: var(--rex-page-gutter);
 }
 
-@container main (min-width: 660px) and (max-width: 919px) {
+@container main (width < 660px) {
   .rex-page-pad {
-    padding-inline: 28px;
-  }
-}
-
-@container main (min-width: 920px) and (max-width: 1219px) {
-  .rex-page-pad {
-    padding-inline: 28px;
+    --rex-page-gutter: 20px;
   }
 }
 
 @container main (min-width: 1220px) {
   .rex-page-pad {
-    padding-inline: 36px;
+    --rex-page-gutter: 36px;
   }
 }
 

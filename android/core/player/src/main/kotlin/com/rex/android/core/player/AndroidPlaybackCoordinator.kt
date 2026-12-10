@@ -71,6 +71,7 @@ class AndroidPlaybackCoordinator internal constructor(
         val request: PlaybackMediaRequest,
         val kind: PlayerEngineKind,
         val started: Boolean = false,
+        val retryCodecFailureWithMpv: Boolean = false,
     )
     private data class Attempt(val session: Session, val restore: Session?, val notice: String?)
     private var generation = 0L
@@ -84,7 +85,7 @@ class AndroidPlaybackCoordinator internal constructor(
     private var firstFrameWatch: Job? = null
     private var prepareJob: Job? = null
     private var skipJob: Job? = null
-    private var retiring: Deferred<Unit>? = null
+    private var retiring: Deferred<Boolean>? = null
     private var closed = false
 
     /** Called from the main dispatcher. Each transition retires the previous decoder before a new surface is published. */
@@ -96,14 +97,15 @@ class AndroidPlaybackCoordinator internal constructor(
                 PlayerEngineKind.LIBMPV else PlayerEngineKind.MEDIA3
             else -> kind
         }
-        val session = Session(UUID.randomUUID().toString(), request, selected)
+        val session = Session(UUID.randomUUID().toString(), request, selected,
+            retryCodecFailureWithMpv = kind == PlayerEngineKind.AUTO && selected == PlayerEngineKind.MEDIA3)
         val fallback = session.copy(kind = PlayerEngineKind.MEDIA3).takeIf { selected == PlayerEngineKind.LIBMPV }
         start(Attempt(session, fallback, null))
     }
 
     suspend fun switchEngine(kind: PlayerEngineKind, expectedGeneration: Long = snapshot.value.generation) = lock.withLock {
         if (closed || expectedGeneration != generation || kind == PlayerEngineKind.AUTO) return@withLock
-        val saved = capturedSession() ?: return@withLock
+        val saved = capturedSession()?.copy(retryCodecFailureWithMpv = false) ?: return@withLock
         if (saved.kind == kind) return@withLock
         queueProgress("progress")
         start(Attempt(saved.copy(kind = kind), saved, null))
@@ -151,7 +153,7 @@ class AndroidPlaybackCoordinator internal constructor(
         ))
     }
 
-    private suspend fun start(next: Attempt) {
+    private suspend fun start(next: Attempt, codecFailure: PlayerSnapshot? = null) {
         val inherited = listOfNotNull(next.session.request.lease, next.restore?.request?.lease)
         val previousAttempts = listOfNotNull(attempt?.session?.request?.lease, attempt?.restore?.request?.lease)
         val gen = ++generation
@@ -176,8 +178,12 @@ class AndroidPlaybackCoordinator internal constructor(
             candidate?.release()
             val fallback = choice.restore
             if (fallback == null) {
+                if (codecFailure != null) {
+                    attempt = choice.copy(session = choice.session.copy(kind = PlayerEngineKind.MEDIA3))
+                }
                 state.update { it.copy(generation = gen, phase = PlaybackPhase.FAILED,
-                    error = "The requested playback engine is unavailable") }
+                    error = codecFailure?.error ?: "The requested playback engine is unavailable",
+                    errorCode = codecFailure?.errorCode) }
                 return
             }
             choice = Attempt(fallback, null, "${choice.session.kind} unavailable. Continuing with ${fallback.kind}.")
@@ -222,25 +228,27 @@ class AndroidPlaybackCoordinator internal constructor(
                     }
                 }
             }
-            retiring = scope.async(releaseDispatcher(old.kind)) { destroy() }
+            retiring = scope.async(releaseDispatcher(old.kind)) {
+                runCatching { destroy() }.isSuccess
+            }
         }
         val pending = retiring ?: return true
-        val ok = withTimeoutOrNull(3_000) {
-            try {
-                pending.await()
-                true
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
-                false
+        return try {
+            withTimeoutOrNull(3_000) {
+                try {
+                    pending.await()
+                } catch (_: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    false
+                }
+            } ?: false
+        } finally {
+            if (pending.isCompleted) {
+                retiring = null
+                attachedEngine = null
+                activeSurface = null
             }
-        } ?: false
-        if (ok) {
-            retiring = null
-            attachedEngine = null
-            activeSurface = null
         }
-        return ok
     }
 
     fun onSurfaceReady(surfaceEpoch: Long, surface: Surface, width: Int, height: Int) {
@@ -283,7 +291,15 @@ class AndroidPlaybackCoordinator internal constructor(
 
     private fun load(current: RexPlayerEngine, gen: Long, media: PlaybackMediaRequest) {
         callbacks?.cancel()
-        current.load(gen, media)
+        try {
+            current.load(gen, media)
+        } catch (failure: Exception) {
+            if (current.kind != PlayerEngineKind.MEDIA3 || !failure.isMedia3CodecException()) throw failure
+            val incoming = current.snapshot.value.copy(phase = PlaybackPhase.FAILED,
+                error = "The media decoder failed", errorCode = MEDIA3_DECODER_ERROR_CODE)
+            scheduleEngineFailure(gen, incoming)
+            return
+        }
         callbacks = scope.launch {
             if (current is Media3Engine) {
                 launch { current.cues.collect { if (gen == generation) subtitleCues.value = it } }
@@ -293,6 +309,12 @@ class AndroidPlaybackCoordinator internal constructor(
                 current.snapshot.collect { incoming ->
                     if (gen != generation || incoming.generation != gen) return@collect
                     val previous = state.value
+                    if (incoming.phase == PlaybackPhase.FAILED && attempt?.canRetryWithMpv(incoming) == true) {
+                        // Keep the startup overlay visible until the replacement engine is ready.
+                        firstFrameWatch?.cancel()
+                        scheduleEngineFailure(gen, incoming)
+                        return@collect
+                    }
                     state.value = incoming.copy(surfaceEpoch = epoch, skipSegments = previous.skipSegments,
                         warning = incoming.warning ?: previous.warning ?: if (media.subtitleFailures > 0)
                             "An external subtitle was blocked by the media proxy" else null,
@@ -302,7 +324,9 @@ class AndroidPlaybackCoordinator internal constructor(
                         firstFrameWatch?.cancel()
                         firstFrame(gen)
                     }
-                    if (incoming.phase == PlaybackPhase.FAILED) scheduleFailure(gen, incoming.error ?: "Playback failed")
+                    if (incoming.phase == PlaybackPhase.FAILED) {
+                        scheduleFailure(gen, incoming.error ?: "Playback failed", incoming.errorCode)
+                    }
                     if (incoming.phase == PlaybackPhase.ENDED && previous.phase != PlaybackPhase.ENDED) {
                         queueProgress("stopped", completed = true)
                     }
@@ -325,7 +349,10 @@ class AndroidPlaybackCoordinator internal constructor(
             if (current.restore?.request?.lease !== current.session.request.lease) {
                 closeLease(current.restore?.request?.lease)
             }
-            attempt = current.copy(session = current.session.copy(started = true), restore = null)
+            attempt = current.copy(
+                session = current.session.copy(started = true, retryCodecFailureWithMpv = false),
+                restore = null,
+            )
             queueProgress(if (current.session.started) "progress" else "playing")
             refreshSkipSegments()
         }
@@ -348,7 +375,14 @@ class AndroidPlaybackCoordinator internal constructor(
         }
     }
 
-    private fun scheduleFailure(gen: Long, reason: String, code: String? = null) {
+    private fun Attempt.canRetryWithMpv(failure: PlayerSnapshot): Boolean =
+        restore == null && session.retryCodecFailureWithMpv && session.kind == PlayerEngineKind.MEDIA3 &&
+            !failure.firstFrameRendered && !state.value.firstFrameRendered && isMedia3CodecError(failure.errorCode)
+
+    private fun scheduleEngineFailure(gen: Long, failure: PlayerSnapshot) =
+        scheduleFailure(gen, failure.error ?: "Playback failed", failure.errorCode, failure)
+
+    private fun scheduleFailure(gen: Long, reason: String, code: String? = null, failure: PlayerSnapshot? = null) {
         scope.launch {
             lock.withLock {
                 val pending = attempt ?: return@withLock
@@ -356,6 +390,9 @@ class AndroidPlaybackCoordinator internal constructor(
                 val original = pending.restore
                 if (original != null) {
                     start(Attempt(original, null, "$reason. Restored ${original.kind}."))
+                } else if (failure != null && pending.canRetryWithMpv(failure)) {
+                    val fallback = pending.session.copy(kind = PlayerEngineKind.LIBMPV, retryCodecFailureWithMpv = false)
+                    start(Attempt(fallback, null, null), codecFailure = failure)
                 } else {
                     firstFrameWatch?.cancel()
                     callbacks?.cancel()

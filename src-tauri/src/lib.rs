@@ -6,6 +6,7 @@ pub mod rexscript;
 pub mod skip;
 pub mod sources;
 pub mod storage;
+mod updater;
 pub mod workspace;
 
 use tauri::{AppHandle, Manager, WindowEvent};
@@ -134,7 +135,9 @@ pub fn run() {
     init_tracing();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(PlayerState::default())
+        .manage(updater::AppUpdaterState::new())
         .register_asynchronous_uri_scheme_protocol("rex-img", |ctx, request, responder| {
             let app_handle = ctx.app_handle().clone();
             let method = request.method().clone();
@@ -568,6 +571,8 @@ pub fn run() {
             workspace::window::window_get_state,
             workspace::window::window_save_settings_pane,
             workspace::app_get_about_info,
+            updater::app_check_update,
+            updater::app_install_update,
             storage::settings_set_batch,
             storage::settings_reset_group,
             // Phase 4 Sensitive service configs

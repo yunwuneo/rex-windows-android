@@ -307,7 +307,7 @@ fun MobilePlayerScreen(player: PlayerViewModel, mediaId: String, inPictureInPict
                 if (failure) Column(Modifier.align(Alignment.Center).widthIn(max = 410.dp).padding(16.dp)
                     .rexOverlaySurface(3).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionTitle(stringResource(R.string.playback_failed))
-                    Text(error?.message ?: state.error.orEmpty())
+                    Text(error?.message ?: state.localizedPlaybackError().orEmpty())
                     if (state.engineKind == PlayerEngineKind.MEDIA3 && canMpv && error == null) {
                         Button(onClick = switch) { Text(stringResource(R.string.use_mpv)) }
                     }

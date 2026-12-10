@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -164,7 +165,9 @@ data class RexTypography(val tv: Boolean, val wide: Boolean = false) {
         TextStyle(fontSize = (if (tv) large else mobile).sp, lineHeight = (if (tv) largeLine else mobileLine).sp,
             fontFamily = FontFamily.SansSerif, fontWeight = weight)
     val microBadge = style(11, 14, 13, 18, FontWeight.SemiBold)
-    val caption = style(12, 16, 16, 22, FontWeight.Medium)
+    val caption = style(12, 18, 16, 22, FontWeight.Medium).let {
+        if (tv) it else it.copy(lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
+    }
     val body = style(14, 21, 18, 26, FontWeight.Normal)
     val bodyStrong = style(14, 20, 18, 24, FontWeight.SemiBold)
     val emphasis = style(16, 22, 20, 28, FontWeight.SemiBold)

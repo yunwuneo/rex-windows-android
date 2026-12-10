@@ -18,6 +18,31 @@ val hasReleaseSigning = keystorePropsFile.isFile &&
     !keystoreProps.getProperty("keyAlias").isNullOrBlank() &&
     !keystoreProps.getProperty("keyPassword").isNullOrBlank()
 
+val localUpdateProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+
+fun updateProperty(env: String, property: String): String =
+    (providers.environmentVariable(env).orNull ?: localUpdateProps.getProperty(property)).orEmpty().trim()
+
+fun javaStringLiteral(value: String): String = buildString {
+    append('"')
+    for (char in value) {
+        append(when (char) {
+            '"' -> "\\\""
+            '\\' -> "\\\\"
+            '\n' -> "\\n"
+            '\r' -> "\\r"
+            '\t' -> "\\t"
+            '\b' -> "\\b"
+            '\u000C' -> "\\f"
+            else -> if (char.isISOControl()) "\\" + char.code.toString(8).padStart(3, '0') else char.toString()
+        })
+    }
+    append('"')
+}
+
 android {
     namespace = "com.rex.android"
     compileSdk = 36
@@ -27,8 +52,13 @@ android {
         applicationId = "com.rex.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
+        buildConfigField("String", "UPDATE_TOKEN", javaStringLiteral(updateProperty("TEAM_UPDATE_TOKEN", "team.update.token")))
+        val channel = updateProperty("REX_UPDATE_CHANNEL", "rex.update.channel")
+        buildConfigField("String", "UPDATE_CHANNEL", javaStringLiteral(if (channel.equals("stable", true)) "stable" else "beta"))
+        val owner = updateProperty("REX_UPDATE_OWNER", "rex.update.owner").ifEmpty { "admin" }
+        buildConfigField("String", "UPDATE_OWNER", javaStringLiteral(owner))
     }
 
     signingConfigs {
@@ -50,10 +80,12 @@ android {
         create("mobile") {
             dimension = "formFactor"
             applicationId = "com.rex.android"
+            buildConfigField("String", "UPDATE_PLATFORM", "\"android\"")
         }
         create("tv") {
             dimension = "formFactor"
             applicationId = "com.rex.android.tv"
+            buildConfigField("String", "UPDATE_PLATFORM", "\"android-tv\"")
         }
     }
 
@@ -75,7 +107,10 @@ android {
         jniLibs.useLegacyPackaging = false
         resources.excludes += setOf("META-INF/DEPENDENCIES", "META-INF/INDEX.LIST")
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -90,6 +125,7 @@ dependencies {
     "tvImplementation"(project(":feature:tv"))
     implementation(libs.activity.compose)
     coreLibraryDesugaring(libs.desugar)
+    testImplementation(libs.junit)
 }
 
 tasks.matching { it.name == "testMobileDebugUnitTest" || it.name == "testTvDebugUnitTest" }.configureEach {

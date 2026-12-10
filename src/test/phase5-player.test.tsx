@@ -165,15 +165,26 @@ describe("Phase 5 surfaces and startup", () => {
     act(() => emitPlayerEvent({ kind: "windowState", ...INITIAL_WINDOW_STATE, liveResizing: true }));
     expect(screen.queryByTestId("player-rebuffering-pill")).toBeNull();
     act(() => emitPlayerEvent({ kind: "windowState", ...INITIAL_WINDOW_STATE }));
-    stubCommand("player_retry_current", () => playbackResponse(movie));
-    pushSnapshot({ ...movie, phase: "error", error: "playback failed" });
+    let finishRetry!: (result: StartPlaybackResponse) => void;
+    stubCommand("player_retry_current", () => new Promise<StartPlaybackResponse>((resolve) => { finishRetry = resolve; }));
+    const rawError = "libmpv: loading failed";
+    pushSnapshot({ ...movie, phase: "error", error: rawError });
     const card = within(screen.getByTestId("player-error-card"));
+    expect(card.getByText(dictionaries.en.errors.playbackFailed)).toBeInTheDocument();
+    expect(card.queryByText(rawError)).not.toBeInTheDocument();
     fireEvent.click(card.getByRole("button", { name: t.backToMain }));
     expect(ipc("focus_main_window")).toHaveLength(1);
     fireEvent.click(card.getByRole("button", { name: t.errorSwitchSource }));
     expect(screen.getByTestId("drawer-panel-sources")).toBeInTheDocument();
-    fireEvent.click(card.getByRole("button", { name: t.labels.retry }));
-    await waitFor(() => expect(screen.queryByTestId("player-error-card")).toBeNull());
+    const retryButton = card.getByRole("button", { name: t.labels.retry });
+    act(() => {
+      fireEvent.click(retryButton);
+      fireEvent.click(retryButton);
+    });
+    expect(ipc("player_retry_current")).toHaveLength(1);
+    expect(card.getByRole("button", { name: t.preparing })).toBeDisabled();
+    await act(async () => finishRetry(playbackResponse(movie)));
+    expect(screen.queryByTestId("player-error-card")).toBeNull();
     expect(ipc("player_retry_current")[0][1]).toEqual({ expectedGen: 8 });
   });
 

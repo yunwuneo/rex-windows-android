@@ -41,10 +41,11 @@ export function parseAppError(err: unknown): ParsedAppError {
     }
   }
 
-  const code = payload?.code ?? "unknown";
   const message =
     payload?.message ??
     (err instanceof Error ? err.message : typeof err === "string" ? err : "Unknown error");
+  const rawCode = typeof message === "string" ? message.trim() : "";
+  const code = payload?.code ?? (/^[a-z]\w*(?:[._][a-zA-Z]\w*)+$/.test(rawCode) ? rawCode : "unknown");
   const retryable = Boolean(payload?.retryable);
   const details =
     payload?.details && typeof payload.details === "object"
@@ -105,9 +106,11 @@ export function parseAppError(err: unknown): ParsedAppError {
 export function getLocalizedErrorMessage(
   err: ParsedAppError,
   locale: Locale,
+  fallbackMessage?: string,
 ): string {
   const e = dictionaries[locale].errors;
   const e4 = dictionaries[locale].errorsExtra;
+  const fallback = fallbackMessage ?? (err.message || e.unknown);
   const host = typeof err.details?.host === "string" ? err.details.host : "";
   const share = typeof err.details?.share === "string" ? err.details.share : "";
   const port = typeof err.details?.port === "number" ? err.details.port : 445;
@@ -117,6 +120,7 @@ export function getLocalizedErrorMessage(
       return e.httpsRequired;
     case "drivemby.passwordInvalid":
     case "auth_expired":
+    case "needs_login":
       return e.authExpired;
     case "drivemby.authFailed":
     case "auth_invalid":
@@ -139,7 +143,7 @@ export function getLocalizedErrorMessage(
       if (err.httpStatus === 401 || err.httpStatus === 403) {
         return fmt(e.pluginAccessDenied, { code: err.httpStatus });
       }
-      return err.message || e.unknown;
+      return fallback;
     case "drivemby.httpError":
       if (err.httpStatus === 401 || err.httpStatus === 403) return e.authExpired;
       if (err.httpStatus === 429) {
@@ -173,10 +177,12 @@ export function getLocalizedErrorMessage(
       return fmt(e.smbPortBlocked, { port });
     case "storage.conflict":
       return e.storageConflict;
-    case "playback.loadFailed":
     case "playback.noMediaSources":
+      return e.noMediaSources;
+    case "playback.loadFailed":
+    case "playback_failed":
     case "playback.unsupportedSource":
-      return err.message || e.playbackFailed;
+      return e.playbackFailed;
     case "player.dualImageSubConflict":
       return dictionaries[locale].player.subtitles.dualBitmapWarning;
     case "player.secondaryImageSubUnsupported":
@@ -229,6 +235,10 @@ export function getLocalizedErrorMessage(
     case "cache.busy":
       return e4.cacheClearFailed;
     default:
-      return err.message || e.unknown;
+      return fallback;
   }
+}
+
+export function getLocalizedPlaybackErrorMessage(err: ParsedAppError, locale: Locale): string {
+  return getLocalizedErrorMessage(err, locale, dictionaries[locale].errors.playbackFailed);
 }

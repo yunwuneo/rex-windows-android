@@ -60,7 +60,6 @@ export interface Dictionary extends Phase4Dictionary {
   toolbar: {
     quickSearch: string;
     openSettings: string;
-    openPlayerTest: string;
     environmentDefault: string;
   };
   common: {
@@ -564,6 +563,7 @@ export interface Dictionary extends Phase4Dictionary {
     storageConflict: string;
     linkExpired: string;
     playbackFailed: string;
+    noMediaSources: string;
   };
   settings: {
     windowTitle: string;
@@ -623,7 +623,6 @@ export interface Dictionary extends Phase4Dictionary {
     errorSwitchSource: string;
     errorBindInMain: string;
     nextEpisode: string;
-    debugLoad: string;
     transportHttp: string;
     transportSmbProxy: string;
     transportSmbUnc: string;
@@ -661,7 +660,6 @@ export const dictionaries: Record<Locale, Dictionary> = {
     toolbar: {
       quickSearch: "搜索影片、剧集或片源…",
       openSettings: "设置",
-      openPlayerTest: "调试播放器",
       environmentDefault: "默认观影环境",
     },
     common: {
@@ -1168,6 +1166,7 @@ export const dictionaries: Record<Locale, Dictionary> = {
       storageConflict: "配置已被其他窗口修改，已重新加载最新状态，请重试。",
       linkExpired: "播放地址已过期，正在重新获取…",
       playbackFailed: "无法播放此片源。",
+      noMediaSources: "此内容暂无可播放片源。",
     },
     settings: {
       windowTitle: "Rex 设置",
@@ -1291,7 +1290,6 @@ export const dictionaries: Record<Locale, Dictionary> = {
       errorSwitchSource: "换个片源",
       errorBindInMain: "在主窗口中绑定",
       nextEpisode: "下一集",
-      debugLoad: "调试加载",
       transportHttp: "HTTP 直链",
       transportSmbProxy: "SMB 安全代理",
       transportSmbUnc: "SMB UNC 直读",
@@ -1327,7 +1325,6 @@ export const dictionaries: Record<Locale, Dictionary> = {
     toolbar: {
       quickSearch: "Search movies, shows, or sources…",
       openSettings: "Settings",
-      openPlayerTest: "Debug Player",
       environmentDefault: "Default Environment",
     },
     common: {
@@ -1845,6 +1842,7 @@ export const dictionaries: Record<Locale, Dictionary> = {
       storageConflict: "Settings were modified by another window. Reloaded latest values; please retry.",
       linkExpired: "Playback link expired. Refreshing…",
       playbackFailed: "Couldn't play this source.",
+      noMediaSources: "No playable sources are available for this title.",
     },
     settings: {
       windowTitle: "Rex Settings",
@@ -1968,7 +1966,6 @@ export const dictionaries: Record<Locale, Dictionary> = {
       errorSwitchSource: "Try Another Source",
       errorBindInMain: "Link in Main Window",
       nextEpisode: "Next Episode",
-      debugLoad: "Debug Load",
       transportHttp: "HTTP Direct",
       transportSmbProxy: "SMB Proxy",
       transportSmbUnc: "SMB UNC Direct",

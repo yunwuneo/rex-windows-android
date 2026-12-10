@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { adaptDrivembyItem, adaptPersonDto } from "@/components/board/adapters";
 import { BoardSection } from "@/components/board/BoardSection";
 import { BOARD_STYLE_REGISTRY } from "@/components/board/styles";
+import { BoardHorizontalRail } from "@/components/board/styles/types";
 import { dictionaries } from "@/i18n";
 import { HomePage } from "@/pages/main/HomePage";
 import { useEnvironmentStore } from "@/stores/environmentStore";
@@ -32,6 +33,32 @@ const geometry: Record<BoardWidgetStyle, string[]> = {
 beforeEach(resetStores);
 
 describe("board rendering", () => {
+  it("fades only the scrollable edges of a horizontal rail", () => {
+    renderWithQueries(<BoardHorizontalRail ariaLabel="Featured">
+      <div className="snap-start">Featured film</div>
+    </BoardHorizontalRail>);
+    const rail = screen.getByRole("region", { name: "Featured" });
+    Object.defineProperties(rail, {
+      clientWidth: { value: 320 },
+      scrollWidth: { value: 640 },
+    });
+    const scrollLeft = () => screen.queryByRole("button", { name: "Scroll left" });
+    const scrollRight = () => screen.queryByRole("button", { name: "Scroll right" });
+
+    fireEvent.scroll(rail, { target: { scrollLeft: 0 } });
+    expect(scrollLeft()).toBeNull();
+    expect(scrollRight()).toBeInTheDocument();
+    expect(rail.style.maskImage).toContain("black 0%");
+
+    fireEvent.scroll(rail, { target: { scrollLeft: 160 } });
+    expect(scrollLeft()).toBeInTheDocument();
+    expect(rail.style.maskImage).toContain("transparent, black 24px");
+
+    fireEvent.scroll(rail, { target: { scrollLeft: 0.5 } });
+    expect(scrollLeft()).toBeNull();
+    expect(rail.style.maskImage).toContain("black 0%");
+  });
+
   it.each(ALL_BOARD_WIDGET_STYLES)("%s renders its fixture and responsive geometry", (style) => {
     const Style = BOARD_STYLE_REGISTRY[style];
     const item = style === "personRail"

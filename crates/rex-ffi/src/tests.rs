@@ -55,6 +55,35 @@ fn handle(temp: &TempDir, available: Arc<AtomicBool>) -> Arc<RexCoreHandle> {
 }
 
 #[tokio::test]
+async fn fresh_handle_seeds_default_environment_and_home_board() {
+    use rex_core::workspace::{boards::HomeBoardDto, environments::EnvironmentDto};
+
+    let temp = TempDir::new().unwrap();
+    let core = handle(&temp, Arc::new(AtomicBool::new(true)));
+
+    let environments: Vec<EnvironmentDto> =
+        serde_json::from_str(&core.environment_list().await.unwrap()).unwrap();
+    let default_environment = environments
+        .iter()
+        .find(|env| env.id == "env-default")
+        .unwrap();
+    let boards: Vec<HomeBoardDto> = serde_json::from_str(
+        &core
+            .board_list(default_environment.id.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let default_board = boards
+        .iter()
+        .find(|board| board.id == "board-default")
+        .unwrap();
+    assert!(!default_board.sections.is_empty());
+
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn forwards_to_own_runtime_maps_panics_and_shuts_down() {
     let temp = TempDir::new().unwrap();
     let core = handle(&temp, Arc::new(AtomicBool::new(true)));

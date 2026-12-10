@@ -668,6 +668,7 @@ export function Sidebar({
             ref={envTriggerRef}
             type="button"
             data-testid="environment-switcher-btn"
+            aria-label={sidebarCollapsed ? activeEnv?.name ?? t.toolbar.environmentDefault : undefined}
             aria-expanded={envPopOpen}
             onMouseEnter={(e) =>
               showTooltipDelayed(
@@ -781,6 +782,7 @@ export function Sidebar({
           <button
             type="button"
             data-testid="sidebar-go-open-btn"
+            aria-keyshortcuts="Control+K Meta+K"
             aria-label={`${t.sidebar.goOpen} (${t.sidebar.goOpenShortcut})`}
             onMouseEnter={(e) =>
               showTooltipDelayed(

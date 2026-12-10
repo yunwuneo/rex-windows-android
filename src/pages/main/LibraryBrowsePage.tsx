@@ -80,6 +80,7 @@ export function LibraryBrowsePage({
   catalogId,
   initialKind,
   viewId,
+  viewName,
   boxSetId,
   boxSetName,
   initialSortBy,
@@ -89,6 +90,7 @@ export function LibraryBrowsePage({
   catalogId: string;
   initialKind: BrowseKind;
   viewId?: string;
+  viewName?: string;
   boxSetId?: string;
   boxSetName?: string;
   initialSortBy?: string;
@@ -124,6 +126,7 @@ export function LibraryBrowsePage({
 
   const { data: viewsData } = useDrivembyViews(catalogId);
   const views = viewsData?.items ?? [];
+  const selectedViewName = viewName ?? views.find((view) => view.id === viewId)?.name;
   const movieView = views.find(
     (v) => v.collectionType?.toLowerCase() === "movies",
   );
@@ -157,23 +160,19 @@ export function LibraryBrowsePage({
       sortOrder: sortPref.sortOrder,
     };
 
-    if (boxSetId) {
-      base.parentId = boxSetId;
-      base.recursive = true;
-    } else if (kind === "movies") {
-      base.parentId = viewId ?? movieView?.id;
+    base.parentId = boxSetId ?? viewId;
+    base.recursive = true;
+
+    if (!boxSetId && kind === "movies") {
+      base.parentId ??= movieView?.id;
       base.includeItemTypes = ["Movie"];
-      base.recursive = true;
-    } else if (kind === "tvshows") {
-      base.parentId = viewId ?? tvView?.id;
+    } else if (!boxSetId && kind === "tvshows") {
+      base.parentId ??= tvView?.id;
       base.includeItemTypes = ["Series"];
-      base.recursive = true;
-    } else if (kind === "boxsets") {
+    } else if (!boxSetId && kind === "boxsets") {
       base.includeItemTypes = ["BoxSet"];
-      base.recursive = true;
-    } else {
-      base.includeItemTypes = ["Movie", "Series"];
-      base.recursive = true;
+    } else if (!boxSetId) {
+      base.includeItemTypes = viewId ? ["Movie", "Series", "BoxSet", "Video"] : ["Movie", "Series"];
       base.groupItemsIntoCollections = false;
     }
 
@@ -298,12 +297,6 @@ export function LibraryBrowsePage({
       name: "libraryBrowse",
       catalogId,
       kind: nextKind,
-      viewId:
-        nextKind === "movies"
-          ? movieView?.id
-          : nextKind === "tvshows"
-            ? tvView?.id
-            : undefined,
     });
   };
 
@@ -407,7 +400,7 @@ export function LibraryBrowsePage({
   ];
 
   const hasFilters = filterStatus !== "all" || Boolean(searchTerm.trim());
-  const currentKindLabel = boxSetName ?? t.browse.kind[kind];
+  const currentKindLabel = boxSetName ?? selectedViewName ?? t.browse.kind[kind];
 
   return (
     <div className="pb-10">
@@ -430,7 +423,7 @@ export function LibraryBrowsePage({
 
         {/* Row 1 (56px) */}
         <div className="flex min-h-[56px] flex-wrap items-center justify-between gap-3 py-2">
-          {!boxSetId ? (
+          {!viewId && !boxSetId && (
             <SegmentedControl<BrowseKind>
               value={kind}
               onChange={handleKindChange}
@@ -441,11 +434,9 @@ export function LibraryBrowsePage({
                 { value: "all", label: t.browse.kind.all },
               ]}
             />
-          ) : (
-            <h1 className="text-[20px] font-semibold text-fg">{boxSetName}</h1>
           )}
 
-          <div className="flex flex-1 items-center justify-end gap-2 sm:flex-initial">
+          <div className="ml-auto flex flex-1 items-center justify-end gap-2 sm:flex-initial">
             <SearchField
               value={searchTerm}
               onChange={setSearchTerm}

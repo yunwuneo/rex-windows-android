@@ -266,6 +266,16 @@ pub struct ItemWire {
     pub studios: Vec<NamedEntityWire>,
     pub image_tags: HashMap<String, String>,
     pub backdrop_image_tags: Vec<String>,
+    #[serde(deserialize_with = "de_opt_string_or_number")]
+    pub parent_backdrop_item_id: Option<String>,
+    pub parent_backdrop_image_tags: Option<Vec<String>>,
+    #[serde(deserialize_with = "de_opt_string_or_number")]
+    pub parent_logo_item_id: Option<String>,
+    pub parent_logo_image_tag: Option<String>,
+    #[serde(deserialize_with = "de_opt_string_or_number")]
+    pub parent_thumb_item_id: Option<String>,
+    pub parent_thumb_image_tag: Option<String>,
+    pub series_primary_image_tag: Option<String>,
     pub images: Vec<ImageInfoWire>,
     pub user_data: Option<UserDataWire>,
     pub media_sources: Vec<MediaSourceWire>,
@@ -727,16 +737,47 @@ impl ItemDto {
                 .and_then(|i| i.image_tag.clone())
         });
 
+        let series_id = w.series_id.as_deref().filter(|id| !id.is_empty());
+        let image_url = |id: Option<&str>, kind: &str, tag: Option<&str>| {
+            let tag = tag.filter(|tag| !tag.is_empty())?;
+            Some(build_rex_img_url(catalog_id, id?, kind, 0, Some(tag)))
+        };
+        let parent_image_url = |id: Option<&str>, kind: &str, tag: Option<&str>| {
+            image_url(id.filter(|id| !id.is_empty()).or(series_id), kind, tag)
+        };
         let images = ItemImagesDto {
-            primary_url: primary_tag
-                .as_deref()
-                .map(|t| build_rex_img_url(catalog_id, &w.id, "Primary", 0, Some(t))),
-            backdrop_url: backdrop_tag
-                .as_deref()
-                .map(|t| build_rex_img_url(catalog_id, &w.id, "Backdrop", 0, Some(t))),
-            logo_url: logo_tag
-                .as_deref()
-                .map(|t| build_rex_img_url(catalog_id, &w.id, "Logo", 0, Some(t))),
+            primary_url: image_url(Some(&w.id), "Primary", primary_tag.as_deref()).or_else(|| {
+                if w.item_type == ItemType::Season {
+                    image_url(series_id, "Primary", w.series_primary_image_tag.as_deref())
+                } else {
+                    None
+                }
+            }),
+            backdrop_url: image_url(Some(&w.id), "Backdrop", backdrop_tag.as_deref())
+                .or_else(|| {
+                    parent_image_url(
+                        w.parent_backdrop_item_id.as_deref(),
+                        "Backdrop",
+                        w.parent_backdrop_image_tags
+                            .as_ref()?
+                            .first()
+                            .map(String::as_str),
+                    )
+                })
+                .or_else(|| {
+                    parent_image_url(
+                        w.parent_thumb_item_id.as_deref(),
+                        "Thumb",
+                        w.parent_thumb_image_tag.as_deref(),
+                    )
+                }),
+            logo_url: image_url(Some(&w.id), "Logo", logo_tag.as_deref()).or_else(|| {
+                parent_image_url(
+                    w.parent_logo_item_id.as_deref(),
+                    "Logo",
+                    w.parent_logo_image_tag.as_deref(),
+                )
+            }),
         };
 
         Self {
@@ -1276,6 +1317,90 @@ mod tests {
         assert_eq!(val["mediaSources"][0]["size"], "9007199254740993");
         assert_eq!(val["userData"]["unplayedItemCount"], 7);
         assert_eq!(val["userData"]["playbackPositionTicks"], "120000000");
+    }
+
+    #[test]
+    fn episode_uses_own_primary_and_inherits_backdrop_and_logo() {
+        let mut wire: ItemWire = serde_json::from_value(serde_json::json!({
+            "Id": "episode",
+            "Type": "Episode",
+            "SeriesId": 100,
+            "SeriesPrimaryImageTag": "series-primary",
+            "BackdropImageTags": [],
+            "ParentBackdropItemId": 101,
+            "ParentBackdropImageTags": ["parent-backdrop", "second-backdrop"],
+            "ParentLogoItemId": 102,
+            "ParentLogoImageTag": "parent-logo",
+            "ParentThumbItemId": 103,
+            "ParentThumbImageTag": "parent-thumb"
+        }))
+        .unwrap();
+        let images = ItemDto::from_wire("cat", wire.clone()).images;
+        assert_eq!(images.primary_url, None);
+        assert_eq!(
+            images.backdrop_url.as_deref(),
+            Some("rex-img://localhost/cat/101/Backdrop/0?tag=parent-backdrop")
+        );
+        assert_eq!(
+            images.logo_url.as_deref(),
+            Some("rex-img://localhost/cat/102/Logo/0?tag=parent-logo")
+        );
+
+        wire.image_tags
+            .insert("Primary".into(), "episode-still".into());
+        let with_still = ItemDto::from_wire("cat", wire).images;
+        assert_eq!(
+            with_still.primary_url.as_deref(),
+            Some("rex-img://localhost/cat/episode/Primary/0?tag=episode-still")
+        );
+        assert_eq!(with_still.backdrop_url, images.backdrop_url);
+        assert_eq!(with_still.logo_url, images.logo_url);
+    }
+
+    #[test]
+    fn season_prefers_own_artwork_and_can_fall_back_to_series_artwork() {
+        let mut wire: ItemWire = serde_json::from_value(serde_json::json!({
+            "Id": "season",
+            "Type": "Season",
+            "SeriesId": "series",
+            "ImageTags": {"Primary": "own-primary", "Logo": "own-logo"},
+            "BackdropImageTags": ["own-backdrop"],
+            "ParentBackdropImageTags": null,
+            "ParentLogoImageTag": "series-logo",
+            "ParentThumbImageTag": "series-thumb",
+            "SeriesPrimaryImageTag": "series-primary"
+        }))
+        .unwrap();
+
+        let own = ItemDto::from_wire("cat", wire.clone()).images;
+        assert_eq!(
+            own.primary_url.as_deref(),
+            Some("rex-img://localhost/cat/season/Primary/0?tag=own-primary")
+        );
+        assert_eq!(
+            own.backdrop_url.as_deref(),
+            Some("rex-img://localhost/cat/season/Backdrop/0?tag=own-backdrop")
+        );
+        assert_eq!(
+            own.logo_url.as_deref(),
+            Some("rex-img://localhost/cat/season/Logo/0?tag=own-logo")
+        );
+
+        wire.backdrop_image_tags.clear();
+        wire.image_tags.clear();
+        let inherited = ItemDto::from_wire("cat", wire).images;
+        assert_eq!(
+            inherited.primary_url.as_deref(),
+            Some("rex-img://localhost/cat/series/Primary/0?tag=series-primary")
+        );
+        assert_eq!(
+            inherited.backdrop_url.as_deref(),
+            Some("rex-img://localhost/cat/series/Thumb/0?tag=series-thumb")
+        );
+        assert_eq!(
+            inherited.logo_url.as_deref(),
+            Some("rex-img://localhost/cat/series/Logo/0?tag=series-logo")
+        );
     }
 
     #[test]

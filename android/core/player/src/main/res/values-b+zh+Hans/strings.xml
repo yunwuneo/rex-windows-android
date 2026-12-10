@@ -10,4 +10,14 @@
     <string name="player_skip_now">立即跳过</string>
     <string name="player_skip_cancel">取消</string>
     <string name="player_skip_undo">撤销跳过</string>
+    <string name="player_error_network">无法连接到媒体服务器。</string>
+    <string name="player_error_timeout">媒体服务器响应超时。</string>
+    <string name="player_error_server">服务器无法提供媒体流。</string>
+    <string name="player_error_missing">找不到媒体文件。</string>
+    <string name="player_error_permission">没有权限访问此媒体。</string>
+    <string name="player_error_cleartext">此媒体源需要通过 HTTPS 连接。</string>
+    <string name="player_error_unsupported">此设备不支持该媒体格式。</string>
+    <string name="player_error_malformed">无法读取媒体流。</string>
+    <string name="player_error_decoder">此设备无法解码该媒体。</string>
+    <string name="player_error_generic">无法播放此媒体。</string>
 </resources>

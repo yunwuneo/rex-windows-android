@@ -870,6 +870,24 @@ export interface Phase4Dictionary {
       rexScriptVersion: string;
       checkUpdates: string;
       upToDate: string;
+      updateChannel: string;
+      betaChannel: string;
+      stableChannel: string;
+      checkingUpdates: string;
+      noReleaseInChannel: string;
+      updateAvailable: string;
+      criticalUpdate: string;
+      downloadAndInstall: string;
+      updateServerUnsupported: string;
+      updateUnconfigured: string;
+      updateFailed: string;
+      copyUpdatePortal: string;
+      updatePortalCopied: string;
+      updateProgress: {
+        downloading: string;
+        verifying: string;
+        installing: string;
+      };
       legalCard: string;
       privacyPolicy: string;
       termsOfUse: string;
@@ -1806,6 +1824,24 @@ export const phase4ZhHans: Phase4Dictionary = {
       rexScriptVersion: "RexScript 引擎",
       checkUpdates: "检查更新",
       upToDate: "当前已是最新版本",
+      updateChannel: "更新渠道",
+      betaChannel: "测试版",
+      stableChannel: "稳定版",
+      checkingUpdates: "正在检查更新…",
+      noReleaseInChannel: "此渠道暂无发布版本。",
+      updateAvailable: "有可用更新",
+      criticalUpdate: "重要更新",
+      downloadAndInstall: "下载并安装",
+      updateServerUnsupported: "应用内安装需要服务器启用 Windows Tauri 更新并提供 .sig 签名。可从下载门户手动更新。",
+      updateUnconfigured: "此构建未嵌入 TEAM_UPDATE_TOKEN，无法检查更新。",
+      updateFailed: "更新失败",
+      copyUpdatePortal: "复制下载门户链接",
+      updatePortalCopied: "已复制下载门户链接",
+      updateProgress: {
+        downloading: "正在下载更新…",
+        verifying: "正在验证安装包签名…",
+        installing: "正在启动安装程序…",
+      },
       legalCard: "隐私、条款与致谢",
       privacyPolicy: "隐私政策",
       termsOfUse: "使用条款",
@@ -2742,6 +2778,24 @@ export const phase4En: Phase4Dictionary = {
       rexScriptVersion: "RexScript Engine",
       checkUpdates: "Check for Updates",
       upToDate: "You are up to date",
+      updateChannel: "Update Channel",
+      betaChannel: "Beta",
+      stableChannel: "Stable",
+      checkingUpdates: "Checking for updates…",
+      noReleaseInChannel: "There are no releases on this channel yet.",
+      updateAvailable: "Update available",
+      criticalUpdate: "Critical update",
+      downloadAndInstall: "Download & Install",
+      updateServerUnsupported: "In-app installation requires the Windows Tauri updater and a .sig file. You can download the update from the portal.",
+      updateUnconfigured: "This build has no embedded TEAM_UPDATE_TOKEN, so it cannot check for updates.",
+      updateFailed: "Update failed",
+      copyUpdatePortal: "Copy portal link",
+      updatePortalCopied: "Portal link copied",
+      updateProgress: {
+        downloading: "Downloading update…",
+        verifying: "Verifying installer signature…",
+        installing: "Launching installer…",
+      },
       legalCard: "Privacy, Terms & Open Source",
       privacyPolicy: "Privacy Policy",
       termsOfUse: "Terms of Use",

@@ -235,7 +235,7 @@ internal fun TvPlayerDrawer(modifier: Modifier, panel: TvPanel, open: (TvPanel) 
                                         "%.3f Hz".format(spec.fps).takeIf { spec.fps > 0 },
                                         spec.dynamicRange, spec.codec, spec.audio,
                                     ).joinToString(" · "))
-                                    snapshot.error?.let { TvCaption(it, color = colors.warning) }
+                                    snapshot.localizedPlaybackError()?.let { TvCaption(it, color = colors.warning) }
                                     if (snapshot.engineKind == PlayerEngineKind.LIBMPV) {
                                         val names = listOf(R.string.tv_brightness, R.string.tv_contrast, R.string.tv_saturation, R.string.tv_gamma)
                                         names.forEachIndexed { index, id ->

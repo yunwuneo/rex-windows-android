@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "settings",
-  "description": "Settings-only RexScript module management, parameter secrets, and TMDB bridge configuration",
+  "description": "Settings-only RexScript management, service configuration, and app updates",
   "windows": ["settings"],
   "permissions": [
     "allow-rexscript-list-sources",
@@ -22,6 +22,8 @@
     "allow-rexscript-test-invoke",
     "allow-rexscript-reorder-modules",
     "allow-window-save-settings-pane",
+    "allow-app-check-update",
+    "allow-app-install-update",
     "allow-settings-reset-group",
     "allow-service-config-list",
     "allow-service-config-get",

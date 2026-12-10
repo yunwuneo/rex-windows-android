@@ -121,7 +121,9 @@ internal fun WatchingScreen(environment: ViewingEnvironment?, tab: WatchingPage,
                     } })
             }
             WatchingPage.RESUME -> items(cards) { card ->
-                EpisodeRow(card) { card.item?.let { play.catalog(it, null, false, emptyList()) } ?: workspace.open(card) }
+                EpisodeRow(card, card.episodeCardSubtitle() ?: card.meta()) {
+                    card.item?.let { play.catalog(it, null, false, emptyList()) } ?: workspace.open(card)
+                }
             }
             WatchingPage.WATCHLIST, WatchingPage.FAVORITES -> {
                 items(cards.chunked(columns)) { row -> Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -171,7 +173,6 @@ internal fun LibrariesScreen() {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(LocalRexSpacing.current.pageHorizontal),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            ScreenTitle(stringResource(R.string.libraries))
             LoadFeedback(state) { vm.refresh() }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 SectionTitle(stringResource(R.string.drivemby), Modifier.weight(1f))
@@ -179,7 +180,7 @@ internal fun LibrariesScreen() {
             }
         }
         items(state.data?.catalogs.orEmpty(), key = { it.id }) { entry ->
-            val authenticated = entry.hasToken && entry.authState == "ok"
+            val authenticated = entry.isConnected
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp)) {
                     ListItem(headlineContent = { Text(entry.name) }, supportingContent = { Secondary(entry.serverUrl) },
@@ -187,7 +188,8 @@ internal fun LibrariesScreen() {
                             if (authenticated) workspace.navigate(MobileRoute.Catalog(entry))
                             else { catalog = entry; catalogEditor = true }
                         })
-                    if (!authenticated) InlineNotice(entry.authState, { catalog = entry; catalogEditor = true })
+                    if (authenticated) Secondary(entry.connectionStatusText(), Modifier.padding(horizontal = 16.dp))
+                    else InlineNotice(entry.connectionStatusText(), { catalog = entry; catalogEditor = true })
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = { catalog = entry; catalogEditor = true }) {
                             Text(stringResource(if (authenticated) R.string.edit else R.string.relogin))
@@ -237,16 +239,16 @@ private fun CatalogDialog(catalog: CatalogView?, close: () -> Unit) {
     val vm = LocalWorkspace.current.libraries
     val scope = rememberCoroutineScope()
     val ok = stringResource(R.string.connection_ok)
-    var name by remember { mutableStateOf(catalog?.name.orEmpty()) }
-    var address by remember { mutableStateOf(catalog?.serverUrl.orEmpty()) }
+    var name by remember { mutableStateOf(catalog?.name ?: DEFAULT_DRIVEMBY_NAME) }
+    var address by remember { mutableStateOf(catalog?.serverUrl ?: DEFAULT_DRIVEMBY_URL) }
     var user by remember { mutableStateOf(catalog?.userName.orEmpty()) }
     var password by remember { mutableStateOf("") }
     var allowHttp by remember { mutableStateOf(catalog?.allowHttp ?: false) }
     var strm by remember { mutableStateOf(catalog?.preferOriginalStrm ?: false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val needsLogin = catalog == null || !catalog.hasToken || catalog.authState != "ok" ||
-        password.isNotBlank() || address.trim() != catalog.serverUrl || user.trim() != catalog.userName || allowHttp != catalog.allowHttp
+    val needsLogin = catalog == null || !catalog.isConnected ||
+        password.isNotBlank() || address.trim() != catalog.serverUrl || user.trim() != catalog.userName.orEmpty() || allowHttp != catalog.allowHttp
     fun addressFields() = buildJsonObject { put("serverUrl", address.trim()); put("allowHttp", allowHttp) }
     AlertDialog(onDismissRequest = { if (!busy) close() }, title = { Text(stringResource(if (catalog == null) R.string.connect else R.string.edit)) },
         text = {
@@ -374,7 +376,6 @@ internal fun CatalogScreen(catalog: CatalogView, parent: MediaItem?) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(LocalRexSpacing.current.pageHorizontal),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            ScreenTitle(parent?.name ?: catalog.name)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(keyword, { keyword = it }, Modifier.weight(1f), singleLine = true,
                     label = { Text(stringResource(R.string.search)) })
@@ -392,13 +393,20 @@ internal fun CatalogScreen(catalog: CatalogView, parent: MediaItem?) {
             if (state.data?.fromCache == true) InlineNotice(stringResource(R.string.offline), ::load)
         }
         val items = state.data?.items.orEmpty()
-        items(items.chunked(columns)) { row ->
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                row.forEach { item -> PosterTile(item.toCard(), Modifier.weight(1f)) {
-                    if (item.isFolder && !item.itemType.equals("Series", true)) workspace.navigate(MobileRoute.Catalog(catalog, item))
-                    else workspace.open(item.toCard())
-                } }
-                repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+        val (folders, titles) = items.partition { it.isCollectionFolder }
+        for ((entries, columnCount) in listOf(folders to columns.coerceAtMost(3), titles to columns)) {
+            items(entries.chunked(columnCount)) { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    row.forEach { item ->
+                        val card = item.toCard()
+                        PosterTile(card, Modifier.weight(1f)) {
+                            if (item.isFolder && !item.itemType.equals("Series", true)) {
+                                workspace.navigate(MobileRoute.Catalog(catalog, item))
+                            } else workspace.open(card)
+                        }
+                    }
+                    repeat(columnCount - row.size) { Spacer(Modifier.weight(1f)) }
+                }
             }
         }
         if (items.isEmpty() && !state.loading) item { EmptyPanel(stringResource(R.string.no_results)) }

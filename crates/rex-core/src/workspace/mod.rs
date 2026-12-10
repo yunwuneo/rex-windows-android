@@ -92,11 +92,6 @@ pub async fn about_info_core(
             row.service_kind == "self_hosted_sub"
                 && service_config::service_is_active(&row.config, row.secret_ref.is_some())
         });
-    let build_channel = if cfg!(debug_assertions) {
-        "dev"
-    } else {
-        "release"
-    };
     Ok(AboutInfoDto {
         app_name: platform.app_name,
         app_version: platform.app_version,
@@ -109,7 +104,7 @@ pub async fn about_info_core(
         device_id: platform.device_id.or_else(|| Some(device_id.to_string())),
         device_name: platform.device_name,
         data_dir: platform.data_dir,
-        build_channel: Some(build_channel.to_string()),
+        build_channel: Some(crate::default_update_channel().into()),
         tmdb_key_configured,
         self_hosted_sub_active,
     })

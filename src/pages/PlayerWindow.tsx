@@ -20,10 +20,10 @@ import { useDanmuSource } from "@/components/player/useDanmuSource";
 import { usePlayerSession } from "@/components/player/usePlayerSession";
 import { usePlayerPreferences } from "@/components/player/usePlayerPreferences";
 import { dictionaries, fmt } from "@/i18n";
-import { getLocalizedErrorMessage, parseAppError } from "@/lib/errors";
+import { getLocalizedErrorMessage, getLocalizedPlaybackErrorMessage, parseAppError } from "@/lib/errors";
 import { sourcePrefKey } from "@/lib/playbackSourcePreference";
 import { focusMainWindow, isTauriRuntime, openSettingsWindow, playerApplySubtitleStyle, playerCaptureScreenshot, playerCloseWindow, playerRetryCurrent, playerSeek,
-  playerSetRate, playerSetTopmost, playerSetTracks, playerSetVideoTuning, playerSetVolume, playerSwitchEpisode, playerSwitchSource, playerToggleFullscreen, playerTogglePause, requestPlayerDebugLoad, requestPlayerSmbBinding } from "@/lib/tauri";
+  playerSetRate, playerSetTopmost, playerSetTracks, playerSetVideoTuning, playerSetVolume, playerSwitchEpisode, playerSwitchSource, playerToggleFullscreen, playerTogglePause, requestPlayerSmbBinding } from "@/lib/tauri";
 import { useAppStore, useReducedMotion } from "@/stores/appStore";
 import type { SkipMode, SkipNotice, SkipSessionStateDto, SubtitleStylePatch, TrackSelectionPatch, VideoTuningPatch } from "@/types/player";
 import type { PlayerShortcutAction } from "@/types/phase4";
@@ -33,14 +33,14 @@ export function PlayerWindow() {
   const locale = useAppStore((state) => state.locale);
   const settings = useAppStore((state) => state.settingsMap);
   const reducedMotion = useReducedMotion();
-  const t = dictionaries[locale].player;
-  const describe = (error: unknown) => getLocalizedErrorMessage(parseAppError(error), locale);
+  const { player: t, errors } = dictionaries[locale];
+  const describe = (error: unknown) => getLocalizedErrorMessage(parseAppError(error), locale, errors.unknown);
   const [status, setStatus] = useState<ReturnType<typeof parseAppError> | null>(null);
   const [sourceWarning, setSourceWarning] = useState("");
   const { snapshot, snapshotRef, windowState, setWindowState, context, acceptSnapshot } = usePlayerSession(
     (error) => setStatus(parseAppError(error)),
     (event) => {
-      setSourceWarning(describe({ code: event.reason, message: "" }));
+      setSourceWarning(getLocalizedPlaybackErrorMessage(parseAppError(event.reason), locale));
       if (sourcePreferenceKey && event.restoredSourceId && localStorage.getItem(sourcePreferenceKey) === event.failedSourceId) {
         localStorage.setItem(sourcePreferenceKey, event.restoredSourceId);
       }
@@ -153,7 +153,7 @@ export function PlayerWindow() {
   const notify = (text: string) => showEcho({ icon: <InfoIcon />, text }, 1800);
   const commandError = (error: unknown) => {
     const parsed = parseAppError(error);
-    if (!["player.staleGeneration", "player.dialogCancelled"].includes(parsed.code)) notify(getLocalizedErrorMessage(parsed, locale));
+    if (!["player.staleGeneration", "player.dialogCancelled"].includes(parsed.code)) notify(getLocalizedErrorMessage(parsed, locale, errors.unknown));
   };
   const [rateOverride, setRateOverride] = useState<{ gen: number; rate: number } | null>(null);
   const [temporary, setTemporary] = useState<{ gen: number; rate: number } | null>(null);
@@ -366,7 +366,7 @@ export function PlayerWindow() {
     void playerSwitchSource(gen, id, line).then((result) => {
       acceptSnapshot(result.snapshot);
       if (remembering && sourcePreferenceKey && result.mediaSourceId) localStorage.setItem(sourcePreferenceKey, result.mediaSourceId);
-    }, (error) => setSourceWarning(describe(error))).finally(() => { sourceLock.current = false; setPendingSource(null); });
+    }, (error) => setSourceWarning(getLocalizedPlaybackErrorMessage(parseAppError(error), locale))).finally(() => { sourceLock.current = false; setPendingSource(null); });
   };
   const episodeLock = useRef(false);
   const [episodePending, setEpisodePending] = useState(false);
@@ -431,11 +431,21 @@ export function PlayerWindow() {
     holdStart, holdEnd, doubleClickFullscreen: settings["controls.doubleClickFullscreen"]?.value !== false,
   });
   const retryLock = useRef(false);
-  const retry = () => {
+  const [retrying, setRetrying] = useState(false);
+  const retry = async () => {
     if (retryLock.current) return;
     retryLock.current = true;
-    setStatus(null);
-    void playerRetryCurrent(gen || undefined).then((result) => acceptSnapshot(result.snapshot), (error) => setStatus(parseAppError(error))).finally(() => { retryLock.current = false; });
+    setRetrying(true);
+    try {
+      const result = await playerRetryCurrent(gen || undefined);
+      setStatus(null);
+      acceptSnapshot(result.snapshot);
+    } catch (error) {
+      if (snapshotRef.current.generation === gen) setStatus(parseAppError(error));
+    } finally {
+      retryLock.current = false;
+      setRetrying(false);
+    }
   };
   const back = () => void focusMainWindow().catch(commandError);
   const seriesInfo = context?.seriesName && [context.seriesName, [
@@ -444,9 +454,8 @@ export function PlayerWindow() {
   const title = seriesInfo || context?.title || snapshot.title || t.defaultTitle;
   const transport = transportLabel(context, snapshot.sourceUrl, t);
   const summary = [transport, snapshot.mediaSpec?.resolutionLabel, snapshot.mediaSpec?.dynamicRange !== "SDR" ? snapshot.mediaSpec?.dynamicRange : "", snapshot.mediaSpec?.videoCodec].filter(Boolean).join(" · ");
-  const rawError = snapshot.error;
-  const parsedError = status ?? (rawError ? parseAppError(rawError) : null);
-  const missingShare = parsedError?.code === "library.drivemby.shareMissing" || parsedError?.code === "share_missing" || rawError?.includes("share_missing");
+  const parsedError = status ?? (snapshot.error ? parseAppError(snapshot.error) : null);
+  const missingShare = parsedError?.code === "library.drivemby.shareMissing" || parsedError?.code === "share_missing";
   const hasError = snapshot.phase === "error" || Boolean(status);
   const thumbnails = settings["player.timelinePreview"]?.value !== false && settings["data.useServerThumbnails"]?.value !== false ? context?.thumbnails : undefined;
 
@@ -497,14 +506,13 @@ export function PlayerWindow() {
     )}
     {!suppressChrome && hasError && <div className="player-center"><section className="player-error rex-player-glass-panel" data-testid="player-error-card" role="alert">
       <h2><AlertTriangleIcon className="text-[var(--danger)]" size={18} />{t.errorTitle}</h2>
-      <p>{parsedError ? getLocalizedErrorMessage(parsedError, locale) : t.errorTitle}</p>
-      {import.meta.env.DEV && rawError && <small className="break-all">{rawError}</small>}
+      <p>{parsedError ? getLocalizedPlaybackErrorMessage(parsedError, locale) : errors.playbackFailed}</p>
       <div className="player-panel-actions">
         <button className="player-button" onClick={back}>{t.backToMain}</button>
         {missingShare && (context?.mediaSources.length ?? 0) <= 1
           ? <button className="player-button" onClick={() => void requestPlayerSmbBinding(parsedError?.shareMissingPrefill ?? null).catch(commandError)}>{t.errorBindInMain}</button>
           : <button className="player-button rex-player-glass" onClick={(event) => openDrawer("sources", event.currentTarget)}>{t.errorSwitchSource}</button>}
-        <button className="player-button player-primary" onClick={retry}>{t.labels.retry}</button>
+        <button className="player-button player-primary" disabled={retrying} onClick={() => void retry()}>{retrying ? t.preparing : t.labels.retry}</button>
       </div>
     </section></div>}
     {!suppressChrome && !hasError && skip.prompt && <div onPointerEnter={() => setChromeHover(true)} onPointerLeave={() => setChromeHover(false)}>
@@ -527,14 +535,12 @@ export function PlayerWindow() {
       onBlur={(event) => { if (!event.relatedTarget || !event.currentTarget.contains(event.relatedTarget)) setChromeFocus(false); }}>
       <PlayerTopBar t={t} title={title} summary={summary} width={available} state={windowState} hud={hudPinned} subtitles={subtitles}
         danmu={danmu.enabled && danmuSource.view.count > 0} segment={segments.length > 0} drawer={drawer} toolbar={toolbar} setToolbar={setToolbar}
-        diagnostics={import.meta.env.DEV ? [snapshot.phase, `#${gen}`, snapshot.currentVo, snapshot.hwdecCurrent, `${windowState.dpi} dpi`].filter(Boolean).join(" · ") : undefined}
         popover={popover} showPopover={showPopover} openDrawer={openDrawer} toggleSubtitles={toggleSubtitles} toggleDanmu={() => setDanmu("enabled", !danmu.enabled)}
         onBack={back} onHud={() => setHudPin({ gen, enabled: !hudPinned })}
         onTopmost={() => {
           if (isTauriRuntime()) void playerSetTopmost(!windowState.topmost).then(setWindowState, commandError);
           else setWindowState((previous) => ({ ...previous, topmost: !previous.topmost }));
         }} onCapture={capture} captureKey={shortcuts.captureFrame} onSettings={() => void openSettingsWindow("playback").catch(commandError)}
-        onDebugLoad={() => void requestPlayerDebugLoad().catch(commandError)}
         onClose={() => {
           holdEnd();
           setDrawer(null);

@@ -3,16 +3,24 @@
 package com.rex.android.feature.tv
 
 import android.media.AudioFormat
+import android.view.KeyEvent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.*
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -21,6 +29,7 @@ import com.rex.android.core.model.ServiceConfig
 import com.rex.android.core.player.DeviceCapabilityProber
 import com.rex.android.core.player.EngineCapabilities
 import com.rex.android.feature.shared.*
+import com.rex.android.feature.shared.R as SharedR
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -229,8 +238,82 @@ private fun TvServiceSettings(services: List<ServiceConfig>, vm: SettingsViewMod
             data.data?.forEach { (key, value) -> if (value is JsonPrimitive) TvText("$key · ${value.content}") }
             data.error?.let { TvText(it.message) }
             if (data.loading) TvCaption(stringResource(R.string.tv_loading))
+            LocalAppUpdater.current?.let { TvAppUpdates(it) }
         }
     }
+}
+
+@Composable
+private fun TvAppUpdates(updater: AppUpdaterController) {
+    val state by updater.state.collectAsState()
+    val colors = LocalRexColors.current
+    val checkFocus = remember { FocusRequester() }
+    val installFocus = remember { FocusRequester() }
+    TvTitle(stringResource(SharedR.string.update_channel))
+    Row(Modifier.fillMaxWidth().focusGroup(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        appUpdateChannels().forEach { (channel, label) ->
+            TvButton(label, { updater.setChannel(channel) }, Modifier.weight(1f),
+                id = "update-channel-$channel", selected = state.channel == channel, enabled = !state.busy)
+        }
+    }
+    TvButton(stringResource(SharedR.string.update_check), updater::checkForUpdates,
+        Modifier.fillMaxWidth().focusRequester(checkFocus), id = "update-check", enabled = state.tokenConfigured)
+    appUpdateStatus(state)?.let { TvCaption(it, lines = Int.MAX_VALUE) }
+    if (state.phase == AppUpdatePhase.Available && state.critical) {
+        TvText(stringResource(SharedR.string.update_critical))
+    }
+    val installLabel = when (state.phase) {
+        AppUpdatePhase.Available -> SharedR.string.update_download_install
+        AppUpdatePhase.PermissionRequired, AppUpdatePhase.ReadyToInstall -> SharedR.string.update_install
+        AppUpdatePhase.Error -> SharedR.string.update_install.takeIf { state.downloadedSha256 != null }
+        else -> null
+    }
+    if (installLabel != null) {
+        TvButton(stringResource(installLabel), {
+            checkFocus.tryFocus()
+            if (state.phase == AppUpdatePhase.Available) updater.downloadAndInstall() else updater.retryInstall()
+        }, Modifier.fillMaxWidth().focusRequester(installFocus), id = "update-install")
+    }
+    when (state.phase) {
+        AppUpdatePhase.Available -> if (state.changelog.isNotBlank()) TvUpdateChangelog(state.changelog)
+        AppUpdatePhase.Downloading -> {
+            val fraction = state.downloadFraction
+            if (fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = colors.accent)
+            else LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth(), color = colors.accent)
+        }
+        AppUpdatePhase.PermissionRequired -> {
+            TvButton(stringResource(SharedR.string.update_open_settings), {
+                installFocus.tryFocus()
+                updater.openInstallPermissionSettings()
+            }, Modifier.fillMaxWidth(), id = "update-permission")
+        }
+        else -> Unit
+    }
+    if (!state.tokenConfigured || state.phase == AppUpdatePhase.Error) {
+        TvCaption(stringResource(SharedR.string.update_portal_hint, state.portalUrl), lines = Int.MAX_VALUE)
+    }
+}
+
+@Composable
+private fun TvUpdateChangelog(changelog: String) {
+    val scroll = rememberScrollState()
+    val step = with(LocalDensity.current) { 44.dp.toPx() }
+    var focused by remember { mutableStateOf(false) }
+    val overflow = scroll.maxValue in 1 until Int.MAX_VALUE
+    val modifier = if (overflow) {
+        Modifier.onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
+            val key = it.nativeKeyEvent
+            if (key.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+            when (key.keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP -> scroll.canScrollBackward && scroll.dispatchRawDelta(-step) != 0f
+                KeyEvent.KEYCODE_DPAD_DOWN -> scroll.canScrollForward && scroll.dispatchRawDelta(step) != 0f
+                else -> false
+            }
+        }.focusable()
+    } else Modifier
+    val border = if (focused) Modifier.border(2.dp, TvFocusBlue) else Modifier
+    TvText(changelog, modifier.fillMaxWidth().heightIn(max = 136.dp).then(border)
+        .verticalScroll(scroll).padding(8.dp))
 }
 
 @Composable

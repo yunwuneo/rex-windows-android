@@ -10,4 +10,14 @@
     <string name="player_skip_now">Skip now</string>
     <string name="player_skip_cancel">Cancel</string>
     <string name="player_skip_undo">Undo skip</string>
+    <string name="player_error_network">Could not connect to the media server.</string>
+    <string name="player_error_timeout">The media server took too long to respond.</string>
+    <string name="player_error_server">The server could not provide the media stream.</string>
+    <string name="player_error_missing">The media file could not be found.</string>
+    <string name="player_error_permission">Access to this media was denied.</string>
+    <string name="player_error_cleartext">This media source requires an HTTPS connection.</string>
+    <string name="player_error_unsupported">This device does not support the media format.</string>
+    <string name="player_error_malformed">The media stream could not be read.</string>
+    <string name="player_error_decoder">This device could not decode the media.</string>
+    <string name="player_error_generic">This media could not be played.</string>
 </resources>

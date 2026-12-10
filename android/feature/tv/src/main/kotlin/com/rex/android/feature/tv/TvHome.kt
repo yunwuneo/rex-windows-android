@@ -49,12 +49,13 @@ internal fun TvHome(environment: ViewingEnvironment?, catalogs: List<CatalogView
     val preferences by workspace.settings.state.collectAsState()
     val preferred = preferences.data?.settings?.firstOrNull { it.key == "library.defaultCatalogId" }?.value
         ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
-    val catalog = catalogs.firstOrNull { it.id == preferred } ?: catalogs.firstOrNull { it.authState == "ok" }
-        ?: catalogs.firstOrNull()
+    val boardCatalogs = catalogs.boardCatalogs(preferred)
     var choosing by remember { mutableStateOf(false) }
     var detaching by remember { mutableStateOf(false) }
     val documents = rememberTvBoardDocuments(environment?.id, board)
-    LaunchedEffect(board?.id, board?.rev, catalog?.id, locale) { board?.let { vm.selectBoard(it, catalog?.id, locale) } }
+    LaunchedEffect(board?.id, board?.rev, catalogs, boardCatalogs, locale) {
+        board?.let { vm.selectBoard(it, boardCatalogs, locale) }
+    }
     TvPage {
         item {
             TvTitle(board?.name ?: stringResource(R.string.tv_home), page = true)
@@ -77,7 +78,7 @@ internal fun TvHome(environment: ViewingEnvironment?, catalogs: List<CatalogView
         }
         if (board != null) items(board.sections.filter { it.visible }, key = { it.sectionId }) { section ->
             val feed = feeds[section.sectionId] ?: UiState(loading = true)
-            TvBoardSection(section, feed, { vm.retry(section, board, catalog?.id, locale) })
+            TvBoardSection(section, feed, { vm.retry(section, board, boardCatalogs, locale) })
         }
     }
     if (choosing) TvDialog(stringResource(R.string.tv_pick_board), { choosing = false }) {
@@ -307,7 +308,7 @@ private fun TvBanner(section: BoardSection, cards: List<FeedCard>, open: (FeedCa
     val page = LocalRexColors.current.page
     Box(Modifier.fillMaxWidth().height(276.dp).clip(LocalRexShapes.current.panel)
         .onFocusChanged { focused = it.hasFocus }.focusRestorer().focusGroup()) {
-        TvArtwork(slide.backdrop ?: slide.poster, Modifier.matchParentSize())
+        TvArtwork(slide.wideArtwork, Modifier.matchParentSize())
         Box(Modifier.matchParentSize().background(Brush.horizontalGradient(listOf(page, page.copy(alpha = .88f), Color.Transparent))))
         Column(Modifier.align(Alignment.BottomStart).padding(20.dp).widthIn(max = 480.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -372,7 +373,7 @@ private fun TvEditorial(section: BoardSection, cards: List<FeedCard>, open: (Fee
 @Composable
 private fun TvEditorialArt(card: FeedCard, id: String, modifier: Modifier, open: (FeedCard) -> Unit) {
     TvTile(id, modifier, onClick = { open(card) }) {
-        TvArtwork(card.backdrop ?: card.poster, Modifier.matchParentSize())
+        TvArtwork(card.wideArtwork, Modifier.matchParentSize())
         TvText(card.title, Modifier.align(Alignment.BottomStart).fillMaxWidth()
             .background(Color.Black.copy(alpha = .74f)).padding(8.dp), color = Color.White, lines = 1)
     }
@@ -425,7 +426,7 @@ internal fun TvResumeCard(card: FeedCard, id: String, edge: Modifier, refresh: (
         }
     }
     TvMediaCard(card, id, edge, 288.dp, 162.dp, wide = true, progress = true,
-        onLongClick = { menu = true }) { resume(false) }
+        subtitle = card.episodeCardSubtitle(), onLongClick = { menu = true }) { resume(false) }
     if (menu) TvDialog(card.title, { menu = false }) {
         TvButton(stringResource(R.string.tv_resume), { menu = false; resume(false) })
         TvButton(stringResource(R.string.tv_restart), { menu = false; resume(true) })

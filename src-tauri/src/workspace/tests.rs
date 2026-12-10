@@ -533,6 +533,16 @@ async fn settings_allowlist_shortcuts_validation_and_player_pruning() {
         assert!(!canonical.is_empty());
     }
 
+    let update_channel = get_setting_for_window(&db, "settings", "updates.channel")
+        .await
+        .unwrap();
+    assert_eq!(update_channel.value, rex_core::default_update_channel());
+    assert!(!is_player_readable_setting("updates.channel"));
+    assert_eq!(
+        rex_core::storage::setting_keys_for_group("updates").unwrap(),
+        ["updates.channel"]
+    );
+
     // Unknown key rejected.
     let err = validate_setting_value("secret.apiKey", &serde_json::json!("x")).unwrap_err();
     assert_eq!(err.code, "settings.unknownKey");
@@ -1621,6 +1631,8 @@ fn capabilities_zero_expansion_for_player_and_strict_partitioning() {
         "allow-config-backup-import",
         "allow-rexscript-reorder-modules",
         "allow-window-save-settings-pane",
+        "allow-app-check-update",
+        "allow-app-install-update",
     ] {
         assert!(settings_perms.contains(settings_only));
         assert!(!main_perms.contains(settings_only));
@@ -1686,6 +1698,7 @@ fn phase4_and_player_commands_match_their_build_invoke_and_window_partitions() {
         include_str!("watch.rs"),
         include_str!("window.rs"),
         include_str!("../lib.rs"),
+        include_str!("../updater.rs"),
         include_str!("../drivemby/mod.rs"),
         include_str!("../rexscript/mod.rs"),
         include_str!("../sources/raw_files.rs"),
@@ -1767,7 +1780,7 @@ fn phase4_and_player_commands_match_their_build_invoke_and_window_partitions() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 98);
+    assert_eq!(checked, 100);
     let player = caps
         .iter()
         .find(|cap| cap["identifier"] == "player")

@@ -164,6 +164,9 @@
     <string name="watchlist_removed">已移出待看</string>
     <string name="ticket">观影凭证</string>
     <string name="confirm_played">标记全部剧集已看？这会清除续播位置。</string>
+    <string name="detail_watched">已看</string>
+    <string name="detail_subscribe">订阅</string>
+    <string name="detail_reminder">提醒</string>
     <string name="add_reminder">添加剧集提醒</string>
     <string name="airing">开播时</string>
     <string name="on_delivery">入库时</string>

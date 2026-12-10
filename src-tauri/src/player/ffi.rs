@@ -305,6 +305,34 @@ pub fn validate_header_pair(key: &str, value: &str) -> Result<String, MpvError> 
     })
 }
 
+fn loadfile_http_options<'a>(
+    mut user_agent: Option<&'a str>,
+    mut referrer: Option<&'a str>,
+    headers: &'a [(String, String)],
+) -> Result<Vec<(&'static str, String)>, MpvError> {
+    // Clear global headers before applying this entry's headers.
+    let mut options = vec![("http-header-fields", String::new())];
+    for (key, value) in headers {
+        let formatted = validate_header_pair(key, value)?;
+        let key = key.trim();
+        if key.eq_ignore_ascii_case("User-Agent") {
+            user_agent = Some(value);
+        } else if key.eq_ignore_ascii_case("Referer") {
+            referrer = Some(value);
+        } else {
+            // mpv applies repeated append keys in order and preserves commas in each value.
+            options.push(("http-header-fields-append", formatted));
+        }
+    }
+    for (name, value) in [("user-agent", user_agent), ("referrer", referrer)] {
+        if let Some(value) = value {
+            validate_single_line_value(name, value)?;
+            options.push((name, value.to_owned()));
+        }
+    }
+    Ok(options)
+}
+
 /// Resolve candidate absolute paths for `libmpv-2.dll` according to priority order:
 /// 1) `REX_LIBMPV_PATH` (must be absolute if set)
 /// 2) Tauri `resource_dir()/resources/libmpv-2.dll` or `resource_dir()/libmpv-2.dll`
@@ -903,29 +931,13 @@ impl MpvApi {
             }
         }
 
-        let mut options = Vec::new();
-        for (name, value) in [("user-agent", user_agent), ("referrer", referrer)] {
-            if let Some(value) = value {
-                validate_single_line_value(name, value)?;
-                options.push((name, value.to_owned()));
-            }
-        }
-        // Defensively clear any pre-existing global `http-header-fields` before appending per-file headers.
-        options.push(("http-header-fields", String::new()));
-        for (key, value) in headers {
-            // mpv applies each per-file option in order, including repeated append keys.
-            // A single append preserves commas and backslashes in the header value.
-            options.push((
-                "http-header-fields-append",
-                validate_header_pair(key, value)?,
-            ));
-        }
+        let mut options = loadfile_http_options(user_agent, referrer, headers)?;
         if let Some(secs) = start_secs {
             if secs.is_finite() && secs > 0.0 {
                 options.push(("start", format!("{secs:.3}")));
             }
         }
-        options.push(("sub-files", String::new()));
+        options.push(("sub-files-clr", String::new()));
         for sub in sub_files {
             options.push(("sub-files-append", sub.as_str().to_owned()));
         }
@@ -1132,6 +1144,39 @@ mod tests {
     }
 
     #[test]
+    fn loadfile_prefers_http_headers_to_user_agent_and_referrer_options() {
+        let headers = [
+            ("uSeR-aGeNt".into(), "pan.baidu.com".into()),
+            ("rEfErEr".into(), "https://pan.baidu.com/".into()),
+            ("Cookie".into(), "a=1, b=2".into()),
+        ];
+        let options = loadfile_http_options(
+            Some("RexWindows/0.1 (libmpv)"),
+            Some("https://catalog.example/"),
+            &headers,
+        )
+        .unwrap();
+        assert_eq!(
+            options,
+            [
+                ("http-header-fields", String::new()),
+                ("http-header-fields-append", "Cookie: a=1, b=2".into()),
+                ("user-agent", "pan.baidu.com".into()),
+                ("referrer", "https://pan.baidu.com/".into()),
+            ]
+        );
+        assert_eq!(
+            loadfile_http_options(Some("fallback"), None, &[]).unwrap(),
+            [
+                ("http-header-fields", String::new()),
+                ("user-agent", "fallback".into())
+            ],
+        );
+        let injected = [("Referer".into(), "value\r\nInjected: 1".into())];
+        assert!(loadfile_http_options(None, None, &injected).is_err());
+    }
+
+    #[test]
     fn test_validate_header_rejects_crlf_and_nul() {
         let ok = validate_header_pair("Cookie", "a=1, b=2; c=3").unwrap();
         assert_eq!(ok, "Cookie: a=1, b=2; c=3");
@@ -1198,6 +1243,10 @@ mod tests {
         let clean5 = sanitize_log_message(line5);
         assert!(!clean5.contains("supersecret"));
         assert!(clean5.contains("[REDACTED]"));
+        assert_eq!(
+            sanitize_log_message("Setting option 'user-agent' = 'source-specific-value'"),
+            "Setting option 'user-agent' [REDACTED]"
+        );
 
         // B6: Loopback proxy token path segment, Token="...", and "Pw":"..." must be masked.
         let line6 = "Opening http://127.0.0.1:51234/v1/s/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde/movie.mkv";

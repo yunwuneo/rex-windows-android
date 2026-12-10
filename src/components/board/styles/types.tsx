@@ -1,6 +1,6 @@
 import {
   useCallback,
-  useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
@@ -62,11 +62,15 @@ export function BoardHorizontalRail({
   const updateScrollState = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
-    setCanLeft(el.scrollLeft > 4);
-    setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+    // Allow for fractional offsets when WebView zoom or DPI scaling is active.
+    const edgeTolerance = 4;
+    const offset = Math.max(0, el.scrollLeft);
+    const maxOffset = el.scrollWidth - el.clientWidth;
+    setCanLeft(offset > edgeTolerance);
+    setCanRight(maxOffset - offset > edgeTolerance);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     updateScrollState();
     const el = scrollerRef.current;
     if (!el) return;

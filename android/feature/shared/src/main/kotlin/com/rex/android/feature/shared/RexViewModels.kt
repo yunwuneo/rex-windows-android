@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rex.android.core.model.*
 import com.rex.android.core.nativebridge.RexAppError
+import com.rex.android.core.nativebridge.RexCoreEvent
 import com.rex.android.core.nativebridge.RexCoreRepository
 import com.rex.android.core.player.AndroidPlaybackCoordinator
 import com.rex.android.core.player.PlaybackMediaRequest
@@ -143,7 +144,21 @@ class MediaDetailViewModel(private val core: RexCoreRepository) : RexLoadViewMod
 }
 
 data class LibrariesState(val catalogs: List<CatalogView>, val shares: List<SmbShare>, val views: List<MediaItem> = emptyList())
+internal fun RexCoreEvent.isCatalogChange(): Boolean = when (name) {
+    "drivemby://auth-state" -> true
+    "library://sources-changed" -> runCatching {
+        rexUiJson.parseToJsonElement(payloadJson).asObject().string("kind") == "catalog"
+    }.getOrDefault(false)
+    else -> false
+}
+
 class LibrariesViewModel(private val core: RexCoreRepository) : RexLoadViewModel<LibrariesState>() {
+    init {
+        viewModelScope.launch {
+            core.events.collect { if (it.isCatalogChange()) refresh() }
+        }
+    }
+
     fun refresh(catalogId: String? = null) = load {
         LibrariesState(core.catalogList(), core.smbShares(), catalogId?.let { core.views(it) }.orEmpty())
     }

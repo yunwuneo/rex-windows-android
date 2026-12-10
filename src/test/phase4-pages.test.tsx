@@ -5,6 +5,7 @@ import { App } from "@/app/App";
 import { BoardSection } from "@/components/board/BoardSection";
 import { AddSectionDialog } from "@/components/board/AddSectionDialog";
 import { AddToHomeQuickDialog } from "@/components/board/HomeConfigDialogs";
+import { DrivembyConnectDialog } from "@/components/library/DrivembyConnectDialog";
 import { Dialog } from "@/components/ui/Dialog";
 import { Select } from "@/components/ui/Select";
 import { useAppEventBridge } from "@/data/eventBridge";
@@ -199,6 +200,57 @@ describe("Phase 4 main-window fixes", () => {
     await user.click(screen.getByRole("button", { name: "Skip tour" }));
     expect(screen.queryByRole("dialog", { name: /Welcome to Rex/ })).not.toBeInTheDocument();
     expect(set).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders all Drivemby genre views and browses only the selected folder", async () => {
+    stubMainWindow();
+    stubCommand("smb_share_list", () => []);
+    stubCommand("local_folder_list", () => []);
+    stubCommand("drivemby_catalog_list", () => [catalog, {
+      ...catalog, id: "signed-out", name: "Signed-out library", authState: "needs_login",
+    }]);
+    const names = ["剧情", "综艺", "动作", "科幻", "悬疑", "喜剧", "动画", "音乐", "未分类"];
+    stubCommand("drivemby_get_views", () => itemList(...names.map((name, index) => movie(name, {
+      id: `genre-${index}`, itemType: "CollectionFolder", isFolder: true, collectionType: null,
+      images: { primaryUrl: `rex-img://localhost/library/genre-${index}/Primary/0` },
+    }))));
+    const getItems = vi.fn(() => itemList(movie("Genre selection")));
+    stubCommand("drivemby_get_items", getItems);
+    useNavStore.getState().navigateRoot("libraries");
+    renderWithQueries(<MainWindow />);
+    const cards = await Promise.all(names.map((name) => screen.findByRole("button", { name })));
+    cards.forEach((card, index) => {
+      const image = card.querySelector("img");
+      expect(image).toHaveAttribute("src", expect.stringContaining(`/genre-${index}/Primary/0`));
+      expect(image?.closest(".aspect-video")).toBeInTheDocument();
+    });
+    expect(screen.getByText(t.status.authExpired)).toBeVisible();
+    expect(screen.queryByText(/CollectionFolder|needs_login/)).not.toBeInTheDocument();
+    const header = within(screen.getByRole("banner"));
+    expect(header.queryByText(/Debug Player/)).not.toBeInTheDocument();
+    expect(header.queryByRole("button", { name: t.nav.settings })).not.toBeInTheDocument();
+    expect(screen.getByTestId("sidebar-go-open-btn")).toBeInTheDocument();
+
+    await userEvent.click(cards[7]);
+    expect(screen.getByRole("heading", { name: `${catalog.name} · ${names[7]}` })).toBeVisible();
+    expect(await screen.findByText("Genre selection")).toBeVisible();
+    expect(getItems).toHaveBeenCalledWith(expect.objectContaining({
+      catalogId: catalog.id, params: expect.objectContaining({ parentId: "genre-7", recursive: true }),
+    }));
+  });
+
+  it.each(["https://drivemby.com", "https://drivemby.com/emby"])("shows the primary Drivemby preset and probes %s", async (serverUrl) => {
+    const probe = vi.fn(() => ({ resolvedBaseUrl: serverUrl }));
+    enableTauri();
+    stubCommand("drivemby_probe", probe);
+    const savedCatalog = serverUrl.endsWith("/emby")
+      ? { ...catalog, serverUrl, latestServerUrl: serverUrl }
+      : undefined;
+    renderWithQueries(<DrivembyConnectDialog open mode={savedCatalog ? "manage" : "connect"}
+      catalog={savedCatalog} onClose={vi.fn()} />);
+    expect(screen.getByRole("combobox", { name: t.drivemby.field.server })).toHaveTextContent(/drivemby\.com$/);
+    await userEvent.click(screen.getByRole("button", { name: t.drivemby.action.test }));
+    expect(probe).toHaveBeenCalledWith({ input: { serverUrl, allowHttp: false } });
   });
 
   it("persists a local library card order after dragging its handle", async () => {

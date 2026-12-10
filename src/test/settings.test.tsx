@@ -8,7 +8,8 @@ import { useAppStore } from "@/stores/appStore";
 import { DEFAULT_SIDEBAR_ITEMS, useEnvironmentStore } from "@/stores/environmentStore";
 import { board, catalog, environment, installedModule, section } from "./fixtures";
 import type { SettingRecord } from "@/types/phase1";
-import { PLAYER_SHORTCUT_ACTIONS, type SettingsPaneId } from "@/types/phase4";
+import { PLAYER_SHORTCUT_ACTIONS, type AppUpdateProgressEvent, type SettingsPaneId } from "@/types/phase4";
+import ipcFixture from "./phase4-ipc.json";
 import { renderWithQueries, resetStores } from "./render";
 import { emitEvent, enableTauri, invokeMock, listenMock, stubCommand } from "./tauriMock";
 
@@ -41,6 +42,107 @@ function dragTo(source: HTMLElement, target: HTMLElement) {
   expect(dataTransfer.dropEffect).toBe("move");
   fireEvent.drop(target, { dataTransfer });
 }
+
+describe("About pane updates", () => {
+  const about = t.settingsPanes.about;
+  const checkButton = () => screen.getByRole("button", { name: about.checkUpdates });
+
+  beforeEach(() => {
+    stubCommand("app_get_about_info", () => ({ ...ipcFixture.about, buildChannel: "beta" }));
+  });
+
+  it("starts on the saved channel and persists a switch before checking", async () => {
+    stubCommand("settings_set", ({ request }) => ({
+      ...(request as { key: string; value: unknown }),
+      rev: 3,
+      modifiedAt: 1,
+    }));
+    stubCommand("app_check_update", () => ({ status: "up_to_date", noReleaseInChannel: false }));
+    renderSettingsPane("about", [{ key: "updates.channel", value: "stable", rev: 2, modifiedAt: 1 }]);
+    const stable = screen.getByRole("radio", { name: about.stableChannel });
+    await waitFor(() => expect(stable).toBeChecked());
+    await userEvent.click(screen.getByRole("radio", { name: about.betaChannel }));
+    expect(invokeMock).toHaveBeenCalledWith("settings_set", {
+      request: { key: "updates.channel", value: "beta", expectedRev: 2 },
+    });
+    await userEvent.click(checkButton());
+    expect(invokeMock).toHaveBeenCalledWith("app_check_update", { channel: "beta" });
+    expect(await screen.findByText(about.upToDate)).toBeInTheDocument();
+  });
+
+  it("uses the build channel and distinguishes a channel with no releases", async () => {
+    stubCommand("app_get_about_info", () => ({ ...ipcFixture.about, buildChannel: "stable" }));
+    stubCommand("app_check_update", () => ({ status: "up_to_date", noReleaseInChannel: true }));
+    renderSettingsPane("about");
+    await waitFor(() => expect(screen.getByRole("radio", { name: about.stableChannel })).toBeChecked());
+    await userEvent.click(checkButton());
+    expect(invokeMock).toHaveBeenCalledWith("app_check_update", { channel: "stable" });
+    expect(await screen.findByText(about.noReleaseInChannel)).toBeInTheDocument();
+  });
+
+  it("displays a signed update and tracks download, verification, and installer launch", async () => {
+    stubCommand("app_check_update", () => ({
+      status: "update_available", latestVersion: "0.2.0", notes: "Playback fixes", critical: true,
+    }));
+    let finishInstall!: () => void;
+    stubCommand("app_install_update", () => new Promise<void>((resolve) => { finishInstall = resolve; }));
+    renderSettingsPane("about");
+    await userEvent.click(checkButton());
+    expect(await screen.findByText("v0.2.0")).toBeInTheDocument();
+    expect(screen.getByText(about.criticalUpdate)).toBeInTheDocument();
+    expect(screen.getByText("Playback fixes")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: about.downloadAndInstall }));
+    expect(listenMock).toHaveBeenCalledWith("app-updater://progress", expect.any(Function), { target: "settings" });
+    expect(invokeMock).toHaveBeenCalledWith("app_install_update");
+    expect(checkButton()).toBeDisabled();
+    expect(screen.getByRole("radio", { name: about.stableChannel })).toBeDisabled();
+    const emitProgress = (phase: AppUpdateProgressEvent["phase"], downloadedBytes: number) =>
+      act(() => emitEvent("app-updater://progress", { phase, downloadedBytes, totalBytes: 200 }));
+    emitProgress("downloading", 100);
+    expect(screen.getByRole("progressbar", { name: about.updateProgress.downloading }))
+      .toHaveAttribute("value", "100");
+    emitProgress("verifying", 200);
+    expect(screen.getByRole("progressbar", { name: about.updateProgress.verifying })).toBeInTheDocument();
+    emitProgress("installing", 200);
+    expect(screen.getByRole("progressbar", { name: about.updateProgress.installing })).toBeInTheDocument();
+    await act(async () => { finishInstall(); });
+  });
+
+  it("offers the portal for an unsigned server release", async () => {
+    const portalUrl = "https://updates.neo7.cn/";
+    stubCommand("app_check_update", () => ({
+      status: "server_unsupported", latestVersion: "0.2.0", notes: "Manual release",
+      critical: false, portalUrl, message: "Requires a signature",
+    }));
+    renderSettingsPane("about");
+    await userEvent.click(checkButton());
+    expect(await screen.findByText(about.updateServerUnsupported)).toBeInTheDocument();
+    expect(screen.getByText("Manual release")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: portalUrl })).toHaveAttribute("href", portalUrl);
+    expect(screen.queryByRole("button", { name: about.downloadAndInstall })).not.toBeInTheDocument();
+  });
+
+  it("reports unconfigured builds without an install action", async () => {
+    stubCommand("app_check_update", () => ({ status: "unconfigured" }));
+    renderSettingsPane("about");
+    await userEvent.click(checkButton());
+    expect(await screen.findByText(about.updateUnconfigured)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: about.downloadAndInstall })).not.toBeInTheDocument();
+  });
+
+  it("can retry a failed check", async () => {
+    const check = vi.fn()
+      .mockImplementationOnce(() => { throw new Error("The update server returned HTTP 503."); })
+      .mockReturnValue({ status: "up_to_date", noReleaseInChannel: false });
+    stubCommand("app_check_update", check);
+    renderSettingsPane("about");
+    await userEvent.click(checkButton());
+    expect(await screen.findByRole("alert")).toHaveTextContent("The update server returned HTTP 503.");
+    await userEvent.click(screen.getByRole("button", { name: t.common.retry }));
+    expect(await screen.findByText(about.upToDate)).toBeInTheDocument();
+  });
+});
 
 describe("Phase 4 settings changes", () => {
   it.each([

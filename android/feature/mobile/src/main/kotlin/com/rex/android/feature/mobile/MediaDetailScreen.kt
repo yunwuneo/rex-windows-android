@@ -43,6 +43,7 @@ import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import com.rex.android.core.designsystem.*
 import com.rex.android.core.model.*
+import com.rex.android.core.nativebridge.RexAppError
 import com.rex.android.feature.shared.*
 import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
@@ -51,6 +52,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MediaDetailScreen(card: FeedCard, environment: ViewingEnvironment?) {
     val workspace = LocalWorkspace.current
@@ -112,6 +114,35 @@ internal fun MediaDetailScreen(card: FeedCard, environment: ViewingEnvironment?)
     }
     val bindRequired = sourceCheck.error?.code?.contains("share", true) == true
     val series = media?.itemType.equals("Series", true)
+    val canSubscribe = series || (loadedScript ?: scriptItem)?.type.equals("tv", true)
+    var subscriptionRevision by remember(shown.id, environment?.id) { mutableIntStateOf(0) }
+    var reminderRevision by remember(media?.id, media?.catalogId) { mutableIntStateOf(0) }
+    val subscriptionId by key(environment?.id, shown.item?.catalogId, shown.script?.installId, shown.id) {
+        produceState<String?>(null, canSubscribe, subscriptionRevision) {
+            value = if (environment != null && canSubscribe) {
+                try {
+                    workspace.core.subscriptions(environment.id).firstOrNull {
+                        it.externalId == shown.id && it.catalogId == shown.item?.catalogId && it.installId == shown.script?.installId
+                    }?.id
+                } catch (_: RexAppError) {
+                    null
+                }
+            } else null
+        }
+    }
+    val reminderIds by key(media?.catalogId, media?.id) {
+        produceState(emptyList<String>(), series, reminderRevision) {
+            value = if (media != null && series) {
+                try {
+                    workspace.core.reminders().filter {
+                        it.catalogId == media.catalogId && it.itemId == media.id && it.status == "pending"
+                    }.map { it.id }
+                } catch (_: RexAppError) {
+                    emptyList()
+                }
+            } else emptyList()
+        }
+    }
     val target = if (series) episodes.firstOrNull { (it.userData?.playbackPositionTicks?.raw ?: 0L) > 0 }
         ?: episodes.firstOrNull { it.userData?.played != true } ?: episodes.firstOrNull() else media
     val upcoming = media?.premiereDate?.take(10)?.let { runCatching { LocalDate.parse(it).isAfter(LocalDate.now()) }.getOrDefault(false) } == true
@@ -199,20 +230,21 @@ internal fun MediaDetailScreen(card: FeedCard, environment: ViewingEnvironment?)
                     val heroHeight = if (band == WindowBand.COMPACT) (maxWidth * .64f).coerceIn(240.dp, 280.dp)
                     else (maxWidth * .43f).coerceIn(300.dp, 480.dp)
                     Box(Modifier.fillMaxWidth().height(heroHeight).background(ambient.ambient)) {
-                        CoverImage(shown.backdrop ?: shown.poster, Modifier.matchParentSize())
+                        CoverImage(shown.wideArtwork, Modifier.matchParentSize())
                         Box(Modifier.matchParentSize().background(Brush.verticalGradient(
                             listOf(Color.Black.copy(alpha = .12f), ambient.ambient.copy(alpha = .32f),
                                 Color.Black.copy(alpha = ambient.blackOverlayAlpha.coerceAtLeast(.62f)), colors.page))))
                     }
                     Column(Modifier.fillMaxWidth().padding(top = heroHeight * .68f)
                         .padding(horizontal = spacing.pageHorizontal), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        val logo = media?.images?.logoUrl
-                        if (logo != null) CoverImage(logo, Modifier.widthIn(max = 300.dp).fillMaxWidth(.7f)
-                            .height(if (band == WindowBand.COMPACT) 64.dp else 112.dp), androidx.compose.ui.layout.ContentScale.Fit)
-                        else Text(shown.title, style = LocalRexTypography.current.hero, color = Color.White, maxLines = 3,
-                            overflow = TextOverflow.Ellipsis, modifier = Modifier.background(Color.Black.copy(alpha = .76f),
-                                LocalRexShapes.current.control).padding(horizontal = 8.dp, vertical = 4.dp))
-                        val meta = listOfNotNull(shown.year, media?.genres?.take(3)?.joinToString(" / "), shown.subtitle)
+                        DetailTitle(shown.title, media?.images?.logoUrl, 300.dp,
+                            if (band == WindowBand.COMPACT) 64.dp else 112.dp) {
+                            Text(shown.title, style = LocalRexTypography.current.hero, color = Color.White, maxLines = 3,
+                                overflow = TextOverflow.Ellipsis, modifier = Modifier.background(Color.Black.copy(alpha = .76f),
+                                    LocalRexShapes.current.control).padding(horizontal = 8.dp, vertical = 4.dp))
+                        }
+                        val meta = listOfNotNull(shown.year, media?.genres?.take(3)?.joinToString(" / "),
+                            shown.episodeCardSubtitle() ?: shown.localizedSubtitle())
                             .filter { it.isNotBlank() }.joinToString(" · ")
                         if (meta.isNotBlank()) Secondary(meta)
                         shown.rating?.takeIf { it > 0 }?.let {
@@ -258,19 +290,34 @@ internal fun MediaDetailScreen(card: FeedCard, environment: ViewingEnvironment?)
                                 }
                             }
                         }
-                        if (media != null || scriptItem != null && environment != null) Row(verticalAlignment = Alignment.CenterVertically) {
-                            GlyphButton(if (watchlisted) "▣" else "▱",
-                                stringResource(if (watchlisted) R.string.unwatchlist else R.string.watchlist),
-                                !writingWatch) { toggleWatch(!watchlisted, true) }
-                            GlyphButton(if (favorited) "♥" else "♡",
-                                stringResource(if (favorited) R.string.unfavorite else R.string.favorite)) { mark(UserMediaFlag.FAVORITE, !favorited) }
-                            GlyphButton(if (watched) "✔" else "✓",
-                                stringResource(if (watched) R.string.mark_unplayed else R.string.mark_played)) {
-                                if (series && !watched) confirmWatched = true else mark(UserMediaFlag.PLAYED, !watched)
-                            }
-                            if ((series || loadedScript?.type.equals("tv", true)) && environment != null) {
-                                GlyphButton("♧", stringResource(R.string.subscriptions)) { workspace.detail.subscribe(environment.id, shown) }
-                                if (media != null) GlyphButton("◷", stringResource(R.string.add_reminder)) { reminders = true }
+                        if (media != null || scriptItem != null && environment != null) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                DetailActionChip(R.string.watchlist, watchlisted, enabled = !writingWatch) {
+                                    toggleWatch(!watchlisted, true)
+                                }
+                                DetailActionChip(R.string.favorite, favorited) { mark(UserMediaFlag.FAVORITE, !favorited) }
+                                DetailActionChip(R.string.detail_watched, watched) {
+                                    if (series && !watched) confirmWatched = true else mark(UserMediaFlag.PLAYED, !watched)
+                                }
+                                if (canSubscribe && environment != null) {
+                                    val activeSubscription = subscriptionId
+                                    DetailActionChip(R.string.detail_subscribe, activeSubscription != null) {
+                                        if (activeSubscription == null) {
+                                            workspace.detail.subscribe(environment.id, shown) { subscriptionRevision++ }
+                                        } else {
+                                            workspace.detail.unsubscribe(activeSubscription) { subscriptionRevision++ }
+                                        }
+                                    }
+                                    if (media != null) {
+                                        DetailActionChip(R.string.detail_reminder, reminderIds.isNotEmpty()) {
+                                            if (reminderIds.isEmpty()) reminders = true
+                                            else workspace.detail.dismissReminders(reminderIds) { reminderRevision++ }
+                                        }
+                                    }
+                                }
                             }
                         }
                         if (media != null) LoadFeedback(detail) { workspace.detail.detail(media.catalogId, media.id, loaded?.season) }
@@ -311,7 +358,13 @@ internal fun MediaDetailScreen(card: FeedCard, environment: ViewingEnvironment?)
                                 label = { Text(season.name) })
                         }
                     }
-                    episodes.forEach { episode -> EpisodeRow(episode.toCard()) { play.catalog(episode, null, false, episodes) } }
+                    val seasonNumber = seasons.firstOrNull { it.id == loaded?.season }?.indexNumber
+                    episodes.forEach { episode ->
+                        val episodeCard = episode.toCard()
+                        EpisodeRow(episodeCard, episodeCard.seasonEpisodeSubtitle(seasonNumber)) {
+                            play.catalog(episode, null, false, episodes)
+                        }
+                    }
                 }
             }
             if (scriptEpisodes.isNotEmpty()) item {
@@ -319,10 +372,13 @@ internal fun MediaDetailScreen(card: FeedCard, environment: ViewingEnvironment?)
                     SectionTitle(stringResource(R.string.episodes))
                     scriptEpisodes.groupBy { it.value.string("season") }.forEach { (season, items) ->
                         if (season != null) Secondary(stringResource(R.string.season) + " " + season, Modifier.padding(vertical = 4.dp))
-                        items.forEach { episode -> EpisodeRow(episode.toCard()) {
-                            if (episode.children("episodeItems").isNotEmpty() || episode.type == "season") workspace.open(episode.toCard())
-                            else scriptPlay(episode)
-                        } }
+                        items.forEach { episode ->
+                            val episodeCard = episode.toCard()
+                            EpisodeRow(episodeCard, episodeCard.seasonEpisodeSubtitle(season?.toIntOrNull())) {
+                                if (episode.children("episodeItems").isNotEmpty() || episode.type == "season") workspace.open(episodeCard)
+                                else scriptPlay(episode)
+                            }
+                        }
                     }
                 }
             }
@@ -383,8 +439,14 @@ internal fun MediaDetailScreen(card: FeedCard, environment: ViewingEnvironment?)
     if (reminders && media != null) AlertDialog(onDismissRequest = { reminders = false },
         title = { Text(stringResource(R.string.add_reminder)) },
         text = { Column {
-            TextButton(onClick = { workspace.detail.remind(media, "air_date"); reminders = false }) { Text(stringResource(R.string.airing)) }
-            TextButton(onClick = { workspace.detail.remind(media, "library_arrival"); reminders = false }) { Text(stringResource(R.string.on_delivery)) }
+            TextButton(onClick = {
+                workspace.detail.remind(media, "air_date") { reminderRevision++ }
+                reminders = false
+            }) { Text(stringResource(R.string.airing)) }
+            TextButton(onClick = {
+                workspace.detail.remind(media, "library_arrival") { reminderRevision++ }
+                reminders = false
+            }) { Text(stringResource(R.string.on_delivery)) }
         } }, confirmButton = { TextButton(onClick = { reminders = false }) { Text(stringResource(R.string.cancel)) } })
     val choices = scriptSources
     if (choices != null) AlertDialog(onDismissRequest = { resolving?.cancel(); scriptSources = null },
@@ -404,16 +466,32 @@ internal fun MediaDetailScreen(card: FeedCard, environment: ViewingEnvironment?)
         } }, confirmButton = { TextButton(onClick = { resolving?.cancel(); scriptSources = null }) { Text(stringResource(R.string.cancel)) } })
 }
 
+@Composable
+private fun DetailActionChip(label: Int, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+    val colors = LocalRexColors.current
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text(stringResource(label)) },
+        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+        enabled = enabled,
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = colors.accentSoft,
+            selectedLabelColor = colors.accent,
+        ),
+    )
+}
+
 private fun MediaSource.displayName() = name ?: originFileName ?: id
 
 @Composable
-internal fun EpisodeRow(card: FeedCard, play: () -> Unit) {
+internal fun EpisodeRow(card: FeedCard, subtitle: String = card.meta(), play: () -> Unit) {
     Row(Modifier.fillMaxWidth().clip(LocalRexShapes.current.card).clickable(onClick = play).padding(vertical = 5.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        CoverImage(card.backdrop ?: card.poster, Modifier.size(128.dp, 72.dp).clip(LocalRexShapes.current.control))
+        CoverImage(card.wideArtwork, Modifier.size(128.dp, 72.dp).clip(LocalRexShapes.current.control))
         Column(Modifier.weight(1f)) {
             Text(card.title, style = LocalRexTypography.current.bodyStrong, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Secondary(card.meta(), maxLines = 1)
+            if (subtitle.isNotBlank()) Secondary(subtitle, maxLines = 1)
         }
         Icon(RexIcons.Play, null)
     }

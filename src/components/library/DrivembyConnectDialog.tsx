@@ -32,7 +32,8 @@ import { useAppStore } from "@/stores/appStore";
 import { useToastStore } from "@/stores/toastStore";
 import type { CatalogView, ProbeResult } from "@/types/phase1";
 
-const DEFAULT_PRIMARY_URL = "https://drivemby.com/emby";
+const DEFAULT_PRIMARY_URL = "https://drivemby.com";
+const LEGACY_PRIMARY_URL = `${DEFAULT_PRIMARY_URL}/emby`;
 
 type StepStatus = "idle" | "running" | "ok" | "fail";
 
@@ -60,8 +61,11 @@ export function DrivembyConnectDialog({
   const t = dictionaries[locale];
   const pushToast = useToastStore((s) => s.push);
   const qc = useQueryClient();
+  const savedUrl = (catalog?.latestServerUrl || catalog?.serverUrl)?.trim().replace(/\/+$/, "");
+  const primaryUrl = savedUrl === LEGACY_PRIMARY_URL ? savedUrl : DEFAULT_PRIMARY_URL;
+  const backupUrls = catalog?.backupUrls;
 
-  const [serverMode, setServerMode] = useState<"primary" | "custom">("primary");
+  const [serverMode, setServerMode] = useState<"preset" | "custom">("preset");
   const [serverUrl, setServerUrl] = useState(DEFAULT_PRIMARY_URL);
   const [allowHttp, setAllowHttp] = useState(false);
   const [name, setName] = useState("Drivemby");
@@ -101,15 +105,15 @@ export function DrivembyConnectDialog({
     setPassword("");
 
     if (mode === "manage" && catalog) {
-      const url = catalog.latestServerUrl || catalog.serverUrl || DEFAULT_PRIMARY_URL;
+      const url = savedUrl || DEFAULT_PRIMARY_URL;
       setServerUrl(url);
-      setServerMode(url === DEFAULT_PRIMARY_URL ? "primary" : "custom");
+      setServerMode(url === primaryUrl || backupUrls?.includes(url) ? "preset" : "custom");
       setAllowHttp(catalog.allowHttp);
       setName(catalog.name || "Drivemby");
       setEmail(catalog.userName || "");
     } else {
       setServerUrl(DEFAULT_PRIMARY_URL);
-      setServerMode("primary");
+      setServerMode("preset");
       setAllowHttp(false);
       setName("Drivemby");
       setEmail("");
@@ -122,7 +126,7 @@ export function DrivembyConnectDialog({
         emailRef.current?.focus();
       }
     }, 50);
-  }, [open, mode, catalog, focusPassword]);
+  }, [open, mode, catalog, focusPassword, savedUrl, primaryUrl, backupUrls]);
 
   useEffect(() => {
     if (retryCountdown <= 0) return;
@@ -137,7 +141,7 @@ export function DrivembyConnectDialog({
   const isSameEndpointAndAccount =
     mode === "manage" &&
     Boolean(catalog) &&
-    trimmedUrl === (catalog?.latestServerUrl || catalog?.serverUrl) &&
+    trimmedUrl === savedUrl &&
     email.trim() === catalog?.userName &&
     allowHttp === catalog?.allowHttp;
   const canSkipPassword =
@@ -433,12 +437,12 @@ export function DrivembyConnectDialog({
             {t.drivemby.field.server}
           </label>
           <Select
-            value={serverMode === "primary" ? serverUrl : "__custom__"}
+            value={serverMode === "preset" ? serverUrl : "__custom__"}
             onChange={(val) => {
               if (val === "__custom__") {
                 setServerMode("custom");
               } else {
-                setServerMode("primary");
+                setServerMode("preset");
                 setServerUrl(val);
                 setUrlError(null);
               }
@@ -446,8 +450,8 @@ export function DrivembyConnectDialog({
             ariaLabel={t.drivemby.field.server}
             className="w-full"
             options={[
-              { value: DEFAULT_PRIMARY_URL, label: t.drivemby.field.serverPrimary + " \u00b7 drivemby.com/emby" },
-              ...(catalog?.backupUrls ?? []).map((url) => ({
+              { value: primaryUrl, label: `${t.drivemby.field.serverPrimary} · drivemby.com` },
+              ...(backupUrls ?? []).filter((url) => url !== primaryUrl).map((url) => ({
                 value: url,
                 label: t.drivemby.field.serverBackupGroup + " \u00b7 " + url,
               })),

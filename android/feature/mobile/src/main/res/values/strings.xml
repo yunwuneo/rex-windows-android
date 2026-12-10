@@ -164,6 +164,9 @@
     <string name="watchlist_removed">Removed from watchlist</string>
     <string name="ticket">Viewing ticket</string>
     <string name="confirm_played">Mark all episodes watched? This clears their resume positions.</string>
+    <string name="detail_watched">Watched</string>
+    <string name="detail_subscribe">Subscribe</string>
+    <string name="detail_reminder">Remind</string>
     <string name="add_reminder">Add episode reminder</string>
     <string name="airing">On air date</string>
     <string name="on_delivery">When available</string>

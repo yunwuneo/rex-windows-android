@@ -30,14 +30,14 @@ export function ToolbarButton({ children, label, active, onClick, testId, classN
 }) {
   return <button className={`player-icon ${className}`} data-testid={testId} aria-label={label} title={label} aria-pressed={active} onClick={onClick}>{children}</button>;
 }
-export function PlayerTopBar({ t, title, summary, diagnostics, width, state, hud, subtitles, danmu, segment, drawer, toolbar, setToolbar, popover, showPopover, openDrawer, toggleSubtitles, toggleDanmu, onBack, onHud, onTopmost, onCapture, onSettings, onClose, onDebugLoad, captureKey }: {
-  t: Dictionary["player"]; title: string; summary: string; diagnostics?: string; width: number;
+export function PlayerTopBar({ t, title, summary, width, state, hud, subtitles, danmu, segment, drawer, toolbar, setToolbar, popover, showPopover, openDrawer, toggleSubtitles, toggleDanmu, onBack, onHud, onTopmost, onCapture, onSettings, onClose, captureKey }: {
+  t: Dictionary["player"]; title: string; summary: string; width: number;
   state: WindowStatePayload; hud: boolean; subtitles: number; danmu: boolean; segment: boolean;
   drawer: PlayerDrawerTab | null; toolbar: PlayerToolbarConfig; setToolbar: (toolbar: PlayerToolbarConfig) => void;
   popover: PlayerPopover | null; showPopover: (popover: PlayerPopover | null, trigger?: HTMLElement) => void;
   openDrawer: (tab: PlayerDrawerTab, trigger?: HTMLElement) => void; toggleSubtitles: () => void; toggleDanmu: () => void;
   onBack: () => void; onHud: () => void; onTopmost: () => void; onCapture: () => void; onSettings: () => void; onClose: () => void;
-  onDebugLoad: () => void; captureKey: string | null;
+  captureKey: string | null;
 }) {
   const more = useRef<HTMLButtonElement>(null);
   const dragging = useRef<ToolbarItem | null>(null);
@@ -72,7 +72,6 @@ export function PlayerTopBar({ t, title, summary, diagnostics, width, state, hud
       <ArrowLeftIcon size={14} />{width >= 680 && <span>{t.backToMain}</span>}
     </button>
     <div className="player-heading"><h1 title={title}>{title}</h1>{summary && <p title={summary}>{summary}</p>}</div>
-    {width >= 1120 && diagnostics && <span className="player-badge">{diagnostics}</span>}
     <div className="player-toolbar" onContextMenu={(event) => { event.preventDefault(); showPopover("toolbar", more.current ?? undefined); }}>
       {!narrow && visible.map((id) => statusButton(id, width >= 900))}
       {!narrow && visible.length > 0 && <i className="player-divider" />}
@@ -93,7 +92,6 @@ export function PlayerTopBar({ t, title, summary, diagnostics, width, state, hud
       <button onClick={() => showPopover("toolbar", more.current ?? undefined)}><ToolbarCustomizeIcon />{t.toolbar.customize}</button>
       <button onClick={() => { showPopover(null); onCapture(); }}><CameraCaptureIcon />{t.toolbar.captureFrame}{captureKey && <kbd>{captureKey}</kbd>}</button>
       <button onClick={() => { showPopover(null); onSettings(); }}><InfoIcon />{t.toolbar.openSettings}</button>
-      {import.meta.env.DEV && <button onClick={() => { showPopover(null); onDebugLoad(); }}><ArrowLeftIcon />{t.debugLoad}</button>}
     </div>}
     {popover === "toolbar" && <div data-player-popover className="player-toolbar-popover toolbar-customize rex-player-glass-panel" data-testid="toolbar-customize-popover" role="dialog" aria-label={t.toolbar.customizeTitle}>
       <h2>{t.toolbar.customizeTitle}</h2><small>{t.toolbar.customizeDesc}</small>

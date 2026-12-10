@@ -323,7 +323,7 @@ fun TvPlayerScreen(player: PlayerViewModel, mediaId: String, active: Boolean, lo
                 Column(Modifier.align(Alignment.Center).widthIn(max = 440.dp).fillMaxWidth().rexOverlaySurface(3).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     TvTitle(stringResource(R.string.tv_failed))
-                    TvText(error?.message ?: snapshot.error.orEmpty(), lines = 4)
+                    TvText(error?.message ?: snapshot.localizedPlaybackError().orEmpty(), lines = 4)
                     if (shareMissing) TvButton(stringResource(R.string.tv_bind_smb), bindSmb, id = "player-error-main")
                     else if (alternate == PlayerEngineKind.LIBMPV && canMpv && snapshot.phase == PlaybackPhase.FAILED) {
                         TvButton(stringResource(R.string.tv_switch_engine, alternate.tvLabel), { player.switchEngine(alternate) },

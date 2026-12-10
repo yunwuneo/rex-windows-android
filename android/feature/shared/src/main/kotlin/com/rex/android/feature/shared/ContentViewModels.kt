@@ -1,5 +1,6 @@
 package com.rex.android.feature.shared
 
+import androidx.lifecycle.viewModelScope
 import com.rex.android.core.model.*
 import com.rex.android.core.nativebridge.RexCoreRepository
 import com.rex.android.core.network.AndroidSmbDirectoryBrowser
@@ -7,6 +8,7 @@ import com.rex.android.core.network.SmbDirectoryEntry
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
 data class ModuleCatalogState(val modules: List<RexModule>, val tmdbReady: Boolean, val params: List<JsonObject> = emptyList())
@@ -91,7 +93,7 @@ class CatalogDetailViewModel(private val core: RexCoreRepository) : RexLoadViewM
         UserMediaFlag.FAVORITE -> core.favorite(item, value)
         UserMediaFlag.PLAYED -> core.played(item, value)
     }
-    fun subscribe(environment: String, card: FeedCard) = write({
+    fun subscribe(environment: String, card: FeedCard, onSaved: () -> Unit = {}) = write({
         core.saveSubscription(buildJsonObject {
             put("environmentId", environment)
             put("sourceKind", if (card.item != null) "drivemby" else "rexscript")
@@ -101,12 +103,22 @@ class CatalogDetailViewModel(private val core: RexCoreRepository) : RexLoadViewM
             card.poster?.let { put("posterUrl", it) }
             put("notifyEnabled", true)
         })
-    }, {})
-    fun remind(item: MediaItem, kind: String) = write({
+    }, onSaved)
+    fun unsubscribe(id: String, onRemoved: () -> Unit) = write({ core.deleteSubscription(id) }, onRemoved)
+
+    fun remind(item: MediaItem, kind: String, onSaved: () -> Unit = {}) = write({
         core.saveReminder(buildJsonObject {
             put("catalogId", item.catalogId); put("itemId", item.id); put("seriesTitle", item.seriesName ?: item.name)
             put("triggerKind", kind); put("remindOffsetMin", 15)
         })
+    }, onSaved)
+
+    fun dismissReminders(ids: List<String>, refresh: () -> Unit) = write({
+        try {
+            ids.forEach { core.dismissReminder(it) }
+        } finally {
+            refresh()
+        }
     }, {})
 }
 
@@ -164,12 +176,29 @@ data class WatchFeed(
 data class RexAppErrorWithSource(val source: String, val message: String)
 
 class WatchFeedViewModel(private val core: RexCoreRepository) : RexLoadViewModel<WatchFeed>() {
-    fun refresh(environment: String, page: WatchingPage) = load {
+    private var selection: Pair<String, WatchingPage>? = null
+
+    init {
+        viewModelScope.launch {
+            core.events.collect { event ->
+                if (event.isCatalogChange()) selection?.let { (environment, page) ->
+                    if (page != WatchingPage.SUBSCRIPTIONS && page != WatchingPage.DOWNLOADS) refresh(environment, page)
+                }
+            }
+        }
+    }
+
+    fun refresh(environment: String, page: WatchingPage) {
+        selection = environment to page
+        loadFeed(environment, page)
+    }
+
+    private fun loadFeed(environment: String, page: WatchingPage) = load {
         val feed = when (page) {
             WatchingPage.SUBSCRIPTIONS -> WatchFeed(subscriptions = core.subscriptions(environment))
             WatchingPage.DOWNLOADS -> WatchFeed(downloads = core.downloads(environment))
             else -> coroutineScope {
-                val catalogs = core.catalogList()
+                val catalogs = core.catalogList().filter { it.isConnected }
                 val results = catalogs.map { catalog -> async {
                     catalog.name to attempt {
                         when (page) {

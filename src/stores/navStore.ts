@@ -76,6 +76,7 @@ export type RouteEntry =
       name: "libraryBrowse";
       catalogId: string;
       viewId?: string;
+      viewName?: string;
       kind: BrowseKind;
       boxSetId?: string;
       boxSetName?: string;
@@ -248,6 +249,7 @@ export function parsePersistedRoute(raw: string | unknown): RouteEntry {
           catalogId: obj.catalogId,
           kind: obj.kind,
           viewId: typeof obj.viewId === "string" ? obj.viewId : undefined,
+          viewName: typeof obj.viewName === "string" ? obj.viewName : undefined,
           boxSetId: typeof obj.boxSetId === "string" ? obj.boxSetId : undefined,
           boxSetName:
             typeof obj.boxSetName === "string" ? obj.boxSetName : undefined,

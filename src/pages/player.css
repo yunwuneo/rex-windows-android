@@ -170,7 +170,7 @@
 .player-error h2, .player-error p { margin-bottom: 9px; }
 .player-error h2 { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; }
 .player-error p { color: var(--text-muted); }
-.player-error .player-panel-actions { justify-content: flex-end; padding-top: 8px; }
+.player-error .player-panel-actions { flex-wrap: wrap; justify-content: flex-end; padding-top: 8px; }
 .player-skip, .player-next {
   position: absolute; z-index: 30; right: calc(var(--player-dock) + 20px); bottom: 24px;
   border-radius: 12px; transition: bottom 150ms ease; font-variant-numeric: tabular-nums;

@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { version as appVersion } from "../../package.json";
 import { parseAppError } from "@/lib/errors";
 import { sourcePrefKey } from "@/lib/playbackSourcePreference";
 import type {
@@ -72,6 +73,9 @@ import type {
 
 import type {
   AboutInfoDto,
+  AppUpdateChannel,
+  AppUpdateCheckResult,
+  AppUpdateProgressEvent,
   BoardChangedEvent,
   BoardCreateInput,
   BoardUpdateInput,
@@ -170,17 +174,6 @@ export async function focusMainWindow(): Promise<void> {
     return;
   }
   await invoke("focus_main_window");
-}
-
-export async function requestPlayerDebugLoad(): Promise<void> {
-  if (!import.meta.env.DEV) return;
-  await focusMainWindow();
-  if (isTauriRuntime()) await emitTo("main", "dev://quick-play-requested");
-}
-
-export function listenPlayerDebugLoad(handler: () => void): Promise<UnlistenFn> {
-  if (!import.meta.env.DEV || !isTauriRuntime()) return Promise.resolve(() => {});
-  return listen("dev://quick-play-requested", handler);
 }
 
 export async function requestPlayerSmbBinding(prefill: SmbBindPrefill | null): Promise<void> {
@@ -951,7 +944,7 @@ export async function appGetAboutInfo(): Promise<AboutInfoDto> {
   if (!isTauriRuntime()) {
     return {
       appName: "Rex for Windows",
-      appVersion: "0.4.0-dev",
+      appVersion,
       tauriVersion: "2.x (browser)",
       webview2Version: null,
       libmpvApiVersion: null,
@@ -961,10 +954,31 @@ export async function appGetAboutInfo(): Promise<AboutInfoDto> {
       deviceId: "browser-preview",
       deviceName: "Browser Preview",
       dataDir: "%LOCALAPPDATA%\\Rex",
-      buildChannel: "dev",
+      buildChannel: "beta",
     };
   }
   return invoke<AboutInfoDto>("app_get_about_info");
+}
+
+export async function appCheckUpdate(channel?: AppUpdateChannel): Promise<AppUpdateCheckResult> {
+  if (!isTauriRuntime()) return { status: "unconfigured" };
+  return invoke<AppUpdateCheckResult>("app_check_update", { channel: channel ?? null });
+}
+
+export async function appInstallUpdate(): Promise<void> {
+  if (!isTauriRuntime()) throw new Error("Update installation requires the Windows app.");
+  await invoke("app_install_update");
+}
+
+export async function listenAppUpdateProgress(
+  handler: (event: AppUpdateProgressEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<AppUpdateProgressEvent>(
+    "app-updater://progress",
+    (event) => handler(event.payload),
+    { target: "settings" },
+  );
 }
 
 export async function settingsSetBatch(

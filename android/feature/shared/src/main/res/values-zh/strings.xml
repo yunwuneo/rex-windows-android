@@ -1,4 +1,43 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="catalog_tls_help">HTTPS 使用内置的公共根证书，不信任系统中手动安装的私有或自签 CA。局域网服务器可开启允许 HTTP，或安装公共受信任证书。</string>
+    <string name="catalog_status_connected">已连接</string>
+    <string name="catalog_status_needs_login">需要重新登录</string>
+    <string name="catalog_status_password_invalid">密码无效</string>
+    <string name="media_type_movie">电影</string>
+    <string name="media_type_series">剧集</string>
+    <string name="media_type_episode">分集</string>
+    <string name="episode_number">第 %1$d 集</string>
+    <string name="episode_runtime_minutes">%1$d 分钟</string>
+    <string name="media_type_person">人物</string>
+    <string name="update_channel">更新渠道</string>
+    <string name="update_beta">测试版</string>
+    <string name="update_stable">稳定版</string>
+    <string name="update_check">检查更新</string>
+    <string name="update_checking">正在检查更新…</string>
+    <string name="update_unconfigured">此构建未启用应用内更新。</string>
+    <string name="update_up_to_date">Rex 已是最新版本。</string>
+    <string name="update_no_release">此渠道暂无发布版本。</string>
+    <string name="update_available">有可用更新。</string>
+    <string name="update_available_version">Rex %1$s 已发布。</string>
+    <string name="update_critical">重要更新</string>
+    <string name="update_download_install">下载并安装</string>
+    <string name="update_downloading">正在下载… %1$.1f MiB</string>
+    <string name="update_download_progress">正在下载… %1$.1f / %2$.1f MiB（%3$d%%）</string>
+    <string name="update_verifying">正在验证 APK…</string>
+    <string name="update_permission_required">请在 Android 设置中允许 Rex 安装应用，然后返回安装更新。</string>
+    <string name="update_open_settings">前往授权</string>
+    <string name="update_install">立即安装</string>
+    <string name="update_ready">更新已就绪，可以安装。</string>
+    <string name="update_installing">请按照 Android 安装程序的提示继续。</string>
+    <string name="update_portal_hint">可前往 %1$s 下载</string>
+    <string name="update_error_unauthorized">更新服务拒绝了此构建的更新令牌。</string>
+    <string name="update_error_apk_download_forbidden">更新存储服务需要绑定自定义 CNAME 域名才能提供 APK 下载。</string>
+    <string name="update_error_network">Rex 无法连接更新服务或访问已下载的 APK。</string>
+    <string name="update_error_invalid_response">Rex 无法读取更新响应或验证 APK。</string>
+    <string name="update_error_hash_mismatch">已下载的 APK 的 SHA-256 校验失败。</string>
+    <string name="update_error_signature_mismatch">APK 的签名证书与已安装应用的签名证书不一致。</string>
+    <string name="update_error_package">该 APK 属于其他应用，或版本未高于已安装版本。</string>
+    <string name="update_error_permission_unavailable">此设备没有提供应用安装授权页面。</string>
+    <string name="update_error_installer_unavailable">此设备无法打开应用安装程序。</string>
 </resources>

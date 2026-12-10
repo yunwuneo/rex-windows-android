@@ -1,4 +1,8 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=TEAM_UPDATE_TOKEN");
+    println!("cargo:rerun-if-env-changed=REX_UPDATE_CHANNEL");
+    println!("cargo:rerun-if-env-changed=REX_UPDATE_OWNER");
+
     let app_manifest = tauri_build::AppManifest::new().commands(&[
         "open_settings_window",
         "focus_main_window",
@@ -97,6 +101,8 @@ fn main() {
         "window_get_state",
         "window_save_settings_pane",
         "app_get_about_info",
+        "app_check_update",
+        "app_install_update",
         "settings_set_batch",
         "settings_reset_group",
         // Phase 4 Sensitive service configs

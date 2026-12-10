@@ -2,6 +2,7 @@ package com.rex.android.core.network
 
 import java.io.IOException
 import java.net.InetAddress
+import java.net.SocketException
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -95,6 +96,95 @@ class SafeRedirectInterceptorTest {
         assertEquals(2, seen.size)
     }
 
+    @Test fun acceptsDnsFakeAddressesForNamedMediaOrigins() {
+        val target = "https://cdn.example.test/video"
+        val fakeAddresses = listOf("198.18.0.29", "2001:2::1b").map(InetAddress::getByName)
+        fakeAddresses.forEach { address ->
+            val seen = mutableListOf<Request>()
+            val dns = resolver { listOf(address) }
+            client(seen, listOf(target), dns = dns)
+                .newCall(Request.Builder().url(initial).build()).execute().close()
+            assertEquals(listOf(initial, target.toHttpUrl()), seen.map { it.url })
+        }
+    }
+
+    @Test fun rejectsLiteralFakeAddressesEvenForAuthorizedPrivateSources() {
+        listOf("198.18.0.29", "[2001:2::1b]").forEach { host ->
+            val url = "https://$host/video".toHttpUrl()
+            val dns = resolver { listOf(InetAddress.getByName(it)) }
+            val seen = mutableListOf<Request>()
+            assertThrows(IOException::class.java) {
+                client(seen, emptyList(), url, allowPrivateSource = true, dns = dns)
+                    .newCall(Request.Builder().url(url).build()).execute()
+            }
+            assertTrue(seen.isEmpty())
+        }
+    }
+
+    @Test fun rejectsLocalHostnameSuffixesBeforeDns() {
+        listOf("localhost", "Media.Localhost", "Media.LOCAL.", "Media.INTERNAL.").forEach { host ->
+            val url = "https://$host/video".toHttpUrl()
+            val seen = mutableListOf<Request>()
+            val dns = resolver { error("Local hostnames must be blocked before DNS") }
+            assertThrows(IOException::class.java) {
+                client(seen, emptyList(), url, dns = dns)
+                    .newCall(Request.Builder().url(url).build()).execute()
+            }
+            assertTrue(seen.isEmpty())
+        }
+    }
+
+    @Test fun rejectsAlternateNumericFakeAddressesEvenForAuthorizedPrivateSources() {
+        val fake = InetAddress.getByName("198.18.0.29")
+        val dns = resolver { listOf(fake) }
+        listOf("0xc6.0x12.0.29", "0xc612001d", "0306.022.0.035", "198.18.29", "3323068445").forEach { host ->
+            val url = "https://$host/video".toHttpUrl()
+            val seen = mutableListOf<Request>()
+            assertThrows(IOException::class.java) {
+                client(seen, emptyList(), url, allowPrivateSource = true, dns = dns)
+                    .newCall(Request.Builder().url(url).build()).execute()
+            }
+            assertTrue(seen.isEmpty())
+        }
+    }
+
+    @Test fun rejectsDnsAnswersAssignedToLocalInterfaces() {
+        val assigned = listOf("198.18.0.1", "2001:2::1", "8.8.8.8").map(InetAddress::getByName).toSet()
+        assigned.forEach { address ->
+            val seen = mutableListOf<Request>()
+            val dns = resolver { listOf(InetAddress.getByName("1.1.1.1"), address) }
+            assertThrows(IOException::class.java) {
+                client(seen, emptyList(), dns = dns, localAddresses = { assigned })
+                    .newCall(Request.Builder().url(initial).build()).execute()
+            }
+            assertTrue(seen.isEmpty())
+        }
+    }
+
+    @Test fun blocksRequestsWhenLocalInterfacesCannotBeEnumerated() {
+        val seen = mutableListOf<Request>()
+        val enumerationError = SocketException("Interface enumeration failed")
+        val failure = assertThrows(IOException::class.java) {
+            client(seen, emptyList(), localAddresses = { throw enumerationError })
+                .newCall(Request.Builder().url(initial).build()).execute()
+        }
+        assertSame(enumerationError, failure.cause)
+        assertTrue(seen.isEmpty())
+    }
+
+    @Test fun rejectsNonPublicDnsAnswersEvenAlongsideAFakeAddress() {
+        val fake = InetAddress.getByName("198.18.0.29")
+        listOf("10.0.0.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",
+            "224.0.0.1", "fc00::1", "fe80::1", "2001:2:1::1").forEach { ip ->
+            val seen = mutableListOf<Request>()
+            val dns = resolver { listOf(fake, InetAddress.getByName(ip)) }
+            assertThrows(IOException::class.java) {
+                client(seen, emptyList(), dns = dns).newCall(Request.Builder().url(initial).build()).execute()
+            }
+            assertTrue(seen.isEmpty())
+        }
+    }
+
     private fun resolver(resolve: (String) -> List<InetAddress>): Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> = resolve(hostname)
     }
@@ -104,9 +194,11 @@ class SafeRedirectInterceptorTest {
         allowHttp: Boolean = false, allowPrivateSource: Boolean = false, dns: Dns = resolver { hostname ->
             listOf(InetAddress.getByName(if (hostname.startsWith("private.")) "192.168.0.8" else "8.8.8.8"))
         },
+        localAddresses: () -> Set<InetAddress> = { emptySet() },
     ): OkHttpClient {
         return OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-            .addInterceptor(SafeRedirectInterceptor(source, allowHttp, allowLoopback = false, allowPrivateSource = allowPrivateSource, dns = dns))
+            .addInterceptor(SafeRedirectInterceptor(source, allowHttp, allowLoopback = false,
+                allowPrivateSource = allowPrivateSource, dns = dns, localAddresses = localAddresses))
             .addInterceptor { chain ->
                 val location = redirects.getOrNull(seen.size)
                 seen.add(chain.request())

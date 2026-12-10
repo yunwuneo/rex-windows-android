@@ -1,4 +1,43 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="catalog_tls_help">HTTPS uses built-in public roots and does not trust private or self-signed CAs installed on the device. For a LAN server, enable Allow HTTP or install a publicly trusted certificate on the server.</string>
+    <string name="catalog_status_connected">Connected</string>
+    <string name="catalog_status_needs_login">Sign-in required</string>
+    <string name="catalog_status_password_invalid">Invalid password</string>
+    <string name="media_type_movie">Movie</string>
+    <string name="media_type_series">Series</string>
+    <string name="media_type_episode">Episode</string>
+    <string name="episode_number">Episode %1$d</string>
+    <string name="episode_runtime_minutes">%1$d min</string>
+    <string name="media_type_person">Person</string>
+    <string name="update_channel">Update channel</string>
+    <string name="update_beta">Beta</string>
+    <string name="update_stable">Stable</string>
+    <string name="update_check">Check for Updates</string>
+    <string name="update_checking">Checking for updates…</string>
+    <string name="update_unconfigured">In-app updates are unavailable in this build.</string>
+    <string name="update_up_to_date">Rex is up to date.</string>
+    <string name="update_no_release">There are no releases in this channel yet.</string>
+    <string name="update_available">An update is available.</string>
+    <string name="update_available_version">Rex %1$s is available.</string>
+    <string name="update_critical">Critical update</string>
+    <string name="update_download_install">Download &amp; Install</string>
+    <string name="update_downloading">Downloading… %1$.1f MiB</string>
+    <string name="update_download_progress">Downloading… %1$.1f / %2$.1f MiB (%3$d%%)</string>
+    <string name="update_verifying">Verifying the APK…</string>
+    <string name="update_permission_required">Allow Rex to install apps in Android Settings, then return to install the update.</string>
+    <string name="update_open_settings">Open Settings</string>
+    <string name="update_install">Install Now</string>
+    <string name="update_ready">The update is ready to install.</string>
+    <string name="update_installing">Follow the prompts in the Android package installer.</string>
+    <string name="update_portal_hint">Download from %1$s</string>
+    <string name="update_error_unauthorized">The update service rejected this build’s update token.</string>
+    <string name="update_error_apk_download_forbidden">APK downloads require a custom CNAME domain on the update storage server.</string>
+    <string name="update_error_network">Rex could not reach the update service or access the downloaded APK.</string>
+    <string name="update_error_invalid_response">Rex could not read the update response or verify the APK.</string>
+    <string name="update_error_hash_mismatch">The downloaded APK has the wrong SHA-256 hash.</string>
+    <string name="update_error_signature_mismatch">The APK signing certificates differ from those of the installed app.</string>
+    <string name="update_error_package">The APK is for a different app or is not newer than the installed version.</string>
+    <string name="update_error_permission_unavailable">This device does not offer an app install permission screen.</string>
+    <string name="update_error_installer_unavailable">This device could not open the package installer.</string>
 </resources>

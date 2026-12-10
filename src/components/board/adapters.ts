@@ -299,7 +299,9 @@ export function adaptDrivembyItem(
     rank: opts?.rank,
     mediaKind: mapDrivembyKind(item.itemType),
     posterUrl: item.images.primaryUrl ?? null,
-    backdropUrl: item.images.backdropUrl ?? item.images.primaryUrl ?? null,
+    backdropUrl: isEpisode
+      ? item.images.primaryUrl ?? item.images.backdropUrl ?? null
+      : item.images.backdropUrl ?? item.images.primaryUrl ?? null,
     logoUrl: item.images.logoUrl ?? null,
     progress: hasProgress
       ? {

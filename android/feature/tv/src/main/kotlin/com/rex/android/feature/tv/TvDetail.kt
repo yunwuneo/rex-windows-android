@@ -48,7 +48,7 @@ internal fun TvBackdrop(card: FeedCard) {
             (result?.image as? BitmapImage)?.bitmap?.let { value = extractAmbientColor(url, it) }
         }
     }
-    TvArtwork(card.backdrop ?: card.poster, Modifier.fillMaxSize())
+    TvArtwork(card.wideArtwork, Modifier.fillMaxSize())
     Box(Modifier.fillMaxSize().testTag("rex_hero_ambient")
         .background((palette?.ambient ?: base).copy(alpha = .20f))
         .background(Brush.horizontalGradient(
@@ -156,7 +156,7 @@ private fun TvCatalogDetail(card: FeedCard, targets: TvFocusTargets) {
         TvPage {
             item {
                 Column(Modifier.heightIn(min = 330.dp), verticalArrangement = Arrangement.Bottom) {
-                    TvHeroTitle(item.name)
+                    DetailTitle(item.name, item.images.logoUrl, 400.dp, 92.dp) { TvHeroTitle(item.name) }
                     val meta = listOfNotNull(item.productionYear?.toString(), item.runTimeTicks?.raw?.div(600_000_000)?.let { "${it}m" },
                         item.communityRating?.takeIf { it > 0 }?.let { "★ %.1f".format(it) },
                         item.genres.takeIf { it.isNotEmpty() }?.joinToString(" / ")).joinToString(" · ")
@@ -211,14 +211,14 @@ private fun TvCatalogDetail(card: FeedCard, targets: TvFocusTargets) {
             }
             if (episodes.isNotEmpty()) item {
                 TvTitle(stringResource(R.string.tv_episodes))
+                val seasonNumber = loaded?.seasons?.firstOrNull { it.id == loaded.season }?.indexNumber
                 TvRail(episodes.size) { index, edge ->
                     val episode = episodes[index]
-                    val entryCard = episode.toCard().copy(subtitle = listOfNotNull(
-                        episode.indexNumber?.let { "E$it" }, episode.runTimeTicks?.raw?.div(600_000_000)?.let { "${it}m" },
-                        if (episode.unaired) stringResource(R.string.tv_unaired) else null,
-                    ).joinToString(" · "))
-                    TvMediaCard(entryCard, "episode:${episode.id}", edge, 272.dp, 153.dp, wide = true, progress = true,
-                        onLongClick = { episodeOptions = episode }) {
+                    val episodeCard = episode.toCard()
+                    val subtitle = listOfNotNull(episodeCard.seasonEpisodeSubtitle(seasonNumber),
+                        if (episode.unaired) stringResource(R.string.tv_unaired) else null).joinToString(" · ")
+                    TvMediaCard(episodeCard, "episode:${episode.id}", edge, 272.dp, 153.dp, wide = true, progress = true,
+                        subtitle = subtitle, onLongClick = { episodeOptions = episode }) {
                         if (episode.unaired) episodeOptions = episode else play(episode)
                     }
                 }
@@ -374,7 +374,9 @@ private fun TvScriptDetail(seed: ScriptMedia, targets: TvFocusTargets) {
             }
             if (episodes.isNotEmpty()) item {
                 TvTitle(stringResource(R.string.tv_episodes))
-                TvCardRail(episodes.map { it.toCard() }, "script-episode", wide = true) { it.script?.let { ep -> prepare(ep, false) } }
+                val seasonNumber = season?.value?.string("season")?.toIntOrNull()
+                TvCardRail(episodes.map { it.toCard() }, "script-episode", wide = true,
+                    subtitle = { it.seasonEpisodeSubtitle(seasonNumber) }) { card -> card.script?.let { prepare(it, false) } }
             }
             listOf(R.string.tv_cast to (item.children("peoples") + item.children("cast")).map {
                 it.toCard().copy(poster = normalizeExternalImageUri(it.value.string("avatar")) ?: it.poster, subtitle = it.value.string("role"),
@@ -444,7 +446,7 @@ private fun TvPerson(card: FeedCard) {
                 TvArtwork(card.poster, Modifier.size(112.dp).clip(androidx.compose.foundation.shape.CircleShape))
                 Column {
                     TvHeroTitle(card.title)
-                    card.subtitle?.let { TvCaption(it) }
+                    card.localizedSubtitle()?.let { TvCaption(it) }
                     (script?.overview ?: state.data?.person?.string("overview"))?.let { TvText(it, lines = 5) }
                     TvButton(stringResource(R.string.tv_back), workspace::pop, Modifier.tvEdges(true), id = "person-back")
                 }

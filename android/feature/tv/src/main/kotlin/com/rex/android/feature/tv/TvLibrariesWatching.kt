@@ -1,6 +1,7 @@
 package com.rex.android.feature.tv
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.*
@@ -13,6 +14,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.rex.android.core.designsystem.LocalRexColors
+import com.rex.android.core.designsystem.LocalRexShapes
+import com.rex.android.core.designsystem.rexOverlaySurface
 import com.rex.android.core.model.*
 import com.rex.android.core.network.documentUri
 import com.rex.android.core.player.PlaybackMediaRequest
@@ -186,6 +190,7 @@ internal fun TvLibraries() {
     val playback = LocalTvPlayback.current
     var login by remember { mutableStateOf(false) }
     var editCatalog by remember { mutableStateOf<CatalogView?>(null) }
+    var logout by remember { mutableStateOf<CatalogView?>(null) }
     var share by remember { mutableStateOf<SmbShare?>(null) }
     var editShare by remember { mutableStateOf(workspace.openShareForm) }
     LaunchedEffect(Unit) { workspace.openShareForm = false; workspace.library.refresh() }
@@ -204,10 +209,10 @@ internal fun TvLibraries() {
         item { TvTitle(stringResource(R.string.tv_drivemby)) }
         items(state.data?.catalogs.orEmpty(), key = { it.id }) { catalog ->
             val loginNeeded = catalogNeedsLogin(catalog.authState, catalog.hasToken)
-            TvButton(if (loginNeeded) "${catalog.name} · ${stringResource(R.string.tv_relogin)}" else catalog.name, {
-                if (loginNeeded) { editCatalog = catalog; login = true } else workspace.push(TvRoute.Catalog(catalog))
-            }, Modifier.fillMaxWidth().heightIn(min = 56.dp).tvEdges(true), "library:${catalog.id}",
-                longClick = { editCatalog = catalog; login = true })
+            val manage = { editCatalog = catalog; login = true }
+            TvCatalogCard(catalog, loginNeeded, open = {
+                if (loginNeeded) manage() else workspace.push(TvRoute.Catalog(catalog))
+            }, manage = manage, signOut = { logout = catalog })
         }
         item { TvTitle(stringResource(R.string.tv_smb)) }
         items(state.data?.shares.orEmpty(), key = { it.id }) { entry ->
@@ -218,50 +223,105 @@ internal fun TvLibraries() {
     }
     if (login) TvCatalogDialog(editCatalog) { login = false }
     if (editShare) TvShareDialog(share) { editShare = false }
+    logout?.let { catalog ->
+        TvDialog(stringResource(R.string.tv_catalog_logout), { logout = null }, footer = {
+            TvButton(stringResource(R.string.tv_catalog_logout), {
+                logout = null
+                workspace.library.logout(catalog.id)
+            }, id = "catalog-confirm-logout")
+        }) { TvText(catalog.name) }
+    }
+}
+
+@Composable
+private fun TvCatalogCard(catalog: CatalogView, loginNeeded: Boolean, open: () -> Unit, manage: () -> Unit, signOut: () -> Unit) {
+    val colors = LocalRexColors.current
+    Column(Modifier.fillMaxWidth().rexOverlaySurface().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TvTile("library:${catalog.id}", Modifier.fillMaxWidth().tvEdges(true, last = true),
+            focusedScale = 1.02f, onLongClick = manage, onClick = open) {
+            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f)) {
+                    TvTitle(catalog.name)
+                    TvCaption(catalog.serverUrl, lines = 1)
+                }
+                TvCaption(catalog.connectionStatusText(), Modifier
+                    .background(if (loginNeeded) colors.warningSoft else colors.accentSoft, LocalRexShapes.current.control)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    color = if (loginNeeded) colors.warning else colors.text)
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TvButton(stringResource(if (loginNeeded) R.string.tv_relogin else R.string.tv_catalog_edit), manage,
+                Modifier.tvEdges(first = true, last = !catalog.hasToken), "library-edit:${catalog.id}")
+            if (catalog.hasToken) TvButton(stringResource(R.string.tv_catalog_logout), signOut,
+                Modifier.tvEdges(first = false, last = true), "library-logout:${catalog.id}")
+        }
+    }
 }
 
 @Composable
 private fun TvCatalogDialog(catalog: CatalogView?, close: () -> Unit) {
     val vm = LocalTvWorkspace.current.library
     val scope = rememberCoroutineScope()
-    var address by remember { mutableStateOf(catalog?.serverUrl.orEmpty()) }
-    var name by remember { mutableStateOf(catalog?.name.orEmpty()) }
+    var address by remember { mutableStateOf(catalog?.serverUrl ?: DEFAULT_DRIVEMBY_URL) }
+    var name by remember { mutableStateOf(catalog?.name ?: DEFAULT_DRIVEMBY_NAME) }
     var user by remember { mutableStateOf(catalog?.userName.orEmpty()) }
     var password by remember { mutableStateOf("") }
     var allowHttp by remember { mutableStateOf(catalog?.allowHttp ?: false) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     val ok = stringResource(R.string.tv_connection_ok)
+    val needsLogin = catalog == null || !catalog.isConnected || password.isNotBlank() ||
+        address.trim() != catalog.serverUrl || user.trim() != catalog.userName.orEmpty() || allowHttp != catalog.allowHttp
+    val valid = address.isNotBlank() && (!needsLogin || user.isNotBlank() && password.isNotBlank())
+    fun addressFields() = buildJsonObject {
+        put("serverUrl", address.trim())
+        put("allowHttp", allowHttp)
+    }
     fun submit(test: Boolean) {
         busy = true
         scope.launch {
-            val request = buildJsonObject {
-                put("serverUrl", address.trim())
-                put("allowHttp", allowHttp)
-                if (!test) {
-                    catalog?.let { put("catalogId", it.id) }
-                    put("name", name.trim())
-                    put("email", user.trim())
-                    put("password", password)
-                    put("preferOriginalStrm", catalog?.preferOriginalStrm ?: false)
+            val result = tvRequest {
+                when {
+                    test -> vm.probe(addressFields())
+                    needsLogin -> vm.login(buildJsonObject {
+                        addressFields().forEach { (key, value) -> put(key, value) }
+                        catalog?.let { put("catalogId", it.id) }
+                        put("name", name.trim())
+                        put("email", user.trim())
+                        put("password", password)
+                        put("preferOriginalStrm", catalog?.preferOriginalStrm ?: false)
+                    })
+                    else -> vm.edit(buildJsonObject {
+                        put("catalogId", requireNotNull(catalog).id)
+                        put("name", name.trim())
+                    })
                 }
             }
-            val result = tvRequest { if (test) vm.probe(request) else vm.login(request) }
             busy = false
             notice = result.error?.message ?: ok
             if (!test && result.error == null) close()
         }
     }
-    TvDialog(stringResource(if (catalog == null) R.string.tv_new_library else R.string.tv_relogin), { if (!busy) close() }) {
-        TvInput(stringResource(R.string.tv_server), address, { address = it }, Modifier.fillMaxWidth())
-        TvInput(stringResource(R.string.tv_name), name, { name = it }, Modifier.fillMaxWidth())
-        TvInput(stringResource(R.string.tv_user), user, { user = it }, Modifier.fillMaxWidth())
-        TvInput(stringResource(R.string.tv_password), password, { password = it }, Modifier.fillMaxWidth(), password = true)
+    val title = when {
+        catalog == null -> R.string.tv_new_library
+        catalog.isConnected -> R.string.tv_catalog_edit
+        else -> R.string.tv_relogin
+    }
+    TvDialog(stringResource(title), { if (!busy) close() }, closeEnabled = !busy,
+        status = if (busy) stringResource(R.string.tv_loading) else notice, footer = {
+            TvButton(stringResource(R.string.tv_test_connection), { submit(true) }, id = "catalog-test",
+                enabled = !busy && address.isNotBlank())
+            TvButton(stringResource(R.string.tv_save), { submit(false) }, id = "catalog-save", enabled = !busy && valid)
+        }) {
+        TvInput(stringResource(R.string.tv_server), address, { address = it }, Modifier.fillMaxWidth(), showLabel = true)
+        TvInput(stringResource(R.string.tv_name), name, { name = it }, Modifier.fillMaxWidth(), showLabel = true)
+        TvInput(stringResource(R.string.tv_user), user, { user = it }, Modifier.fillMaxWidth(), showLabel = true)
+        TvInput(stringResource(R.string.tv_password), password, { password = it }, Modifier.fillMaxWidth(),
+            password = true, showLabel = true)
         TvBooleanSetting(stringResource(R.string.tv_allow_http), "catalog-allow-http", allowHttp, change = { allowHttp = it })
         TvCaption(catalogTlsHelp())
-        TvButton(stringResource(R.string.tv_test_connection), { submit(true) }, enabled = !busy && address.isNotBlank())
-        TvButton(stringResource(R.string.tv_save), { submit(false) }, enabled = !busy && address.isNotBlank() && user.isNotBlank())
-        if (busy || notice != null) TvText(notice ?: stringResource(R.string.tv_loading))
     }
 }
 
@@ -307,7 +367,11 @@ private fun TvShareDialog(initial: SmbShare?, close: () -> Unit) {
             if (!test && result.error == null) close()
         }
     }
-    TvDialog(stringResource(R.string.tv_smb), { if (!busy) close() }) {
+    TvDialog(stringResource(R.string.tv_smb), { if (!busy) close() }, closeEnabled = !busy,
+        status = if (busy) stringResource(R.string.tv_loading) else notice, footer = {
+            TvButton(stringResource(R.string.tv_share_save_and_test), { save(true) }, id = "share-test", enabled = valid && !busy)
+            TvButton(stringResource(R.string.tv_save), { save(false) }, id = "share-save", enabled = valid && !busy)
+        }) {
         TvInput(stringResource(R.string.tv_name), name, { name = it }, Modifier.fillMaxWidth())
         TvInput(stringResource(R.string.tv_host), host, { host = it }, Modifier.fillMaxWidth())
         TvInput(stringResource(R.string.tv_port), port, { port = it }, Modifier.fillMaxWidth())
@@ -320,10 +384,6 @@ private fun TvShareDialog(initial: SmbShare?, close: () -> Unit) {
             TvInput(stringResource(R.string.tv_password), password, { password = it }, Modifier.fillMaxWidth(), password = true)
         }
         if (portNumber !in 1..65535) TvCaption(stringResource(R.string.tv_invalid_port))
-        TvButton("${stringResource(R.string.tv_save)} · ${stringResource(R.string.tv_test_connection)}", { save(true) },
-            enabled = valid && !busy)
-        TvButton(stringResource(R.string.tv_save), { save(false) }, enabled = valid && !busy)
-        if (busy || notice != null) TvText(notice ?: stringResource(R.string.tv_loading))
     }
 }
 
@@ -339,33 +399,49 @@ internal fun TvCatalog(route: TvRoute.Catalog) {
     fun load() = vm.items(route.catalog.id, parent?.id, sort, null, null, descending, offset)
     LaunchedEffect(route, sort, descending, offset) { load() }
     val result = state.data?.items.orEmpty()
-    TvPage {
-        item {
-            TvTitle(parent?.name ?: route.catalog.name, page = true)
-            TvRail(3) { index, edge ->
-                when (index) {
-                    0 -> TvButton(stringResource(R.string.tv_back), workspace::pop, edge, "catalog-back")
-                    1 -> TvButton(stringResource(if (sort == "SortName") R.string.tv_sort_name else R.string.tv_sort_date), {
-                        sort = if (sort == "SortName") "DateCreated" else "SortName"; offset = 0
-                    }, edge, "catalog-sort", enabled = parent != null)
-                    else -> TvButton(stringResource(if (descending) R.string.tv_descending else R.string.tv_ascending), {
-                        descending = !descending; offset = 0
-                    }, edge, "catalog-order", enabled = parent != null)
+    val (folders, titles) = result.partition { it.isCollectionFolder }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val gridWidth = (maxWidth - 40.dp).coerceAtLeast(0.dp)
+        val gap = 16.dp
+        val folderColumns = ((gridWidth + gap) / (208.dp + gap)).toInt().coerceIn(1, 3)
+        val posterColumns = ((gridWidth + gap) / (132.dp + gap)).toInt().coerceIn(1, 5)
+        TvPage {
+            item {
+                TvTitle(parent?.name ?: route.catalog.name, page = true)
+                TvRail(3) { index, edge ->
+                    when (index) {
+                        0 -> TvButton(stringResource(R.string.tv_back), workspace::pop, edge, "catalog-back")
+                        1 -> TvButton(stringResource(if (sort == "SortName") R.string.tv_sort_name else R.string.tv_sort_date), {
+                            sort = if (sort == "SortName") "DateCreated" else "SortName"; offset = 0
+                        }, edge, "catalog-sort", enabled = parent != null)
+                        else -> TvButton(stringResource(if (descending) R.string.tv_descending else R.string.tv_ascending), {
+                            descending = !descending; offset = 0
+                        }, edge, "catalog-order", enabled = parent != null)
+                    }
+                }
+                state.error?.let { TvNotice(it.message, stringResource(R.string.tv_retry), ::load) }
+                if (state.data?.fromCache == true) TvNotice(stringResource(R.string.tv_cached), stringResource(R.string.tv_retry), ::load)
+            }
+            for ((entries, columns) in listOf(folders to folderColumns, titles to posterColumns)) {
+                val width = (gridWidth - gap * (columns - 1)) / columns
+                items(entries.chunked(columns), key = { "catalog-row:${it.first().id}" }) { row ->
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        row.forEachIndexed { index, item ->
+                            val card = item.toCard()
+                            TvMediaCard(card, "catalog:${card.focusId}", Modifier.tvEdges(index == 0, index == row.lastIndex),
+                                width = width, height = width * 1.5f) {
+                                if (item.isFolder && !item.itemType.equals("Series", true)) workspace.push(route.copy(parent = item))
+                                else workspace.open(card)
+                            }
+                        }
+                    }
                 }
             }
-            state.error?.let { TvNotice(it.message, stringResource(R.string.tv_retry), ::load) }
-            if (state.data?.fromCache == true) TvNotice(stringResource(R.string.tv_cached), stringResource(R.string.tv_retry), ::load)
+            if (result.isEmpty() && !state.loading) item { TvNotice(stringResource(R.string.tv_empty), stringResource(R.string.tv_refresh), ::load) }
+            val next = (state.data?.totalRecordCount ?: 0) > offset + result.size
+            if (offset > 0 || next) item { TvPagination(offset, next) { offset = it } }
         }
-        items(result.chunked(4)) { row ->
-            TvCardRail(row.map { it.toCard() }, "catalog:${row.first().id}") { card ->
-                val item = card.item ?: return@TvCardRail
-                if (item.isFolder && !item.itemType.equals("series", true)) workspace.push(route.copy(parent = item))
-                else workspace.open(card)
-            }
-        }
-        if (result.isEmpty() && !state.loading) item { TvNotice(stringResource(R.string.tv_empty), stringResource(R.string.tv_refresh), ::load) }
-        val next = (state.data?.totalRecordCount ?: 0) > offset + result.size
-        if (offset > 0 || next) item { TvPagination(offset, next) { offset = it } }
     }
 }
 

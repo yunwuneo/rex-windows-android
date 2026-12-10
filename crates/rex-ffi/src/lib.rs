@@ -275,6 +275,7 @@ impl CoreState {
         let db = tokio::task::spawn_blocking(move || Db::open_with_dirs(&data_dir, &cache_dir))
             .await
             .map_err(|_| AppError::internal("Database initialization task failed"))??;
+        db.ensure_bootstrap_defaults().await?;
         let cancel = CancellationToken::new();
         let events = Arc::new(QueuedEvents::new(event_listener, cancel.clone()));
         let secrets = SecretStore::with_backend(

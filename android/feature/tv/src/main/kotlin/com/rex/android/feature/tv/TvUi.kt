@@ -57,6 +57,10 @@ import com.rex.android.core.designsystem.*
 import com.rex.android.core.player.formatPlaybackTime
 import com.rex.android.feature.shared.FeedCard
 import com.rex.android.feature.shared.UiState
+import com.rex.android.feature.shared.isCollectionFolder
+import com.rex.android.feature.shared.episodeCardSubtitle
+import com.rex.android.feature.shared.localizedSubtitle
+import com.rex.android.feature.shared.wideArtwork
 import kotlinx.coroutines.CancellationException
 
 internal val TvHorizontalSafe = 48.dp
@@ -216,16 +220,19 @@ internal val FeedCard.focusId get() = "${item?.catalogId ?: script?.installId ?:
 internal fun TvMediaCard(card: FeedCard, id: String, modifier: Modifier = Modifier, width: Dp = 160.dp,
                          height: Dp = 240.dp, wide: Boolean = false, person: Boolean = false,
                          progress: Boolean = false, feature: Boolean = false,
-                         onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
+                         onLongClick: (() -> Unit)? = null, subtitle: String? = null, onClick: () -> Unit) {
     val item = card.item
+    val collection = item?.isCollectionFolder == true
+    val artworkHeight = if (collection) width * (9f / 16) else height
+    val artwork = if (wide || collection) card.wideArtwork else card.poster
     val timeline = item?.userData?.playbackPositionTicks?.raw ?: 0L
     val duration = item?.runTimeTicks?.raw ?: 0L
     TvTile(id, modifier.width(width), focusedScale = if (feature) 1.03f else 1.06f,
         onLongClick = onLongClick, onClick = onClick) {
         Column(horizontalAlignment = if (person) Alignment.CenterHorizontally else Alignment.Start) {
-            Box(Modifier.fillMaxWidth().height(height), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxWidth().height(artworkHeight), contentAlignment = Alignment.Center) {
                 val art = if (person) Modifier.size(height).clip(CircleShape) else Modifier.matchParentSize()
-                TvArtwork(if (wide) card.backdrop ?: card.poster else card.poster, art)
+                TvArtwork(artwork, art)
                 if (person && card.poster == null) TvTitle(card.title.take(1))
                 if (progress && duration > 0) {
                     if (timeline > 0) TvCaption(stringResource(R.string.tv_remaining,
@@ -240,9 +247,9 @@ internal fun TvMediaCard(card: FeedCard, id: String, modifier: Modifier = Modifi
             }
             Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
                 TvText(card.title, style = LocalRexTypography.current.bodyStrong, lines = 1)
-                val meta = listOfNotNull(card.year, card.rating?.takeIf { it > 0 }?.let { "★ %.1f".format(it) },
-                    card.script?.reason ?: card.subtitle).joinToString(" · ")
-                TvCaption(meta.ifEmpty { " " }, lines = 1)
+                val meta = subtitle ?: listOfNotNull(card.year, card.rating?.takeIf { it > 0 }?.let { "★ %.1f".format(it) },
+                    card.episodeCardSubtitle() ?: card.script?.reason ?: card.localizedSubtitle()).joinToString(" · ")
+                if (meta.isNotEmpty() || !collection) TvCaption(meta.ifEmpty { " " }, lines = 1)
                 if (feature && !card.overview.isNullOrBlank()) TvText(card.overview.orEmpty(), lines = 2)
             }
         }
@@ -251,13 +258,14 @@ internal fun TvMediaCard(card: FeedCard, id: String, modifier: Modifier = Modifi
 
 @Composable
 internal fun TvCardRail(cards: List<FeedCard>, id: String, wide: Boolean = false, person: Boolean = false,
-                        choose: (FeedCard) -> Unit) {
+                        subtitle: @Composable (FeedCard) -> String? = { null }, choose: (FeedCard) -> Unit) {
     TvRail(cards.size, key = { "${cards[it].focusId}:$it" }) { index, edge ->
         val card = cards[index]
         TvMediaCard(card, "$id:${card.focusId}:$index", edge,
-            if (person) 136.dp else if (wide) 272.dp else 160.dp,
+            if (person) 136.dp else if (wide || card.item?.isCollectionFolder == true) 272.dp else 160.dp,
             if (person) 112.dp else if (wide) 153.dp else 240.dp,
-            wide = wide, person = person, progress = wide && card.item?.userData != null) { choose(card) }
+            wide = wide, person = person, progress = wide && card.item?.userData != null,
+            subtitle = subtitle(card)) { choose(card) }
     }
 }
 
@@ -274,24 +282,41 @@ internal fun TvNotice(message: String, action: String? = null, onAction: () -> U
 }
 
 @Composable
-internal fun TvDialog(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
-    val colors = LocalRexColors.current
-    val focus = remember { FocusRequester() }
+internal fun TvDialog(
+    title: String,
+    close: () -> Unit,
+    closeEnabled: Boolean = true,
+    status: String? = null,
+    footer: @Composable RowScope.() -> Unit = {},
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val contentFocus = remember { FocusRequester() }
+    val footerFocus = remember { FocusRequester() }
+    var contentHasFocus by remember { mutableStateOf(false) }
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         CompositionLocalProvider(LocalTvDrawer provides null, LocalTvFocus provides null) {
             BoxWithConstraints(Modifier.padding(horizontal = TvHorizontalSafe, vertical = TvVerticalSafe)) {
                 val limit = maxHeight
-                Column(Modifier.widthIn(max = 600.dp).fillMaxWidth().heightIn(max = limit)
-                    .rexOverlaySurface(3).border(1.dp, colors.lineStrong, LocalRexShapes.current.panel).padding(20.dp),
+                Column(Modifier.widthIn(max = 680.dp).fillMaxWidth().heightIn(max = limit)
+                    .rexOverlaySurface(3).padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     TvTitle(title)
-                    Column(Modifier.weight(1f, fill = false).fillMaxWidth().focusRequester(focus)
+                    Column(Modifier.weight(1f, fill = false).fillMaxWidth().focusRequester(contentFocus)
+                        .onFocusChanged { contentHasFocus = it.hasFocus }
                         .focusRestorer().focusGroup().verticalScroll(rememberScrollState()).padding(6.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)) { content() }
-                    TvButton(stringResource(R.string.tv_close), close, id = "dialog-close")
+                    status?.let { TvCaption(it) }
+                    Row(Modifier.fillMaxWidth().focusRequester(footerFocus).focusGroup()
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End)) {
+                        footer()
+                        TvButton(stringResource(R.string.tv_close), close, id = "dialog-close", enabled = closeEnabled)
+                    }
                 }
             }
-            LaunchedEffect(focus) { runCatching { focus.requestFocus() } }
+            LaunchedEffect(contentFocus, footerFocus) {
+                if (!contentFocus.tryFocus() || !contentHasFocus) footerFocus.tryFocus()
+            }
         }
     }
 }
@@ -299,7 +324,7 @@ internal fun TvDialog(title: String, close: () -> Unit, content: @Composable Col
 @Composable
 internal fun TvInput(label: String, value: String, change: (String) -> Unit, modifier: Modifier = Modifier,
                      password: Boolean = false, ime: ImeAction = ImeAction.Done,
-                     onDone: (() -> Unit)? = null) {
+                     showLabel: Boolean = false, onDone: (() -> Unit)? = null) {
     val keyboard = LocalSoftwareKeyboardController.current
     var focused by remember { mutableStateOf(false) }
     val colors = LocalRexColors.current
@@ -322,9 +347,16 @@ internal fun TvInput(label: String, value: String, change: (String) -> Unit, mod
         keyboardActions = KeyboardActions(onDone = { keyboard?.hide(); onDone?.invoke() },
             onSearch = { keyboard?.hide(); onDone?.invoke() }),
         decorationBox = { field ->
-            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
-                if (value.isEmpty()) TvCaption(label, lines = 1)
-                field()
+            if (showLabel) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    TvCaption(label, lines = 1)
+                    field()
+                }
+            } else {
+                Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) TvCaption(label, lines = 1)
+                    field()
+                }
             }
         })
 }

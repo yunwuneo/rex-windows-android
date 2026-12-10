@@ -28,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -111,8 +112,7 @@ internal fun HomeScreen(environment: ViewingEnvironment?, catalogs: List<Catalog
     val board = boards.firstOrNull { it.id == workspace.boardOverride }
         ?: boards.firstOrNull { it.id == environment?.activeBoardId } ?: boards.firstOrNull()
     val catalogPreference = settings.data?.settings?.firstOrNull { it.key == "library.defaultCatalogId" }?.value
-    val defaultCatalog = catalogs.firstOrNull { it.id == (catalogPreference as? JsonPrimitive)?.contentOrNull }?.id
-        ?: catalogs.firstOrNull { it.authState == "ok" }?.id ?: catalogs.firstOrNull()?.id
+    val boardCatalogs = catalogs.boardCatalogs((catalogPreference as? JsonPrimitive)?.contentOrNull)
     var menu by remember { mutableStateOf(false) }
     var create by remember { mutableStateOf(false) }
     var subscribe by remember { mutableStateOf(false) }
@@ -124,8 +124,8 @@ internal fun HomeScreen(environment: ViewingEnvironment?, catalogs: List<Catalog
     }
     val export = ExportDocument { board?.let { vm.export(it) } ?: error("Board missing") }
 
-    LaunchedEffect(board?.id, board?.rev, defaultCatalog, locale) {
-        board?.let { vm.selectBoard(it, defaultCatalog, locale) }
+    LaunchedEffect(board?.id, board?.rev, catalogs, boardCatalogs, locale) {
+        board?.let { vm.selectBoard(it, boardCatalogs, locale) }
     }
     BackHandler(draft != null) { if (draft?.changed == true) discard = true else vm.discard() }
 
@@ -135,7 +135,8 @@ internal fun HomeScreen(environment: ViewingEnvironment?, catalogs: List<Catalog
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    ScreenTitle(board?.name ?: stringResource(R.string.home))
+                    val homeTitle = stringResource(R.string.home)
+                    board?.name?.takeUnless { it.equals(homeTitle, ignoreCase = true) }?.let { ScreenTitle(it) }
                     Spacer(Modifier.weight(1f))
                     if (board != null && !board.locked && draft == null) TextButton(onClick = { vm.begin(board) }) {
                         Text(stringResource(R.string.home_editor))
@@ -233,15 +234,15 @@ internal fun HomeScreen(environment: ViewingEnvironment?, catalogs: List<Catalog
                         GlyphButton("×", stringResource(R.string.remove), !saving) { vm.edit { it.remove(section.sectionId) } }
                     }
                     if (feed.error != null && board != null) InlineNotice(feed.error!!.message,
-                        { vm.retry(section, board, defaultCatalog, locale) }, Modifier.heightIn(min = 112.dp))
+                        { vm.retry(section, board, boardCatalogs, locale) }, Modifier.heightIn(min = 112.dp))
                     if (feed.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                     if (feed.data?.fromCache == true) InlineNotice(stringResource(R.string.offline), {
-                        if (board != null) vm.retry(section, board, defaultCatalog, locale)
+                        if (board != null) vm.retry(section, board, boardCatalogs, locale)
                     })
                     val cards = feed.data?.cards.orEmpty()
                     if (cards.isNotEmpty()) BoardWidget(section, cards, workspace::open, {
                         workspace.navigate(MobileRoute.Section(section.title, cards))
-                    }, onHideResume = { if (board != null) vm.retry(section, board, defaultCatalog, locale) })
+                    }, onHideResume = { if (board != null) vm.retry(section, board, boardCatalogs, locale) })
                     else if (draft != null) BoardWidget(section, previewCards(), {}, {})
                     else if (!feed.loading && feed.error == null) Secondary(stringResource(R.string.section_empty))
                 }
@@ -434,10 +435,16 @@ internal fun BoardWidget(section: BoardSection, cards: List<FeedCard>, onCard: (
                     } }
                 }
             }
-            BoardWidgetStyle.POSTER_WALL -> LazyHorizontalGrid(rows = GridCells.Fixed(2),
-                modifier = Modifier.fillMaxWidth().height((width * 1.5f + 42.dp) * 2 + gap),
-                verticalArrangement = Arrangement.spacedBy(gap), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                items(cards) { PosterTile(it, Modifier.width(width)) { onCard(it) } }
+            BoardWidgetStyle.POSTER_WALL -> {
+                val typography = LocalRexTypography.current
+                val labels = with(LocalDensity.current) {
+                    typography.bodyStrong.lineHeight.toDp() + typography.caption.lineHeight.toDp() + 12.dp
+                }
+                LazyHorizontalGrid(rows = GridCells.Fixed(2),
+                    modifier = Modifier.fillMaxWidth().height((width * 1.5f + labels) * 2 + gap),
+                    verticalArrangement = Arrangement.spacedBy(gap), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    items(cards) { PosterTile(it, Modifier.width(width)) { onCard(it) } }
+                }
             }
             BoardWidgetStyle.PERSON_RAIL -> LazyRow(horizontalArrangement = Arrangement.spacedBy(gap)) {
                 items(cards) { PersonTile(it, width) { onCard(it) } }
@@ -452,7 +459,7 @@ internal fun BoardWidget(section: BoardSection, cards: List<FeedCard>, onCard: (
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(gap)) {
                     items(cards) { card -> Column(Modifier.width(width).clip(LocalRexShapes.current.card).clickable { onCard(card) }) {
                         val portrait = spec.aspect < 1
-                        CoverImage(if (portrait) card.poster else card.backdrop ?: card.poster,
+                        CoverImage(if (portrait) card.poster else card.wideArtwork,
                             Modifier.fillMaxWidth().aspectRatio(spec.aspect).clip(LocalRexShapes.current.card))
                         Text(card.title, Modifier.padding(top = 8.dp), maxLines = 2, overflow = TextOverflow.Ellipsis,
                             style = LocalRexTypography.current.bodyStrong)
@@ -487,7 +494,7 @@ private fun BannerWidget(cards: List<FeedCard>, carousel: Boolean, aspect: Float
         HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth().height(height).clip(LocalRexShapes.current.card)) { page ->
             val card = pages[page]
             Box(Modifier.fillMaxSize()) {
-                CoverImage(card.backdrop ?: card.poster, Modifier.matchParentSize())
+                CoverImage(card.wideArtwork, Modifier.matchParentSize())
                 Box(Modifier.matchParentSize().background(Brush.horizontalGradient(listOf(Color(0xF0101520), Color(0x64101520)))))
                 Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(if (band == WindowBand.COMPACT) 1f else .65f)
                     .padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -511,7 +518,7 @@ private fun BannerWidget(cards: List<FeedCard>, carousel: Boolean, aspect: Float
 @Composable
 private fun PictureLabel(card: FeedCard, modifier: Modifier, click: (FeedCard) -> Unit, poster: Boolean = false) {
     Box(modifier.clip(LocalRexShapes.current.card).clickable { click(card) }) {
-        CoverImage(if (poster) card.poster else card.backdrop ?: card.poster, Modifier.matchParentSize())
+        CoverImage(if (poster) card.poster else card.wideArtwork, Modifier.matchParentSize())
         Text(card.title, Modifier.align(Alignment.BottomStart).fillMaxWidth()
             .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE8000000))))
             .padding(start = 8.dp, top = 18.dp, bottom = 8.dp, end = 8.dp),
@@ -548,7 +555,7 @@ internal fun PersonTile(card: FeedCard, width: Dp, onClick: () -> Unit) {
                 color = LocalRexColors.current.accent)
         }
         Text(card.title, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-        card.subtitle?.takeIf { it.isNotBlank() }?.let { Secondary(it, maxLines = 1) }
+        card.localizedSubtitle()?.takeIf { it.isNotBlank() }?.let { Secondary(it, maxLines = 1) }
     }
 }
 
@@ -571,7 +578,7 @@ private fun ProgressTile(card: FeedCard, width: Dp, open: () -> Unit, refresh: (
     Column(Modifier.width(width)) {
         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9).clip(LocalRexShapes.current.card)
             .combinedClickable(onClick = playNow, onLongClick = { if (!preview && item != null) menu = true })) {
-            CoverImage(card.backdrop ?: card.poster, Modifier.matchParentSize())
+            CoverImage(card.wideArtwork, Modifier.matchParentSize())
             Surface(Modifier.align(Alignment.Center).size(40.dp), shape = CircleShape, color = LocalRexColors.current.mediaScrim) {
                 Box(contentAlignment = Alignment.Center) { Icon(RexIcons.Play, null, tint = Color.White) }
             }
@@ -599,6 +606,7 @@ private fun ProgressTile(card: FeedCard, width: Dp, open: () -> Unit, refresh: (
         }
         Text(card.title, Modifier.fillMaxWidth().clickable(onClick = open).padding(top = 6.dp), maxLines = 1,
             overflow = TextOverflow.Ellipsis, style = LocalRexTypography.current.bodyStrong)
+        card.episodeCardSubtitle()?.let { Secondary(it, maxLines = 1) }
     }
 }
 

@@ -2,6 +2,7 @@ package com.rex.android.core.network
 
 import java.io.IOException
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
 import okhttp3.Authenticator
@@ -19,6 +20,7 @@ class SafeRedirectInterceptor internal constructor(
     private val allowLoopback: Boolean,
     private val allowPrivateSource: Boolean = false,
     dns: Dns = Dns.SYSTEM,
+    private val localAddresses: () -> Set<InetAddress> = ::networkInterfaceAddresses,
 ) : Interceptor {
     private val dns = if (dns is PinnedDns) dns else PinnedDns(dns)
 
@@ -56,9 +58,28 @@ class SafeRedirectInterceptor internal constructor(
         if (!url.isHttps && !trustedLoopback && !(allowHttp && directSource)) {
             throw IOException("Cleartext media URL is outside the authorized origin")
         }
+        val host = url.host.trimEnd('.').lowercase()
+        val literal = ':' in host || IPV4_LITERAL.matches(host)
+        val allowPrivate = trustedLoopback || allowPrivateSource && directSource
+        if (!allowPrivate && (host == "localhost" || host.endsWith(".localhost") ||
+                host.endsWith(".local") || host.endsWith(".internal"))) {
+            throw IOException("Media URL has a local hostname")
+        }
         val addresses = dns.lookup(url.host)
         if (addresses.isEmpty()) throw IOException("Media DNS returned no addresses")
-        if (!trustedLoopback && !(allowPrivateSource && directSource)) requirePublic(addresses)
+        if (!allowPrivate) {
+            requirePublic(addresses, allowFakeIp = !literal)
+            val assigned = try {
+                localAddresses()
+            } catch (error: Exception) {
+                throw IOException("Could not check local network addresses", error)
+            }
+            if (addresses.any { it in assigned }) {
+                throw IOException("Media address belongs to a local network interface")
+            }
+        } else if (literal && addresses.any(::isFakeIp)) {
+            throw IOException("Media redirect address is not public")
+        }
         return addresses
     }
 
@@ -85,6 +106,7 @@ class SafeRedirectInterceptor internal constructor(
     }
 
     companion object {
+        private val IPV4_LITERAL = Regex("(?:[0-9]+|0x[0-9a-f]+)(?:\\.(?:[0-9]+|0x[0-9a-f]+)){0,3}")
         private val REDIRECTS = setOf(301, 302, 303, 307, 308)
         private val SAFE_HEADERS = setOf(
             "accept", "accept-encoding", "accept-language", "range", "user-agent", "referer",
@@ -120,8 +142,27 @@ class SafeRedirectInterceptor internal constructor(
         private fun HttpUrl.sameOrigin(other: HttpUrl) =
             scheme == other.scheme && host == other.host && port == other.port
 
-        private fun requirePublic(addresses: List<InetAddress>) {
-            if (addresses.isEmpty() || addresses.any(::isNonPublic)) throw IOException("Media redirect address is not public")
+        private fun networkInterfaceAddresses(): Set<InetAddress> = buildSet {
+            NetworkInterface.getNetworkInterfaces()?.asSequence()?.forEach { network ->
+                addAll(network.inetAddresses.asSequence())
+            }
+        }
+
+        private fun requirePublic(addresses: List<InetAddress>, allowFakeIp: Boolean) {
+            if (addresses.any { if (isFakeIp(it)) !allowFakeIp else isNonPublic(it) }) {
+                throw IOException("Media redirect address is not public")
+            }
+        }
+
+        // TUN proxies use these benchmarking ranges as synthetic DNS answers for named hosts.
+        private fun isFakeIp(ip: InetAddress): Boolean {
+            val bytes = ip.address
+            return if (bytes.size == 4) {
+                (bytes[0].toInt() and 255) == 198 && bytes[1].toInt() in 18..19
+            } else {
+                bytes[0] == 0x20.toByte() && bytes[1] == 1.toByte() && bytes[2] == 0.toByte() &&
+                    bytes[3] == 2.toByte() && bytes[4] == 0.toByte() && bytes[5] == 0.toByte()
+            }
         }
 
         private fun isNonPublic(ip: InetAddress): Boolean {
@@ -131,7 +172,7 @@ class SafeRedirectInterceptor internal constructor(
             val (first, second) = octets
             return if (octets.size == 4) {
                 first == 0 || first >= 224 || first == 100 && second in 64..127 ||
-                    first == 192 && second == 0 || first == 198 && second in 18..19
+                    first == 192 && second == 0
             } else {
                 first !in 0x20..0x3f || first == 0x20 && second == 0x02 ||
                     first == 0x20 && second == 0x01 && octets[2] == 0

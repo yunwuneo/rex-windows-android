@@ -73,8 +73,8 @@ data class FeedCard(
     val overview get() = item?.overview ?: script?.overview
 }
 
-fun MediaItem.toCard() = FeedCard(name, images.primaryUrl, images.backdropUrl, itemType, item = this)
-fun ScriptMedia.toCard() = FeedCard(title, poster, backdrop, type, script = this)
+fun MediaItem.toCard() = FeedCard(name, images.primaryUrl, images.backdropUrl, item = this)
+fun ScriptMedia.toCard() = FeedCard(title, poster, backdrop, script = this)
 fun MediaPerson.toCard(catalog: String?) = FeedCard(name, primaryUrl, subtitle = role, person = this, personCatalog = catalog)
 fun JsonElement?.scriptCards(installId: String) = objects().map { ScriptMedia(installId, it).toCard() }
 
@@ -98,11 +98,18 @@ data class BoardDraft(val board: HomeBoard, val sections: List<BoardSection> = b
     }
 }
 
+data class BoardCatalogs(val defaultId: String?, val connectedIds: List<String>)
+
+fun List<CatalogView>.boardCatalogs(preferredId: String?): BoardCatalogs {
+    val connectedIds = filter { it.isConnected }.map { it.id }
+    return BoardCatalogs(preferredId?.takeIf { it in connectedIds } ?: connectedIds.firstOrNull(), connectedIds)
+}
+
 internal class BoardData(private val core: RexCoreRepository) {
-    suspend fun fetch(section: BoardSection, environment: String, catalog: String?, locale: String): BoardFeed {
+    suspend fun fetch(section: BoardSection, environment: String, catalogs: BoardCatalogs, locale: String): BoardFeed {
         val source = section.source
         val limit = (section.maxItems ?: 30).coerceIn(1, 100)
-        val id = source.string("catalogId") ?: catalog
+        val id = source.string("catalogId") ?: catalogs.defaultId
         val parent = source.string("viewId") ?: source.string("parentId")
         val kind = source.string("kind")
         val preset = source.string("preset") ?: kind?.removePrefix("drivemby_")
@@ -129,12 +136,12 @@ internal class BoardData(private val core: RexCoreRepository) {
             "savedFilter" -> {
                 val query = source["query"].asObject()
                 val ids = (query["sourceIds"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-                val catalogs = core.catalogList().filter { ids.isNullOrEmpty() || it.id in ids }
-                val result = catalogs.map { core.items(it.id, catalogQuery(query.string("keyword"), query, limit)) }
+                val selected = catalogs.connectedIds.filter { ids.isNullOrEmpty() || it in ids }
+                val result = selected.map { core.items(it, catalogQuery(query.string("keyword"), query, limit)) }
                 MediaList(result.flatMap { it.items }, fromCache = result.any { it.fromCache })
             }
             else -> {
-                if (id == null) return BoardFeed(emptyList())
+                if (id == null || id !in catalogs.connectedIds) return BoardFeed(emptyList())
                 val args = buildJsonObject {
                     put("limit", limit); put("recursive", true)
                     parent?.let { put("parentId", it) }
@@ -181,31 +188,31 @@ class BoardViewModel(private val core: RexCoreRepository) : RexLoadViewModel<Hom
     private var feedVersion = 0L
 
     fun refresh(environmentId: String) = load { HomeState(environmentId, core.boards(environmentId)) }
-    fun selectBoard(board: HomeBoard, catalog: String?, locale: String) {
+    fun selectBoard(board: HomeBoard, catalogs: BoardCatalogs, locale: String) {
         sections.value = emptyMap()
-        loadFeeds(board, catalog, locale)
+        loadFeeds(board, catalogs, locale)
     }
 
     private var loadingFeeds: kotlinx.coroutines.Job? = null
-    private fun loadFeeds(board: HomeBoard, catalog: String?, locale: String) {
+    private fun loadFeeds(board: HomeBoard, catalogs: BoardCatalogs, locale: String) {
         loadingFeeds?.cancel()
         val version = ++feedVersion
         loadingFeeds = viewModelScope.launch {
             board.sections.filter { it.visible }.map { section ->
-                async { fetchSection(section, board.environmentId, catalog, locale, version) }
+                async { fetchSection(section, board.environmentId, catalogs, locale, version) }
             }.awaitAll()
         }
     }
 
-    private suspend fun fetchSection(section: BoardSection, environmentId: String, catalog: String?, locale: String, version: Long) {
+    private suspend fun fetchSection(section: BoardSection, environmentId: String, catalogs: BoardCatalogs, locale: String, version: Long) {
         val id = section.sectionId
         sections.value = sections.value + (id to UiState(data = sections.value[id]?.data, loading = true))
-        val result = attempt { data.fetch(section, environmentId, catalog, locale) }
+        val result = attempt { data.fetch(section, environmentId, catalogs, locale) }
         kotlin.coroutines.coroutineContext.ensureActive()
         if (version == feedVersion) sections.value = sections.value + (id to result)
     }
-    fun retry(section: BoardSection, board: HomeBoard, catalog: String?, locale: String) =
-        viewModelScope.launch { fetchSection(section, board.environmentId, catalog, locale, feedVersion) }
+    fun retry(section: BoardSection, board: HomeBoard, catalogs: BoardCatalogs, locale: String) =
+        viewModelScope.launch { fetchSection(section, board.environmentId, catalogs, locale, feedVersion) }
 
     fun begin(board: HomeBoard) { if (!board.locked && !commits.value) drafts.value = BoardDraft(board) }
     fun discard() { if (!commits.value) drafts.value = null }

@@ -67,7 +67,7 @@ import {
 } from "@/data/hooks";
 import { qk } from "@/data/keys";
 import { dictionaries, fmt, plural } from "@/i18n";
-import { getLocalizedErrorMessage, parseAppError } from "@/lib/errors";
+import { getLocalizedErrorMessage, getLocalizedPlaybackErrorMessage, parseAppError } from "@/lib/errors";
 import {
   classifyDriveKind,
   computeProgressPercent,
@@ -544,7 +544,7 @@ function DrivembyMediaDetail({
         });
       } else {
         setPlayState("failed");
-        setPlayErrorMsg(getLocalizedErrorMessage(parsed, locale));
+        setPlayErrorMsg(getLocalizedPlaybackErrorMessage(parsed, locale));
       }
     } finally {
       window.clearTimeout(slowTimer);
@@ -1237,9 +1237,9 @@ function DrivembyMediaDetail({
           )}
 
           {playErrorMsg && (
-            <span className="text-[12px] font-medium text-danger">
+            <p role="alert" className="basis-full text-[14px] font-medium text-danger">
               {playErrorMsg}
-            </span>
+            </p>
           )}
         </div>
 
@@ -1604,7 +1604,7 @@ function DrivembyMediaDetail({
                       {/* 16:9 Still */}
                       <div className="relative aspect-video w-full overflow-hidden rounded-control border border-line bg-group">
                         <RexImage
-                          src={ep.images.primaryUrl ?? item.images.backdropUrl}
+                          src={ep.images.primaryUrl ?? ep.images.backdropUrl ?? item.images.backdropUrl}
                           alt={ep.name}
                           fallbackTitle={epNumLabel || ep.name}
                           fallbackMode="backdrop"

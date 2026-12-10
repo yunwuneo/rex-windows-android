@@ -21,6 +21,7 @@ use tracing::{debug, info, warn};
 use url::Url;
 use uuid::Uuid;
 
+use crate::drivemby::media_client::DrivembySession;
 use crate::drivemby::models::{classify_media_source, ClassifiedMediaSource, PLAYER_UA};
 use crate::drivemby::sync::{enqueue_outbox_in_tx, OutboxPlaybackPayload, SyncOutboxWorker};
 use crate::drivemby::DrivembyRegistry;
@@ -195,6 +196,32 @@ impl PlaybackCoordinator {
     /// Start playback of a Drivemby item entirely orchestrated in Rust (B1).
     pub async fn start_item(&self, req: StartItemRequest) -> AppResult<StartPlaybackResponse> {
         self.start_item_internal(req, StartOptions::default()).await
+    }
+
+    async fn resolve_resume_ticks(&self, req: &StartItemRequest, session: &DrivembySession) -> i64 {
+        if self.setting_bool("player.alwaysPlayFromStart").await {
+            return 0;
+        }
+
+        let local_state = self
+            .inner
+            .db
+            .get_user_media_state(&req.catalog_id, &req.item_id)
+            .await
+            .ok()
+            .flatten();
+        let local_ticks = local_state.as_ref().map_or(0, |s| s.position_ticks.max(0));
+        if local_state.is_some_and(|s| s.dirty_mask != 0) {
+            return local_ticks;
+        }
+
+        // A positive server position can also represent an in-progress rewatch.
+        session
+            .get_item(&req.item_id)
+            .await
+            .ok()
+            .and_then(|item| item.user_data)
+            .map_or(local_ticks, |ud| ud.playback_position_ticks.raw().max(0))
     }
 
     async fn start_item_internal(
@@ -421,15 +448,7 @@ impl PlaybackCoordinator {
                 .map(|s| Ticks::from_secs_f64(s.position).raw())
                 .unwrap_or(prior.raw()),
             (_, _, Some(ticks)) => ticks.raw().max(0),
-            _ => self
-                .inner
-                .db
-                .get_user_media_state(&req.catalog_id, &req.item_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|s| s.position_ticks.max(0))
-                .unwrap_or(0),
+            (_, _, None) => self.resolve_resume_ticks(&req, &session).await,
         };
         if let Some(fallback) = &mut options.fallback {
             fallback.request.start_ticks = Some(Ticks(start_ticks));
@@ -1968,6 +1987,110 @@ mod tests {
         .await
         .unwrap();
         (cat_id, tok_ref)
+    }
+
+    #[tokio::test]
+    async fn resume_refreshes_synced_progress_and_preserves_offline_progress() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_requests = requests.clone();
+        let (port, srv) = start_mock_http(move |req| {
+            let requests = server_requests.clone();
+            async move {
+                let path = req.uri().path().to_owned();
+                requests.lock().unwrap().push(path.clone());
+                let (item_id, played, ticks) = match path.as_str() {
+                    "/emby/Users/u1/Items/updated" => ("updated", false, 900_000_000),
+                    "/emby/Users/u1/Items/completed" => ("completed", true, 0),
+                    "/emby/Users/u1/Items/rewatch" => ("rewatch", true, 700_000_000),
+                    _ => {
+                        return http::Response::builder()
+                            .status(404)
+                            .body(Full::new(bytes::Bytes::new()))
+                            .unwrap();
+                    }
+                };
+                let body = serde_json::json!({
+                    "Id": item_id,
+                    "Type": "Movie",
+                    "RunTimeTicks": 1_000_000_000,
+                    "UserData": { "Played": played, "PlaybackPositionTicks": ticks }
+                });
+                http::Response::builder()
+                    .header("content-type", "application/json")
+                    .body(Full::new(bytes::Bytes::from(body.to_string())))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let test_prefix = format!("RexWindowsTest-{}/v1/", Uuid::new_v4().simple());
+        let secrets = crate::storage::secrets::test_store(db.clone(), test_prefix);
+        let (cat_id, tok_ref) = seed_test_catalog(&db, &secrets, port).await;
+        let seed_cat = cat_id.clone();
+        db.write(move |tx| {
+            tx.execute(
+                "INSERT INTO user_media_state (catalog_id, item_id, position_ticks, dirty_mask)
+                 VALUES (?1, 'updated', 300000000, 0), (?1, 'completed', 300000000, 0),
+                        (?1, 'rewatch', 300000000, 0), (?1, 'offline', 300000000, 0),
+                        (?1, 'dirty', 500000000, 1)",
+                [&seed_cat],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let registry = DrivembyRegistry::new(db.clone(), secrets.clone(), None).unwrap();
+        let session = registry.require_session(&cat_id).await.unwrap();
+        let sync_worker = SyncOutboxWorker::new(db.clone(), registry.clone(), None);
+        let (coord, _) = build_test_coordinator(db.clone(), secrets.clone(), registry, sync_worker);
+        let request = |item_id: &str| StartItemRequest {
+            catalog_id: cat_id.clone(),
+            item_id: item_id.into(),
+            media_source_id: None,
+            start_ticks: None,
+            title: None,
+        };
+        for (item_id, expected) in [
+            ("updated", 900_000_000),
+            ("completed", 0),
+            ("rewatch", 700_000_000),
+            ("offline", 300_000_000),
+            ("dirty", 500_000_000),
+        ] {
+            assert_eq!(
+                coord
+                    .resolve_resume_ticks(&request(item_id), &session)
+                    .await,
+                expected,
+                "{item_id}"
+            );
+        }
+        db.set_setting_raw("player.alwaysPlayFromStart".into(), "true".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            coord
+                .resolve_resume_ticks(&request("updated"), &session)
+                .await,
+            0
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                "/emby/Users/u1/Items/updated",
+                "/emby/Users/u1/Items/completed",
+                "/emby/Users/u1/Items/rewatch",
+                "/emby/Users/u1/Items/offline"
+            ]
+        );
+
+        let _ = secrets.delete(&tok_ref).await;
+        srv.abort();
+        db.close().await;
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ export type SettingsResetGroup =
   | "interface"
   | "reminders"
   | "cache"
+  | "updates"
   | "sync";
 
 export type ReducedMotionMode = "system" | "on" | "off";
@@ -884,6 +885,34 @@ export interface AboutInfoDto {
   dataDir?: string | null;
   buildChannel?: string | null;
 }
+
+export type AppUpdateChannel = "beta" | "stable";
+
+export type AppUpdateCheckResult =
+  | { status: "unconfigured" }
+  | { status: "up_to_date"; noReleaseInChannel: boolean }
+  | {
+      status: "update_available";
+      latestVersion: string;
+      notes: string | null;
+      critical: boolean;
+    }
+  | {
+      status: "server_unsupported";
+      latestVersion: string | null;
+      notes: string | null;
+      critical: boolean;
+      portalUrl: string;
+      message: string;
+    };
+
+export type AppUpdateProgressEvent = {
+  downloadedBytes: number;
+  totalBytes: number | null;
+} & (
+  | { phase: "downloading" | "verifying" | "installing" }
+  | { phase: "error"; message?: string }
+);
 
 export interface ConfigBackupExportDto {
   schemaVersion: number;

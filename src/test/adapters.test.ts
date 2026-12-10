@@ -35,6 +35,17 @@ describe("board item adapters", () => {
     });
   });
 
+  it("uses episode stills for wide cards and prefers backdrops for movies", () => {
+    const primaryUrl = "rex-img://localhost/library/film/Primary/0";
+    const backdropUrl = "rex-img://localhost/library/series/Backdrop/0";
+    const item = movie(undefined, { images: { primaryUrl, backdropUrl } });
+    const episode = { ...item, itemType: "Episode" as const };
+    expect(adaptDrivembyItem(episode, "en").backdropUrl).toBe(primaryUrl);
+    expect(adaptDrivembyItem({ ...episode, images: { backdropUrl } }, "en").backdropUrl).toBe(backdropUrl);
+    expect(adaptDrivembyItem(item, "en").backdropUrl).toBe(backdropUrl);
+    expect(adaptDrivembyItem({ ...item, images: { primaryUrl } }, "en").backdropUrl).toBe(primaryUrl);
+  });
+
   it("normalizes RexScript artwork and preserves the module reference", () => {
     const item = {
       id: "m1", type: "tmdb" as const, title: "  Signal  ", mediaType: "movie", releaseDate: "2024-02-01",

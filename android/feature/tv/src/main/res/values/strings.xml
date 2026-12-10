@@ -244,4 +244,7 @@
     <string name="tv_remind">Remind me</string>
     <string name="tv_hwdec">Hardware decoding</string>
     <string name="tv_audio_output">Audio output</string>
+    <string name="tv_catalog_edit">Edit library</string>
+    <string name="tv_catalog_logout">Sign out</string>
+    <string name="tv_share_save_and_test">Save and test</string>
 </resources>
