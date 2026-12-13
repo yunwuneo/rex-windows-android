@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tv_player_previous">Previous</string>
+    <string name="tv_player_next">Next</string>
+    <string name="tv_player_more">More</string>
+    <string name="tv_player_seek_hint">← / → Seek</string>
+    <string name="tv_player_seek_confirm">OK to seek · Back to cancel</string>
+    <string name="tv_player_seek_unavailable">Seeking unavailable</string>
+    <string name="tv_player_skip_countdown">%1$d s</string>
+    <string name="tv_player_ok">OK</string>
+    <string name="tv_player_settings">Playback options</string>
+    <string name="tv_player_adjust_hint">← / → Adjust</string>
+</resources>

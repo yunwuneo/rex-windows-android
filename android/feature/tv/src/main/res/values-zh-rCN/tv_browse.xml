@@ -1,0 +1,29 @@
+<resources>
+    <string name="tv_browse_choose_episode">选集</string>
+    <string name="tv_browse_episode_options">本集选项</string>
+    <string name="tv_browse_no_episodes">暂无分集</string>
+    <string name="tv_browse_no_credits">暂无参演作品</string>
+    <string name="tv_browse_synopsis">完整简介</string>
+    <string name="tv_browse_more">更多</string>
+    <string name="tv_browse_toggle_watchlist_add">加入待看</string>
+    <string name="tv_browse_toggle_watchlist_remove">移出待看</string>
+    <string name="tv_browse_toggle_favorite_add">加入收藏</string>
+    <string name="tv_browse_toggle_favorite_remove">取消收藏</string>
+    <string name="tv_browse_toggle_watched_add">标记为已看</string>
+    <string name="tv_browse_toggle_watched_remove">标记为未看</string>
+    <string name="tv_browse_subscribe">订阅</string>
+    <string name="tv_browse_subscribed">已保存订阅</string>
+    <string name="tv_browse_runtime">%1$d 分钟</string>
+    <string name="tv_browse_manage_modules">管理模块</string>
+    <string name="tv_browse_no_modules">此分类暂无模块</string>
+    <string name="tv_browse_add_to_home">添加到首页</string>
+    <string name="tv_browse_search_options">搜索选项</string>
+    <string name="tv_browse_ai_query">描述想看的内容</string>
+    <string name="tv_browse_search_no_sources">请连接媒体库或启用支持搜索的模块。</string>
+    <string name="tv_browse_search_edit">修改搜索</string>
+    <string name="tv_browse_results_for">“%1$s”的搜索结果</string>
+    <string name="tv_browse_search_other">其他结果</string>
+    <string name="tv_browse_search_voice_short">语音</string>
+    <string name="tv_browse_manage_history">管理历史</string>
+    <string name="tv_browse_delete_history">删除「%1$s」</string>
+</resources>

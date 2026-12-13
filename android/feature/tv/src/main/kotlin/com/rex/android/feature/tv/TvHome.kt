@@ -15,7 +15,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -35,6 +36,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+internal data class TvHomeFeedKey(val id: String, val revision: Long, val catalogs: BoardCatalogs, val locale: String)
+
 @Composable
 internal fun TvHome(environment: ViewingEnvironment?, catalogs: List<CatalogView>, sessionError: String?) {
     val workspace = LocalTvWorkspace.current
@@ -50,38 +53,83 @@ internal fun TvHome(environment: ViewingEnvironment?, catalogs: List<CatalogView
     val preferred = preferences.data?.settings?.firstOrNull { it.key == "library.defaultCatalogId" }?.value
         ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
     val boardCatalogs = catalogs.boardCatalogs(preferred)
-    var choosing by remember { mutableStateOf(false) }
+    var choosing by workspace::showBoardOptions
     var detaching by remember { mutableStateOf(false) }
     val documents = rememberTvBoardDocuments(environment?.id, board)
-    LaunchedEffect(board?.id, board?.rev, catalogs, boardCatalogs, locale) {
-        board?.let { vm.selectBoard(it, boardCatalogs, locale) }
+    val feedKey = board?.let { TvHomeFeedKey(it.id, it.rev, boardCatalogs, locale) }
+    LaunchedEffect(feedKey) {
+        if (board == null) return@LaunchedEffect
+        if (workspace.homeFeedKey != feedKey) {
+            workspace.homeFeedKey = feedKey
+            vm.selectBoard(board, boardCatalogs, locale)
+        } else {
+            // Preserve the lazy viewport and its focused card on return from a film.
+            board.sections.filter { it.visible && it.style.tvLayout == TvBoardLayout.PROGRESS }
+                .forEach { vm.retry(it, board, boardCatalogs, locale) }
+        }
     }
-    TvPage {
-        item {
-            TvTitle(board?.name ?: stringResource(R.string.tv_home), page = true)
-            TvRail(2) { index, edge ->
-                if (index == 0) TvButton(stringResource(R.string.tv_pick_board), { choosing = true }, edge, id = "home-boards")
-                else TvButton(stringResource(R.string.tv_manage_board), {
-                    if (board?.sourceUrl != null) detaching = true else board?.let(vm::begin)
-                }, edge, id = "home-manage", enabled = board != null && !board.locked)
+    val sections = board?.sections.orEmpty().filter { it.visible }
+    val populated = sections.filter { !feeds[it.sectionId]?.data?.cards.isNullOrEmpty() }
+    val waiting = state.loading || environment == null || state.data == null || sections.any {
+        val feed = feeds[it.sectionId]
+        feed == null || feed.loading && feed.data == null
+    }
+    val problem = sessionError ?: state.error?.message
+    val first = populated.firstOrNull()
+    key(board?.id) {
+        TvPage {
+            if (board != null) {
+                items(populated, key = { it.sectionId }) { section ->
+                    val feed = feeds.getValue(section.sectionId)
+                    TvBoardSection(section, feed, { vm.retry(section, board, boardCatalogs, locale) },
+                        spotlight = section == first && section.style.tvLayout !in setOf(
+                            TvBoardLayout.BANNER, TvBoardLayout.EDITORIAL, TvBoardLayout.STACK, TvBoardLayout.WALL))
+                }
             }
-            (sessionError ?: state.error?.message)?.let {
-                TvNotice(it, stringResource(R.string.tv_retry), {
+            if (first == null && problem == null) {
+                item("home-start") {
+                    if (waiting) TvCaption(stringResource(R.string.tv_loading), Modifier.padding(24.dp))
+                    else Column(Modifier.fillMaxWidth().padding(vertical = 32.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        TvTitle(board?.name ?: stringResource(R.string.tv_home), page = true)
+                        TvText(stringResource(if (catalogs.isEmpty()) R.string.tv_empty_libraries else R.string.tv_empty))
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            TvButton(stringResource(R.string.tv_libraries), { workspace.landing(TvDestination.LIBRARY) },
+                                Modifier.tvEdges(true), "home-library")
+                            TvButton(stringResource(R.string.tv_discover), { workspace.landing(TvDestination.DISCOVER) },
+                                Modifier.tvEdges(false, true), "home-discover")
+                        }
+                    }
+                }
+            }
+            if (problem != null) item("home-retry") {
+                TvNotice(problem, stringResource(R.string.tv_retry), {
                     workspace.session.refresh()
                     environment?.id?.let(vm::refresh)
                 }, "home-retry")
             }
-            if (board?.locked == true) TvCaption(stringResource(R.string.tv_locked_board))
-            if (catalogs.isEmpty()) TvNotice(stringResource(R.string.tv_empty_libraries),
-                stringResource(R.string.tv_libraries), { workspace.landing(TvDestination.LIBRARY) }, "home-library")
-            board?.lastSyncError?.let { TvNotice(it, stringResource(R.string.tv_retry), { vm.sync(board) }, "board-sync") }
-        }
-        if (board != null) items(board.sections.filter { it.visible }, key = { it.sectionId }) { section ->
-            val feed = feeds[section.sectionId] ?: UiState(loading = true)
-            TvBoardSection(section, feed, { vm.retry(section, board, boardCatalogs, locale) })
+            if (board != null) {
+                if (board.lastSyncError != null) item("board-sync") {
+                    TvNotice(board.lastSyncError.orEmpty(), stringResource(R.string.tv_retry), { vm.sync(board) }, "board-sync")
+                }
+                items(sections.filter { feeds[it.sectionId]?.error != null && it !in populated },
+                    key = { it.sectionId }) { section ->
+                    TvBoardSection(section, feeds.getValue(section.sectionId), { vm.retry(section, board, boardCatalogs, locale) })
+                }
+            }
+            if (!waiting || first != null || problem != null) item("home-options") {
+                TvButton(stringResource(R.string.tv_home_options), { choosing = true },
+                    Modifier.tvEdges(true, true), "home-boards")
+            }
         }
     }
-    if (choosing) TvDialog(stringResource(R.string.tv_pick_board), { choosing = false }) {
+    if (choosing) TvDialog(stringResource(R.string.tv_home_options), { choosing = false }) {
+        if (board?.locked == true) TvCaption(stringResource(R.string.tv_locked_board))
+        if (board != null && !board.locked) TvButton(stringResource(R.string.tv_manage_board), {
+            choosing = false
+            if (board.sourceUrl != null) detaching = true else vm.begin(board)
+        }, Modifier.fillMaxWidth(), "home-manage")
+        TvTitle(stringResource(R.string.tv_pick_board))
         if (boards.isEmpty()) TvCaption(stringResource(if (state.loading) R.string.tv_loading else R.string.tv_empty))
         boards.forEach { choice ->
             TvButton(choice.name, {
@@ -92,11 +140,11 @@ internal fun TvHome(environment: ViewingEnvironment?, catalogs: List<CatalogView
         TvButton(stringResource(R.string.tv_import_board), {
             choosing = false
             documents.import()
-        }, enabled = environment != null)
+        }, Modifier.fillMaxWidth(), enabled = environment != null)
         TvButton(stringResource(R.string.tv_export_board), {
             choosing = false
             documents.export()
-        }, enabled = board != null)
+        }, Modifier.fillMaxWidth(), enabled = board != null)
     }
     if (detaching && board != null) TvDialog(stringResource(R.string.tv_detach), { detaching = false }) {
         TvText(stringResource(R.string.tv_detach_explanation))
@@ -178,36 +226,36 @@ private fun TvBoardEditor(draft: BoardDraft, saving: Boolean) {
     val vm = LocalTvWorkspace.current.board
     val state by vm.state.collectAsState()
     var moving by remember { mutableStateOf<String?>(null) }
-    val close = { if (!saving) vm.discard() }
-    TvDialog(stringResource(R.string.tv_edit_board), close) {
+    val close = { if (!saving) { if (moving != null) moving = null else vm.discard() } }
+    TvDialog(stringResource(R.string.tv_edit_board), close, closeEnabled = !saving, footer = {
+        TvButton(stringResource(R.string.tv_save), vm::commit, enabled = draft.changed && !saving && moving == null)
+    }) {
         state.error?.let { TvCaption(it.message) }
-        TvButton(stringResource(R.string.tv_save), vm::commit, enabled = draft.changed && !saving)
+        TvCaption(stringResource(if (moving == null) R.string.tv_board_move_hint else R.string.tv_board_drop_hint))
         draft.sections.forEach { section ->
             key(section.sectionId) {
                 val id = section.sectionId
                 val active = moving == id
                 val toggle = { vm.edit { it.change(id) { old -> old.copy(visible = !old.visible) } } }
-                val label = stringResource(if (section.visible) R.string.tv_show else R.string.tv_hide)
-                TvButton("${section.title} · $label", { moving = if (active) null else id },
-                    Modifier.fillMaxWidth().onPreviewKeyEvent {
-                        val key = it.nativeKeyEvent
-                        val offset = when (key.keyCode) {
-                            KeyEvent.KEYCODE_DPAD_UP -> -1
-                            KeyEvent.KEYCODE_DPAD_DOWN -> 1
-                            else -> 0
-                        }
-                        if (!active || offset == 0) false else {
-                            if (key.action == KeyEvent.ACTION_DOWN) vm.edit { it.move(id, offset) }
-                            true
-                        }
-                    }, "edit:$id", selected = active, enabled = !saving, longClick = toggle)
-                if (active) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        TvButton(stringResource(R.string.tv_up), { vm.edit { it.move(id, -1) } }, enabled = !saving)
-                        TvButton(stringResource(R.string.tv_down), { vm.edit { it.move(id, 1) } }, enabled = !saving)
-                        TvButton(stringResource(if (section.visible) R.string.tv_hide else R.string.tv_show), toggle,
-                            enabled = !saving)
-                    }
+                val label = stringResource(if (section.visible) R.string.tv_section_visible else R.string.tv_section_hidden)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    TvButton(if (active) "↕  ${section.title}" else "${section.title} · $label",
+                        { moving = if (active) null else id },
+                        Modifier.weight(1f).focusProperties { if (active) right = FocusRequester.Cancel }
+                            .onPreviewKeyEvent {
+                                val event = it.nativeKeyEvent
+                                val offset = when (event.keyCode) {
+                                    KeyEvent.KEYCODE_DPAD_UP -> -1
+                                    KeyEvent.KEYCODE_DPAD_DOWN -> 1
+                                    else -> return@onPreviewKeyEvent false
+                                }
+                                if (!active) return@onPreviewKeyEvent false
+                                if (event.action == KeyEvent.ACTION_DOWN) vm.edit { it.move(id, offset) }
+                                true
+                            }, "edit:$id", selected = active, enabled = !saving, longClick = toggle)
+                    TvButton(stringResource(if (section.visible) R.string.tv_hide else R.string.tv_show), toggle,
+                        Modifier.width(108.dp), id = "visibility:$id", enabled = !saving && moving == null)
                 }
             }
         }
@@ -215,15 +263,18 @@ private fun TvBoardEditor(draft: BoardDraft, saving: Boolean) {
 }
 
 @Composable
-private fun TvBoardSection(section: BoardSection, feed: UiState<BoardFeed>, retry: () -> Unit) {
+private fun TvBoardSection(section: BoardSection, feed: UiState<BoardFeed>, retry: () -> Unit, spotlight: Boolean = false) {
     val workspace = LocalTvWorkspace.current
     val style = section.style.tvLayout
     val cards = feed.data?.cards.orEmpty()
-    if (style == TvBoardLayout.PROGRESS && feed.data != null && cards.isEmpty() && feed.error == null) return
+    var featuredId by rememberSaveable(section.sectionId) { mutableStateOf<String?>(null) }
     val id = section.sectionId
     fun openAll() = workspace.push(TvRoute.Collection(section.title, cards))
     Column(Modifier.fillMaxWidth().testTag(TvTags.section(section.style, id))) {
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (spotlight && cards.isNotEmpty()) {
+            TvSpotlight(cards.firstOrNull { it.focusId == featuredId } ?: cards.first(), style == TvBoardLayout.PROGRESS)
+        }
+        Row(Modifier.padding(start = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             TvTitle(section.title)
             if (feed.data?.fromCache == true) TvCaption(stringResource(R.string.tv_cached), color = LocalRexColors.current.warning)
         }
@@ -237,19 +288,6 @@ private fun TvBoardSection(section: BoardSection, feed: UiState<BoardFeed>, retr
                     stringResource(if (missing) R.string.tv_modules else R.string.tv_retry),
                     if (missing) ({ workspace.landing(TvDestination.DISCOVER) }) else retry, "$id:retry")
             }
-            feed.loading && cards.isEmpty() -> {
-                var visible by remember { mutableStateOf(false) }
-                LaunchedEffect(Unit) { delay(150); visible = true }
-                if (visible) {
-                    Row(Modifier.padding(vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                        repeat(if (style == TvBoardLayout.BANNER) 1 else 3) {
-                            Box(Modifier.weight(1f).height(if (style == TvBoardLayout.BANNER) 276.dp else 112.dp)
-                                .clip(LocalRexShapes.current.card).background(LocalRexColors.current.group))
-                        }
-                    }
-                }
-            }
-            cards.isEmpty() -> TvNotice(stringResource(R.string.tv_empty))
             style == TvBoardLayout.BANNER -> TvBanner(section, cards, workspace::open)
             style == TvBoardLayout.EDITORIAL -> TvEditorial(section, cards, workspace::open, ::openAll)
             style == TvBoardLayout.STACK -> TvStack(section, cards)
@@ -257,11 +295,15 @@ private fun TvBoardSection(section: BoardSection, feed: UiState<BoardFeed>, retr
                 val list = if (style == TvBoardLayout.COLLAGE) cards.take(8) else cards
                 val viewAll = style in setOf(TvBoardLayout.COLLAGE, TvBoardLayout.COMPACT)
                 val height = when (style) {
-                    TvBoardLayout.LIST -> 256.dp
-                    TvBoardLayout.WALL -> 608.dp
+                    TvBoardLayout.LIST -> 248.dp
+                    TvBoardLayout.WALL -> 420.dp
                     else -> 0.dp
                 }
-                TvRail(list.size + if (viewAll) 1 else 0, rows = style.focusRows, height = height) { index, edge ->
+                TvRail(list.size + if (viewAll) 1 else 0, rows = style.focusRows, height = height,
+                    key = { index -> list.getOrNull(index)?.let { "${it.focusId}:$index" } ?: "all" }) { index, boundary ->
+                    val edge = if (!spotlight) boundary else boundary.onFocusChanged {
+                        if (it.isFocused) featuredId = list.getOrNull(index)?.focusId
+                    }
                     if (index == list.size) {
                         TvButton(stringResource(R.string.tv_view_all), ::openAll, edge.width(180.dp), id = "$id:all")
                     } else {
@@ -275,13 +317,13 @@ private fun TvBoardSection(section: BoardSection, feed: UiState<BoardFeed>, retr
                                 val wide = style in setOf(TvBoardLayout.FEATURE, TvBoardLayout.BACKDROP) ||
                                     style == TvBoardLayout.COVER && section.variant == "wide"
                                 val (width, artHeight) = when (style) {
-                                    TvBoardLayout.COLLAGE -> 186.dp to 279.dp
-                                    TvBoardLayout.COVER -> if (wide) 312.dp to 176.dp else 172.dp to 258.dp
-                                    TvBoardLayout.WALL -> 152.dp to 228.dp
-                                    TvBoardLayout.FEATURE -> 448.dp to 252.dp
-                                    TvBoardLayout.BACKDROP -> 304.dp to 171.dp
+                                    TvBoardLayout.COLLAGE -> 140.dp to 210.dp
+                                    TvBoardLayout.COVER -> if (wide) 248.dp to 140.dp else 140.dp to 210.dp
+                                    TvBoardLayout.WALL -> 108.dp to 140.dp
+                                    TvBoardLayout.FEATURE -> 344.dp to 194.dp
+                                    TvBoardLayout.BACKDROP -> 248.dp to 140.dp
                                     TvBoardLayout.PERSON -> 136.dp to 112.dp
-                                    else -> if (section.variant == "large") 184.dp to 276.dp else 160.dp to 240.dp
+                                    else -> if (section.variant == "large") 156.dp to 234.dp else 132.dp to 198.dp
                                 }
                                 TvMediaCard(card, cardId, edge, width, artHeight, wide,
                                     person = style == TvBoardLayout.PERSON, feature = style == TvBoardLayout.FEATURE) { workspace.open(card) }
@@ -290,6 +332,32 @@ private fun TvBoardSection(section: BoardSection, feed: UiState<BoardFeed>, retr
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TvSpotlight(card: FeedCard, resume: Boolean) {
+    val colors = LocalRexColors.current
+    val typography = LocalRexTypography.current
+    var backdrop by remember { mutableStateOf(card.wideArtwork) }
+    LaunchedEffect(card.wideArtwork) {
+        delay(140)
+        backdrop = card.wideArtwork
+    }
+    Box(Modifier.fillMaxWidth().height(174.dp).padding(bottom = 12.dp).clip(LocalRexShapes.current.panel)) {
+        TvArtwork(backdrop, Modifier.align(Alignment.CenterEnd).fillMaxHeight().fillMaxWidth(.60f))
+        Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
+            0f to colors.page, .4f to colors.page, .68f to colors.page.copy(alpha = .72f), 1f to Color.Transparent,
+        )).background(Brush.verticalGradient(.55f to Color.Transparent, 1f to colors.page)))
+        Column(Modifier.align(Alignment.CenterStart).fillMaxWidth(.64f).padding(start = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            TvText(card.title, style = typography.page, lines = 2)
+            val info = listOfNotNull(card.episodeCardSubtitle() ?: card.localizedSubtitle(), card.year,
+                card.rating?.takeIf { it > 0 }?.let { "★ %.1f".format(it) })
+            if (info.isNotEmpty()) TvCaption(info.joinToString("  ·  "), lines = 1, color = colors.accent)
+            card.overview?.takeIf { it.isNotBlank() }?.let { TvText(it, lines = 2) }
+            if (resume) TvCaption(stringResource(R.string.tv_resume_hint), lines = 1)
         }
     }
 }
@@ -306,11 +374,11 @@ private fun TvBanner(section: BoardSection, cards: List<FeedCard>, open: (FeedCa
         if (slides.size > 1 && !reduced && !focused) while (true) { delay(6500); step(1) }
     }
     val page = LocalRexColors.current.page
-    Box(Modifier.fillMaxWidth().height(276.dp).clip(LocalRexShapes.current.panel)
-        .onFocusChanged { focused = it.hasFocus }.focusRestorer().focusGroup()) {
+    Box(Modifier.fillMaxWidth().height(234.dp).clip(LocalRexShapes.current.panel)
+        .onFocusChanged { focused = it.hasFocus }.focusGroup()) {
         TvArtwork(slide.wideArtwork, Modifier.matchParentSize())
         Box(Modifier.matchParentSize().background(Brush.horizontalGradient(listOf(page, page.copy(alpha = .88f), Color.Transparent))))
-        Column(Modifier.align(Alignment.BottomStart).padding(20.dp).widthIn(max = 480.dp),
+        Column(Modifier.align(Alignment.BottomStart).padding(16.dp).widthIn(max = 480.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp)) {
             TvText(slide.title, style = LocalRexTypography.current.page, lines = 2)
             TvCaption(listOfNotNull(slide.year, slide.rating?.let { "★ %.1f".format(it) }).joinToString(" · "))
@@ -425,12 +493,12 @@ internal fun TvResumeCard(card: FeedCard, id: String, edge: Modifier, refresh: (
             }
         }
     }
-    TvMediaCard(card, id, edge, 288.dp, 162.dp, wide = true, progress = true,
+    TvMediaCard(card, id, edge, 232.dp, 131.dp, wide = true, progress = true,
         subtitle = card.episodeCardSubtitle(), onLongClick = { menu = true }) { resume(false) }
     if (menu) TvDialog(card.title, { menu = false }) {
-        TvButton(stringResource(R.string.tv_resume), { menu = false; resume(false) })
-        TvButton(stringResource(R.string.tv_restart), { menu = false; resume(true) })
-        TvButton(stringResource(R.string.tv_details), { menu = false; workspace.open(card) })
+        TvButton(stringResource(R.string.tv_resume), { menu = false; resume(false) }, Modifier.fillMaxWidth())
+        TvButton(stringResource(R.string.tv_restart), { menu = false; resume(true) }, Modifier.fillMaxWidth())
+        TvButton(stringResource(R.string.tv_details), { menu = false; workspace.open(card) }, Modifier.fillMaxWidth())
         if (item != null) TvButton(stringResource(R.string.tv_remove_resume), {
             menu = false
             scope.launch {
@@ -441,7 +509,7 @@ internal fun TvResumeCard(card: FeedCard, id: String, edge: Modifier, refresh: (
                 })
                 if (result.error == null) refresh()
             }
-        })
+        }, Modifier.fillMaxWidth())
     }
 }
 

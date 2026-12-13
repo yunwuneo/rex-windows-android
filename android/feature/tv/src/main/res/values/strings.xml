@@ -1,5 +1,11 @@
 <resources>
     <string name="tv_home">Home</string>
+    <string name="tv_home_options">Customize home</string>
+    <string name="tv_resume_hint">OK to resume · Hold OK for more options</string>
+    <string name="tv_section_visible">Visible</string>
+    <string name="tv_section_hidden">Hidden</string>
+    <string name="tv_board_move_hint">Press OK to move a section, or Right to change visibility.</string>
+    <string name="tv_board_drop_hint">Move up or down, then press OK to finish.</string>
     <string name="tv_discover">Discover</string>
     <string name="tv_search">Search</string>
     <string name="tv_watch">Watching</string>

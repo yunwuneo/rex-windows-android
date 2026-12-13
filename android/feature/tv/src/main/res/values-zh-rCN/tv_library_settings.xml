@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tv_watch_continue_filter">继续观看</string>
+    <string name="tv_watch_resume_options_hint">长按确认键可查看播放选项。</string>
+    <string name="tv_watch_reminders_heading">更新提醒</string>
+    <string name="tv_watch_dismiss_reminder">关闭提醒</string>
+    <string name="tv_watch_remove_subscription">取消订阅</string>
+    <string name="tv_watch_remove_download">移除下载</string>
+    <string name="tv_library_add_source">添加媒体源</string>
+    <string name="tv_library_edit_share">编辑 SMB 共享</string>
+    <string name="tv_library_use_credentials">使用账号登录共享</string>
+    <string name="tv_library_manage_entry">管理 %1$s</string>
+    <string name="tv_browse_folders">文件夹</string>
+    <string name="tv_browse_titles">影片</string>
+    <string name="tv_browse_files">文件</string>
+    <string name="tv_browse_folder">文件夹</string>
+    <string name="tv_browse_page">第 %1$d 页</string>
+    <string name="tv_browse_up">上一级</string>
+    <string name="tv_browse_location">所在位置</string>
+    <string name="tv_browse_list_view">列表视图</string>
+    <string name="tv_browse_grid_view">网格视图</string>
+    <string name="tv_browse_unplayable">不支持播放</string>
+    <string name="tv_browse_sort_value">排序 · %1$s</string>
+    <string name="tv_settings_subtitles_danmu">字幕与弹幕</string>
+</resources>

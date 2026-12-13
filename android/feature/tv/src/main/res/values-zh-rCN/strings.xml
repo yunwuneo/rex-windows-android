@@ -1,5 +1,11 @@
 <resources>
     <string name="tv_home">首页</string>
+    <string name="tv_home_options">自定义首页</string>
+    <string name="tv_resume_hint">确定键续播 · 长按查看更多操作</string>
+    <string name="tv_section_visible">已显示</string>
+    <string name="tv_section_hidden">已隐藏</string>
+    <string name="tv_board_move_hint">按确定调整顺序，向右可切换显示或隐藏</string>
+    <string name="tv_board_drop_hint">按上下键移动，按确定完成排序</string>
     <string name="tv_discover">发现</string>
     <string name="tv_search">搜索</string>
     <string name="tv_watch">追剧</string>

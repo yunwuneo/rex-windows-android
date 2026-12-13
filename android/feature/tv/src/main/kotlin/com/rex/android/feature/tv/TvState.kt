@@ -50,17 +50,16 @@ internal class TvFocusStack<K> {
     fun clear() = entries.clear()
 }
 
-internal enum class TvShellBack { DISMISS, POP, COLLAPSE, HOME, FOCUS_DRAWER, CONFIRM, EXIT }
+internal enum class TvShellBack { DISMISS, POP, HOME, FOCUS_DRAWER, CONFIRM, EXIT }
 
 internal fun tvShellBack(modal: Boolean, nested: Boolean, drawer: Boolean, home: Boolean,
-                         confirm: Boolean, atHomeRoot: Boolean = false) = when {
+                         confirm: Boolean) = when {
     modal -> TvShellBack.DISMISS
-    drawer -> TvShellBack.COLLAPSE
     nested -> TvShellBack.POP
+    !drawer -> TvShellBack.FOCUS_DRAWER
     !home -> TvShellBack.HOME
     confirm -> TvShellBack.EXIT
-    atHomeRoot -> TvShellBack.CONFIRM
-    else -> TvShellBack.FOCUS_DRAWER
+    else -> TvShellBack.CONFIRM
 }
 
 /** Launchers may still disappear between the package-manager lookup and launch. */
@@ -103,9 +102,11 @@ fun isTvPlaybackHardwareKey(code: Int): Boolean = tvRemote(code) in setOf(
 )
 
 internal data class TvSeek(val position: Long, val direction: Int, val presses: Int, val lastAt: Long) {
+    fun isRecent(now: Long) = now - lastAt in 0..800
+
     companion object {
         fun step(previous: TvSeek?, direction: Int, now: Long, position: Long, duration: Long): TvSeek {
-            val streak = previous?.takeIf { it.direction == direction && now - it.lastAt in 0..800 }
+            val streak = previous?.takeIf { it.direction == direction && it.isRecent(now) }
             val presses = (streak?.presses ?: 0).coerceAtMost(7) + 1
             val seconds = when (presses) { in 1..3 -> 10; in 4..7 -> 30; else -> 60 }
             val base = previous?.position ?: position

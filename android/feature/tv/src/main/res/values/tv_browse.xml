@@ -1,0 +1,29 @@
+<resources>
+    <string name="tv_browse_choose_episode">Choose episode</string>
+    <string name="tv_browse_episode_options">Episode options</string>
+    <string name="tv_browse_no_episodes">No episodes available</string>
+    <string name="tv_browse_no_credits">No credits available</string>
+    <string name="tv_browse_synopsis">Full synopsis</string>
+    <string name="tv_browse_more">More</string>
+    <string name="tv_browse_toggle_watchlist_add">Add to Watchlist</string>
+    <string name="tv_browse_toggle_watchlist_remove">Remove from Watchlist</string>
+    <string name="tv_browse_toggle_favorite_add">Add to Favorites</string>
+    <string name="tv_browse_toggle_favorite_remove">Remove from Favorites</string>
+    <string name="tv_browse_toggle_watched_add">Mark as watched</string>
+    <string name="tv_browse_toggle_watched_remove">Mark as unwatched</string>
+    <string name="tv_browse_subscribe">Subscribe</string>
+    <string name="tv_browse_subscribed">Subscription saved</string>
+    <string name="tv_browse_runtime">%1$d min</string>
+    <string name="tv_browse_manage_modules">Manage modules</string>
+    <string name="tv_browse_no_modules">No modules in this category</string>
+    <string name="tv_browse_add_to_home">Add to Home</string>
+    <string name="tv_browse_search_options">Search options</string>
+    <string name="tv_browse_ai_query">Describe what you want to watch</string>
+    <string name="tv_browse_search_no_sources">Connect a library or enable a searchable module.</string>
+    <string name="tv_browse_search_edit">Edit search</string>
+    <string name="tv_browse_results_for">Results for %1$s</string>
+    <string name="tv_browse_search_other">Other results</string>
+    <string name="tv_browse_search_voice_short">Voice</string>
+    <string name="tv_browse_manage_history">Manage history</string>
+    <string name="tv_browse_delete_history">Remove “%1$s”</string>
+</resources>

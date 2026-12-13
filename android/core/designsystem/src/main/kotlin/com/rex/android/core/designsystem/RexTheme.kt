@@ -165,15 +165,15 @@ data class RexTypography(val tv: Boolean, val wide: Boolean = false) {
         TextStyle(fontSize = (if (tv) large else mobile).sp, lineHeight = (if (tv) largeLine else mobileLine).sp,
             fontFamily = FontFamily.SansSerif, fontWeight = weight)
     val microBadge = style(11, 14, 13, 18, FontWeight.SemiBold)
-    val caption = style(12, 18, 16, 22, FontWeight.Medium).let {
+    val caption = style(12, 18, 14, 19, FontWeight.Medium).let {
         if (tv) it else it.copy(lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None))
     }
-    val body = style(14, 21, 18, 26, FontWeight.Normal)
-    val bodyStrong = style(14, 20, 18, 24, FontWeight.SemiBold)
-    val emphasis = style(16, 22, 20, 28, FontWeight.SemiBold)
-    val section = style(20, 28, 24, 32, FontWeight.SemiBold)
-    val page = style(if (wide) 28 else 26, if (wide) 34 else 32, 32, 40, FontWeight.Bold)
-    val hero = style(if (wide) 40 else 32, if (wide) 44 else 38, 44, 50, FontWeight.Bold)
+    val body = style(14, 21, 16, 22, FontWeight.Normal)
+    val bodyStrong = style(14, 20, 16, 22, FontWeight.SemiBold)
+    val emphasis = style(16, 22, 18, 24, FontWeight.SemiBold)
+    val section = style(20, 28, 20, 26, FontWeight.SemiBold)
+    val page = style(if (wide) 28 else 26, if (wide) 34 else 32, 27, 34, FontWeight.Bold)
+    val hero = style(if (wide) 40 else 32, if (wide) 44 else 38, 36, 42, FontWeight.Bold)
         .copy(letterSpacing = (-0.01).let { (it * if (tv) 44 else if (wide) 40 else 32).sp })
     val path = caption.copy(fontFamily = FontFamily.Monospace)
 }

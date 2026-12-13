@@ -83,11 +83,12 @@ class TvStateTest {
 
     @Test fun shellBackPrefersModalDrawerAndDetailBeforeExit() {
         assertEquals(TvShellBack.DISMISS, tvShellBack(true, true, true, false, false))
-        assertEquals(TvShellBack.COLLAPSE, tvShellBack(false, true, true, false, false))
         assertEquals(TvShellBack.POP, tvShellBack(false, true, false, false, false))
-        assertEquals(TvShellBack.HOME, tvShellBack(false, false, false, false, false))
-        assertEquals(TvShellBack.CONFIRM, tvShellBack(false, false, false, true, false, atHomeRoot = true))
-        assertEquals(TvShellBack.EXIT, tvShellBack(false, false, false, true, true))
+        assertEquals(TvShellBack.FOCUS_DRAWER, tvShellBack(false, false, false, false, false))
+        assertEquals(TvShellBack.FOCUS_DRAWER, tvShellBack(false, false, false, true, true))
+        assertEquals(TvShellBack.HOME, tvShellBack(false, false, true, false, false))
+        assertEquals(TvShellBack.CONFIRM, tvShellBack(false, false, true, true, false))
+        assertEquals(TvShellBack.EXIT, tvShellBack(false, false, true, true, true))
     }
 
     @Test fun playerBackClosesDrawerCancelsSeekHidesOsdAndThenExits() {

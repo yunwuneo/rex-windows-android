@@ -4,17 +4,21 @@ package com.rex.android.feature.tv
 
 import android.view.KeyEvent
 import androidx.compose.foundation.background
-import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.rex.android.core.designsystem.*
 import com.rex.android.core.player.*
@@ -39,6 +43,48 @@ private val TvPanel.title get() = when (this) {
     TvPanel.VIDEO -> R.string.tv_video
     TvPanel.INFO -> R.string.tv_info
     else -> shortLabel
+}
+
+private val drawerSections = listOf(
+    TvPanel.EPISODES, TvPanel.SOURCE, TvPanel.SUBTITLES, TvPanel.AUDIO,
+    TvPanel.VIDEO, TvPanel.DANMU, TvPanel.SEGMENTS, TvPanel.INFO,
+)
+
+private const val DrawerClose = "player-close-drawer"
+private const val DrawerSave = "player-save"
+private const val DrawerSectionPrefix = "player-panel:"
+private val TvPanel.focusId get() = "$DrawerSectionPrefix$name"
+
+private class DrawerOptions {
+    val positions = mutableStateMapOf<String, Float>()
+    val selected = mutableStateMapOf<String, Boolean>()
+    var onFocus: (String) -> Unit = {}
+    fun inDisplayOrder() = positions.entries.sortedBy { it.value }.map { it.key }
+}
+
+private val LocalDrawerOptions = compositionLocalOf<DrawerOptions?> { null }
+
+@Composable
+private fun DrawerOptionsContent(options: DrawerOptions, onFocus: (String) -> Unit, content: @Composable () -> Unit) {
+    SideEffect { options.onFocus = onFocus }
+    CompositionLocalProvider(LocalDrawerOptions provides options) {
+        content()
+    }
+}
+
+@Composable
+private fun Modifier.drawerOption(id: String, selected: Boolean, enabled: Boolean): Modifier {
+    val options = LocalDrawerOptions.current ?: return this
+    if (!enabled) return this
+    DisposableEffect(options, id) {
+        onDispose {
+            options.positions.remove(id)
+            options.selected.remove(id)
+        }
+    }
+    SideEffect { options.selected[id] = selected }
+    return onGloballyPositioned { options.positions[id] = it.positionInParent().y }
+        .onFocusChanged { if (it.isFocused) options.onFocus(id) }
 }
 
 internal class TvAdjustments {
@@ -67,11 +113,11 @@ internal fun tvDanmuDefaults(settings: Map<String, JsonElement>) = DanmuSettings
 )
 
 @Composable
-internal fun TvPlayerDrawer(modifier: Modifier, panel: TvPanel, open: (TvPanel) -> Unit, close: () -> Unit,
+internal fun TvPlayerDrawer(modifier: Modifier, panel: TvPanel, open: (TvPanel, Boolean) -> Unit, close: () -> Unit,
                             player: PlayerViewModel, snapshot: PlayerSnapshot, media: PlaybackPresentation,
                             changes: TvAdjustments, danmu: DanmuSettings, setDanmu: (DanmuSettings) -> Unit,
-                            settings: Map<String, JsonElement>, locale: String, mpv: Boolean, focused: String,
-                            announce: (String) -> Unit) {
+                            settings: Map<String, JsonElement>, locale: String, mpv: Boolean, browse: Boolean, entry: Int,
+                            memory: TvFocusStack<TvPanel>, seek: (Long) -> Unit, announce: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val saved = stringResource(R.string.tv_saved_default)
     val tracks = snapshot.tracks
@@ -111,38 +157,102 @@ internal fun TvPlayerDrawer(modifier: Modifier, panel: TvPanel, open: (TvPanel) 
         TvPanel.INFO -> mapOf("video.enhancement" to JsonPrimitive(shader.name.lowercase()))
         else -> emptyMap()
     }
-    Box(modifier.fillMaxHeight().width(360.dp).testTag(TvTags.PLAYER_DRAWER).rexOverlaySurface(3)
+    val targets = LocalTvFocus.current
+    val options = remember(panel) { DrawerOptions() }
+    val sectionIds = drawerSections.map { it.focusId }
+    var focused by remember { mutableStateOf<String?>(null) }
+    var lastSection by remember(panel) { mutableStateOf(panel.focusId) }
+    fun contentTarget(): String {
+        val order = options.inDisplayOrder()
+        return memory.target(panel)?.takeIf { it in order }
+            ?: order.firstOrNull { options.selected[it] == true }
+            ?: order.firstOrNull()
+            ?: if (defaults.isEmpty()) DrawerClose else DrawerSave
+    }
+    fun navigate(key: TvRemote): String? {
+        val body = options.inDisplayOrder()
+        val footer = listOfNotNull(DrawerSave.takeIf { defaults.isNotEmpty() }, DrawerClose)
+        val order = body + footer.first()
+        val section = sectionIds.indexOf(focused)
+        val option = order.indexOf(focused)
+        return if (focused in footer) {
+            when (key) {
+                TvRemote.UP -> body.lastOrNull()
+                TvRemote.LEFT -> if (focused == DrawerClose && defaults.isNotEmpty()) DrawerSave else lastSection
+                TvRemote.RIGHT -> if (focused == DrawerSave) DrawerClose else null
+                else -> null
+            }
+        } else if (section >= 0) {
+            when (key) {
+                TvRemote.UP -> sectionIds.getOrNull(section - 1)
+                TvRemote.DOWN -> sectionIds.getOrNull(section + 1)
+                TvRemote.RIGHT -> contentTarget()
+                else -> null
+            }
+        } else {
+            when (key) {
+                TvRemote.UP -> order.getOrNull(option - 1)
+                TvRemote.DOWN -> order.getOrNull(option + 1)
+                TvRemote.LEFT -> lastSection
+                else -> null
+            }
+        }
+    }
+    LaunchedEffect(panel, entry) {
+        withFrameNanos { }
+        withFrameNanos { }
+        val target = if (browse) panel.focusId else contentTarget()
+        if (targets?.request(target) != true) targets?.request(panel.focusId)
+    }
+    val panelScroll = remember { mutableMapOf<TvPanel, ScrollState>() }
+    val bodyScroll = panelScroll.getOrPut(panel) { ScrollState(0) }
+    Row(modifier.padding(end = TvHorizontalSafe, top = TvVerticalSafe, bottom = TvVerticalSafe)
+        .widthIn(max = 630.dp).fillMaxWidth(.92f).fillMaxHeight().testTag(TvTags.PLAYER_DRAWER)
+        .background(colors.surface, LocalRexShapes.current.panel).rexOverlaySurface(3).padding(12.dp)
         .onPreviewKeyEvent {
             val event = it.nativeKeyEvent
-            val firstTabInRow = focused == "player-panel:${TvPanel.SOURCE}" || focused == "player-panel:${TvPanel.DANMU}"
-            val inTab = focused.startsWith("player-panel:")
-            if (event.keyCode != KeyEvent.KEYCODE_DPAD_LEFT || focused.startsWith("adjust:") || inTab && !firstTabInRow) false
-            else {
-                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) close()
-                true
-            }
-        }) {
-        Spacer(Modifier.fillMaxHeight().width(1.dp).background(colors.lineStrong))
-        val body = 10.dp
-        Column(Modifier.fillMaxSize().padding(start = 10.dp, end = TvHorizontalSafe,
-            top = TvVerticalSafe, bottom = TvVerticalSafe), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            TvTitle(stringResource(panel.title))
-            TvCaption(stringResource(R.string.tv_current_playback))
-            TvPanel.entries.chunked(4).forEach { tabs ->
-                Row(Modifier.fillMaxWidth().focusRestorer().focusGroup(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    tabs.forEachIndexed { index, tab ->
-                        TvButton(stringResource(tab.shortLabel), { open(tab) }, Modifier.weight(1f).heightIn(min = 52.dp)
-                            .focusProperties { if (index == tabs.lastIndex) right = FocusRequester.Cancel },
-                            "player-panel:$tab", selected = tab == panel)
+            val key = tvRemote(event.keyCode)
+            when (key) {
+                TvRemote.LEFT, TvRemote.RIGHT, TvRemote.UP, TvRemote.DOWN -> {
+                    if (focused?.startsWith("adjust:") == true && (key == TvRemote.LEFT || key == TvRemote.RIGHT)) {
+                        false
+                    } else {
+                        if (event.action == KeyEvent.ACTION_DOWN) navigate(key)?.let { id -> targets?.request(id) }
+                        true
                     }
                 }
+                else -> false
             }
+        }, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        Column(Modifier.widthIn(max = 180.dp).weight(.42f).fillMaxHeight().verticalScroll(rememberScrollState())
+            .padding(horizontal = 4.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            TvText(stringResource(R.string.tv_player_settings), style = LocalRexTypography.current.emphasis, lines = 2)
+            drawerSections.forEach { section ->
+                TvDrawerButton(stringResource(section.shortLabel), section.focusId,
+                    modifier = Modifier.onFocusChanged {
+                        if (it.isFocused) {
+                            focused = section.focusId
+                            lastSection = section.focusId
+                            if (section != panel) open(section, true)
+                        }
+                    }, selected = section == panel) {
+                    if (section == panel) targets?.request(contentTarget()) else open(section, false)
+                }
+            }
+        }
+        Spacer(Modifier.fillMaxHeight().width(1.dp).background(colors.lineStrong))
+        Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            TvTitle(stringResource(panel.title))
+            TvCaption(stringResource(R.string.tv_current_playback))
             key(panel) {
-                LazyColumn(Modifier.weight(1f).fillMaxWidth().focusRestorer().focusGroup(),
-                    contentPadding = PaddingValues(horizontal = 5.dp, vertical = 7.dp),
-                    verticalArrangement = Arrangement.spacedBy(body)) {
-                    item {
-                        Column(verticalArrangement = Arrangement.spacedBy(body)) {
+                CompositionLocalProvider(LocalDrawerOptions provides options) {
+                    Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(bodyScroll).padding(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        DrawerOptionsContent(options, { id ->
+                            focused = id
+                            memory.record(panel, id)
+                        }) {
                             when (panel) {
                                 TvPanel.SOURCE -> TvPlayerSources(player, media, snapshot)
                                 TvPanel.EPISODES -> TvPlayerEpisodes(player, media, close)
@@ -193,7 +303,7 @@ internal fun TvPlayerDrawer(modifier: Modifier, panel: TvPanel, open: (TvPanel) 
                                     }
                                 }
                                 TvPanel.DANMU -> {
-                                    TvBooleanSetting(stringResource(R.string.tv_danmu), "danmu-toggle", danmu.enabled) {
+                                    TvPlayerToggle(stringResource(R.string.tv_danmu), "danmu-toggle", danmu.enabled) {
                                         setDanmu(danmu.copy(enabled = it))
                                     }
                                     TvStepRow(stringResource(R.string.tv_opacity), "${(danmu.opacity * 100).roundToInt()}%", "danmu-opacity") {
@@ -202,13 +312,13 @@ internal fun TvPlayerDrawer(modifier: Modifier, panel: TvPanel, open: (TvPanel) 
                                     TvStepRow(stringResource(R.string.tv_danmu_lines), "${danmu.maxLines}", "danmu-lines") {
                                         setDanmu(danmu.copy(maxLines = (danmu.maxLines + it).coerceIn(1, 20)))
                                     }
-                                    TvBooleanSetting(stringResource(R.string.tv_danmu_scroll), "danmu-scroll", danmu.allowScroll) {
+                                    TvPlayerToggle(stringResource(R.string.tv_danmu_scroll), "danmu-scroll", danmu.allowScroll) {
                                         setDanmu(danmu.copy(allowScroll = it))
                                     }
-                                    TvBooleanSetting(stringResource(R.string.tv_danmu_top), "danmu-top", danmu.allowTop) {
+                                    TvPlayerToggle(stringResource(R.string.tv_danmu_top), "danmu-top", danmu.allowTop) {
                                         setDanmu(danmu.copy(allowTop = it))
                                     }
-                                    TvBooleanSetting(stringResource(R.string.tv_danmu_bottom), "danmu-bottom", danmu.allowBottom) {
+                                    TvPlayerToggle(stringResource(R.string.tv_danmu_bottom), "danmu-bottom", danmu.allowBottom) {
                                         setDanmu(danmu.copy(allowBottom = it))
                                     }
                                     TvDanmuSources(player, media, locale)
@@ -252,7 +362,7 @@ internal fun TvPlayerDrawer(modifier: Modifier, panel: TvPanel, open: (TvPanel) 
                                                 player.tuning(changes.tuning)
                                             }
                                         }
-                                        TvPreferenceChoice(stringResource(R.string.tv_shader), "shader", shader.name,
+                                        TvPlayerChoice(stringResource(R.string.tv_shader), "shader", shader.name,
                                             ShaderPreset.entries.map { it.name to if (it == ShaderPreset.OFF) stringResource(R.string.tv_off)
                                             else it.name.replace('_', ' ') }) {
                                             changes.shader = ShaderPreset.valueOf(it)
@@ -266,7 +376,7 @@ internal fun TvPlayerDrawer(modifier: Modifier, panel: TvPanel, open: (TvPanel) 
                                         val name = stringResource(segment.kind.tvSegmentLabel)
                                         val time = formatPlaybackTime((segment.end * 1000).toLong())
                                         TvDrawerButton("$name · $time", "skip:${segment.id}") {
-                                            player.seekTo((segment.end * 1000).toLong())
+                                            seek((segment.end * 1000).toLong())
                                             close()
                                         }
                                     }
@@ -276,10 +386,14 @@ internal fun TvPlayerDrawer(modifier: Modifier, panel: TvPanel, open: (TvPanel) 
                     }
                 }
             }
-            if (defaults.isNotEmpty()) TvDrawerButton(stringResource(R.string.tv_save_default), "player-save") {
-                scope.launch { announce(tvRequest { player.setDefaults(defaults) }.error?.message ?: saved) }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                if (defaults.isNotEmpty()) TvDrawerButton(stringResource(R.string.tv_save_default), DrawerSave,
+                    modifier = Modifier.weight(1f).onFocusChanged { if (it.isFocused) focused = DrawerSave }) {
+                    scope.launch { announce(tvRequest { player.setDefaults(defaults) }.error?.message ?: saved) }
+                }
+                TvDrawerButton(stringResource(R.string.tv_close), DrawerClose, modifier = Modifier.weight(1f)
+                    .onFocusChanged { if (it.isFocused) focused = DrawerClose }, click = close)
             }
-            TvDrawerButton(stringResource(R.string.tv_close), "player-close-drawer", click = close)
         }
     }
 }
@@ -293,7 +407,10 @@ private fun TvPlayerSources(player: PlayerViewModel, media: PlaybackPresentation
         value = if (item != null) tvRequest { player.sources(item) } else UiState()
     }
     if (sources.loading) TvCaption(stringResource(R.string.tv_loading))
-    sources.error?.let { TvNotice(it.message, stringResource(R.string.tv_retry), { retry++ }, "player-source-retry") }
+    sources.error?.let {
+        TvCaption(it.message)
+        TvDrawerButton(stringResource(R.string.tv_retry), "player-source-retry") { retry++ }
+    }
     if (!sources.loading && sources.error == null && sources.data.isNullOrEmpty() && script?.options.isNullOrEmpty()) {
         TvCaption(stringResource(R.string.tv_no_sources))
     }
@@ -344,13 +461,15 @@ private fun TvEngineSwitch(snapshot: PlayerSnapshot, mpv: Boolean, available: Bo
     val next = if (snapshot.engineKind == PlayerEngineKind.MEDIA3) PlayerEngineKind.LIBMPV else PlayerEngineKind.MEDIA3
     val supported = mpv || next != PlayerEngineKind.LIBMPV
     TvButton(stringResource(R.string.tv_switch_engine, next.tvLabel), { switch(next) },
-        Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag(TvTags.ENGINE), "engine-switch", enabled = supported && available)
+        Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag(TvTags.ENGINE)
+            .drawerOption("engine-switch", false, supported && available), "engine-switch", enabled = supported && available)
     if (!supported) TvCaption("${next.tvLabel} · ${stringResource(R.string.tv_unsupported)}")
 }
 
 @Composable
 private fun TvStepRow(label: String, value: String, id: String, update: (Int) -> Unit) {
-    TvButton("$label · $value", { update(1) }, Modifier.fillMaxWidth().heightIn(min = 52.dp).onPreviewKeyEvent {
+    TvButton("$label · $value", { update(1) }, Modifier.fillMaxWidth().heightIn(min = 52.dp)
+        .drawerOption("adjust:$id", false, true).onPreviewKeyEvent {
         val event = it.nativeKeyEvent
         val delta = when (event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT -> -1; KeyEvent.KEYCODE_DPAD_RIGHT -> 1; else -> 0 }
         if (delta == 0) false else {
@@ -361,8 +480,34 @@ private fun TvStepRow(label: String, value: String, id: String, update: (Int) ->
 }
 
 @Composable
-private fun TvDrawerButton(text: String, id: String, selected: Boolean = false, enabled: Boolean = true, click: () -> Unit) {
-    TvButton(text, click, Modifier.fillMaxWidth().heightIn(min = 52.dp), id, selected, enabled)
+private fun TvDrawerButton(text: String, id: String, modifier: Modifier = Modifier,
+                           selected: Boolean = false, enabled: Boolean = true, click: () -> Unit) {
+    TvButton(text, click, modifier.fillMaxWidth().heightIn(min = 48.dp).drawerOption(id, selected, enabled)
+        .semantics { this.selected = selected },
+        id, selected, enabled)
+}
+
+@Composable
+private fun TvPlayerToggle(label: String, id: String, value: Boolean, change: (Boolean) -> Unit) {
+    val status = stringResource(if (value) R.string.tv_on else R.string.tv_off)
+    TvDrawerButton("$label · $status", id, selected = value) { change(!value) }
+}
+
+@Composable
+private fun TvPlayerChoice(label: String, id: String, value: String, items: List<Pair<String, String>>, change: (String) -> Unit) {
+    var opened by remember { mutableStateOf(false) }
+    val current = items.firstOrNull { it.first == value }?.second ?: value
+    TvDrawerButton("$label · $current", id) { opened = true }
+    if (opened) CompositionLocalProvider(LocalDrawerOptions provides null) {
+        TvDialog(label, { opened = false }) {
+            items.forEach { (key, name) ->
+                TvDrawerButton(name, "option:$id:$key", selected = value == key) {
+                    change(key)
+                    opened = false
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -380,6 +525,7 @@ private fun TvDanmuSources(player: PlayerViewModel, media: PlaybackPresentation,
         var source by remember { mutableStateOf<String?>(null) }
         var results by remember { mutableStateOf(UiState<List<JsonObject>>()) }
         var episodes by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+        CompositionLocalProvider(LocalDrawerOptions provides null) {
         TvDialog(stringResource(R.string.tv_danmu_source), { opened = false }) {
             TvInput(stringResource(R.string.tv_query), query, { query = it }, Modifier.fillMaxWidth())
             modules.forEach { module ->
@@ -413,6 +559,7 @@ private fun TvDanmuSources(player: PlayerViewModel, media: PlaybackPresentation,
                     } }
                 }
             }
+        }
         }
     }
 }

@@ -4,18 +4,19 @@ package com.rex.android.feature.tv
 
 import android.media.AudioFormat
 import android.view.KeyEvent
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.*
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -25,20 +26,22 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.rex.android.core.designsystem.LocalRexColors
+import com.rex.android.core.designsystem.LocalRexShapes
+import com.rex.android.core.designsystem.LocalRexTypography
 import com.rex.android.core.model.ServiceConfig
 import com.rex.android.core.player.DeviceCapabilityProber
 import com.rex.android.core.player.EngineCapabilities
 import com.rex.android.feature.shared.*
 import com.rex.android.feature.shared.R as SharedR
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
 private enum class TvSettingsGroup(val label: Int) {
-    PLAYBACK(R.string.tv_playback), AV(R.string.tv_av), OVERLAYS(R.string.tv_subtitles),
+    PLAYBACK(R.string.tv_playback), AV(R.string.tv_av), OVERLAYS(R.string.tv_settings_subtitles_danmu),
     INTERFACE(R.string.tv_interface_group), CACHE(R.string.tv_cache), SERVICES(R.string.tv_services)
 }
+
+private val LocalSettingsFocus = compositionLocalOf<TvFocusTargets?> { null }
 
 internal fun Map<String, JsonElement>.tvString(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
 internal fun Map<String, JsonElement>.tvBool(key: String, default: Boolean = false) =
@@ -58,33 +61,91 @@ internal fun TvSettings() {
     val mpv = mpvAvailable()
     val values = state.data?.settings.orEmpty().associate { it.key to it.value }
     var group by rememberSaveable { mutableStateOf(TvSettingsGroup.PLAYBACK) }
-    val right = remember { FocusRequester() }
-    val left = remember { FocusRequester() }
+    val activeGroup by rememberUpdatedState(group)
+    var lastRows by rememberSaveable {
+        mutableStateOf(ArrayList(TvSettingsGroup.entries.map { "" }))
+    }
+    val rightTargets = remember {
+        TvFocusTargets { id ->
+            val index = activeGroup.ordinal
+            if (lastRows[index] != id) lastRows = ArrayList(lastRows).apply { set(index, id) }
+        }
+    }
+    val rightPane = remember { FocusRequester() }
+    val categories = remember { TvSettingsGroup.entries.map { FocusRequester() } }
+    val holder = rememberSaveableStateHolder()
+    var rightFocused by remember { mutableStateOf(false) }
+    fun enter() {
+        if (!rightTargets.request(lastRows[group.ordinal])) rightPane.tryFocus()
+    }
+    fun returnToCategory() {
+        categories[group.ordinal].tryFocus()
+    }
+    BackHandler(enabled = rightFocused, onBack = ::returnToCategory)
     LaunchedEffect(Unit) { vm.refresh() }
-    Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        LazyColumn(Modifier.width(280.dp).fillMaxHeight().testTag(TvTags.SETTINGS_LEFT)
-            .focusRestorer().focusGroup().padding(horizontal = 8.dp),
-            contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            item { TvTitle(stringResource(R.string.tv_settings), page = true) }
-            items(TvSettingsGroup.entries) { entry ->
-                val active = entry == group
-                TvButton(stringResource(entry.label), {
-                    if (active) right.tryFocus() else group = entry
-                }, Modifier.fillMaxWidth().tvEdges(true).focusProperties { this.right = right }
-                    .then(if (active) Modifier.focusRequester(left) else Modifier), "settings:$entry", selected = active)
+    Row(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        val colors = LocalRexColors.current
+        Column(Modifier.width(232.dp).fillMaxHeight().testTag(TvTags.SETTINGS_LEFT)
+            .focusGroup().verticalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            TvTitle(stringResource(R.string.tv_settings), page = true)
+            Spacer(Modifier.height(4.dp))
+            TvSettingsGroup.entries.forEachIndexed { index, entry ->
+                val selected = entry == group
+                TvTile("settings:$entry", Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .focusRequester(categories[index]).onFocusChanged { if (it.isFocused) group = entry }
+                    .tvBrowseEdges(last = false).focusProperties {
+                        up = categories.getOrNull(index - 1) ?: FocusRequester.Cancel
+                        down = categories.getOrNull(index + 1) ?: FocusRequester.Cancel
+                    }.onPreviewKeyEvent {
+                        val event = it.nativeKeyEvent
+                        if (tvRemote(event.keyCode) != TvRemote.RIGHT) false else {
+                            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) enter()
+                            true
+                        }
+                    }, selected = selected, focusedScale = 1.03f, corner = 10.dp, onClick = ::enter) {
+                    if (selected) Box(Modifier.align(Alignment.CenterStart).padding(start = 4.dp)
+                        .size(3.dp, 22.dp).background(colors.accent, LocalRexShapes.current.control))
+                    Row(Modifier.fillMaxWidth().align(Alignment.CenterStart).padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TvText(stringResource(entry.label), Modifier.weight(1f),
+                            style = LocalRexTypography.current.bodyStrong, lines = 2)
+                        if (selected) TvCaption("›", color = colors.accent)
+                    }
+                }
             }
         }
-        Spacer(Modifier.fillMaxHeight().width(1.dp).background(LocalRexColors.current.line))
-        CompositionLocalProvider(LocalTvDrawer provides left) {
-            TvPage(Modifier.weight(1f).testTag(TvTags.SETTINGS_RIGHT).focusRequester(right).focusGroup()) {
-                item {
-                    TvTitle(if (group == TvSettingsGroup.OVERLAYS)
-                        "${stringResource(R.string.tv_subtitles)} · ${stringResource(R.string.tv_danmu)}"
-                    else stringResource(group.label))
-                    state.error?.let { TvNotice(it.message, stringResource(R.string.tv_retry), vm::refresh) }
+        Spacer(Modifier.fillMaxHeight().width(1.dp).background(colors.line))
+        Column(Modifier.weight(1f).fillMaxHeight().testTag(TvTags.SETTINGS_RIGHT)
+            .focusRequester(rightPane).onFocusChanged { rightFocused = it.hasFocus }
+            .focusProperties {
+                exit = { direction ->
+                    if (direction == FocusDirection.Up || direction == FocusDirection.Down) FocusRequester.Cancel
+                    else FocusRequester.Default
                 }
-                item(group.name) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            }
+            .onPreviewKeyEvent {
+                val event = it.nativeKeyEvent
+                when (tvRemote(event.keyCode)) {
+                    TvRemote.LEFT -> {
+                        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) returnToCategory()
+                        true
+                    }
+                    TvRemote.RIGHT -> true
+                    else -> false
+                }
+            }.focusGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            TvTitle(stringResource(group.label))
+            holder.SaveableStateProvider(group.name) {
+                CompositionLocalProvider(LocalTvDrawer provides null, LocalSettingsFocus provides rightTargets) {
+                    Column(Modifier.fillMaxWidth().weight(1f).focusGroup()
+                        .verticalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        state.error?.let { error ->
+                            TvCaption(error.message, lines = 3)
+                            TvSettingControl(stringResource(R.string.tv_retry), "settings-retry", click = vm::refresh)
+                        }
                         when (group) {
                             TvSettingsGroup.PLAYBACK -> TvEngineSettings(values, vm, mpv)
                             TvSettingsGroup.AV -> TvAvSettings(values, vm, capabilities)
@@ -96,6 +157,41 @@ internal fun TvSettings() {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TvSettingControl(
+    label: String,
+    id: String,
+    value: String? = null,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    click: () -> Unit,
+) {
+    val targets = LocalSettingsFocus.current
+    if (targets == null) {
+        val text = if (value == null) label else "$label · $value"
+        TvButton(text, click, Modifier.fillMaxWidth().heightIn(min = 58.dp).tvEdges(true), id,
+            selected = selected, enabled = enabled)
+        return
+    }
+    val requester = remember(targets, id) { FocusRequester() }
+    DisposableEffect(targets, id, requester) {
+        targets.attach(id, requester)
+        onDispose { targets.detach(id, requester) }
+    }
+    val colors = LocalRexColors.current
+    TvTile(id, Modifier.fillMaxWidth().heightIn(min = 58.dp).focusRequester(requester)
+        .onFocusChanged { targets.changed(id, it.isFocused) },
+        selected = selected, enabled = enabled, focusedScale = 1.02f, corner = 10.dp, onClick = click) {
+        Row(Modifier.fillMaxWidth().align(Alignment.Center).padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            TvText(label, Modifier.weight(1f), style = LocalRexTypography.current.bodyStrong, lines = 2)
+            val status = if (enabled) value else stringResource(R.string.tv_unsupported)
+            status?.let { TvCaption(it, Modifier.widthIn(max = 188.dp), lines = 2,
+                color = if (selected) colors.accent else colors.textMuted) }
         }
     }
 }
@@ -149,6 +245,7 @@ private fun TvAvSettings(values: Map<String, JsonElement>, vm: SettingsViewModel
 
 @Composable
 private fun TvOverlaySettings(values: Map<String, JsonElement>, vm: SettingsViewModel) {
+    TvTitle(stringResource(R.string.tv_subtitles))
     TvValueSetting(R.string.tv_subtitle_size, "subtitle.fontSize", "42", values, vm,
         listOf(28, 34, 42, 50, 60).map { "$it" to "$it sp" }, numeric = true)
     val language = stringResource(R.string.tv_subtitle_language)
@@ -191,11 +288,13 @@ private fun TvCacheSettings(vm: SettingsViewModel) {
     val stats by produceState(UiState<JsonObject>(loading = true), rev) { value = tvRequest { vm.cacheStats() } }
     val cleared = stringResource(R.string.tv_cleared_cache)
     TvCaption("${stringResource(R.string.tv_cache_stats)} · ${tvBytes(stats.data?.string("totalBytes"))}")
-    stats.error?.let { TvNotice(it.message, stringResource(R.string.tv_retry), { rev++ }) }
+    if (stats.loading) TvCaption(stringResource(R.string.tv_loading))
+    stats.error?.let { TvCaption(it.message, lines = 3) }
+    TvSettingControl(stringResource(if (stats.error == null) R.string.tv_refresh else R.string.tv_retry),
+        "cache-refresh") { rev++ }
     stats.data?.get("categories").objects().forEach { entry ->
         val category = entry.string("category") ?: return@forEach
-        TvButton("$category · ${tvBytes(entry.string("sizeBytes"))}", { clear = category },
-            Modifier.fillMaxWidth().heightIn(min = 58.dp).tvEdges(true), id = "cache:$category")
+        TvSettingControl(category, "cache:$category", tvBytes(entry.string("sizeBytes"))) { clear = category }
     }
     clear?.let { category ->
         TvDialog(stringResource(R.string.tv_clear_cache), { clear = null }) {
@@ -222,12 +321,9 @@ private fun tvBytes(bytes: String?): String {
 private fun TvServiceSettings(services: List<ServiceConfig>, vm: SettingsViewModel) {
     var edit by remember { mutableStateOf<String?>(null) }
     var about by remember { mutableStateOf(false) }
-    TvButton(stringResource(R.string.tv_proxy), { edit = "reverse_proxy" }, Modifier.fillMaxWidth().heightIn(min = 58.dp)
-        .tvEdges(true), id = "settings-proxy")
-    TvButton(stringResource(R.string.tv_self_hosted), { edit = "self_hosted_sub" }, Modifier.fillMaxWidth().heightIn(min = 58.dp)
-        .tvEdges(true), id = "settings-host")
-    TvButton(stringResource(R.string.tv_about), { about = true }, Modifier.fillMaxWidth().heightIn(min = 58.dp)
-        .tvEdges(true), id = "settings-about")
+    TvSettingControl(stringResource(R.string.tv_proxy), "settings-proxy") { edit = "reverse_proxy" }
+    TvSettingControl(stringResource(R.string.tv_self_hosted), "settings-host") { edit = "self_hosted_sub" }
+    TvSettingControl(stringResource(R.string.tv_about), "settings-about") { about = true }
     edit?.let { kind ->
         val config = services.firstOrNull { it.serviceKind == kind }
         TvServiceDialog(kind, config, vm) { edit = null }
@@ -328,15 +424,10 @@ private fun TvServiceDialog(kind: String, prior: ServiceConfig?, vm: SettingsVie
     var enabled by remember { mutableStateOf(config.flag("enabled")) }
     var message by remember { mutableStateOf<String?>(null) }
     val ok = stringResource(R.string.tv_connection_ok)
-    TvDialog(title, close) {
-        TvInput(stringResource(R.string.tv_address), url, { url = it }, Modifier.fillMaxWidth())
-        TvInput(stringResource(R.string.tv_user), user, { user = it }, Modifier.fillMaxWidth())
-        TvInput(stringResource(R.string.tv_service_key), secret, { secret = it }, Modifier.fillMaxWidth(), password = true)
-        TvBooleanSetting(stringResource(R.string.tv_enable_service), "service-enabled", enabled, change = { enabled = it })
+    TvDialog(title, close, status = message, footer = {
         if (prior != null) TvButton(stringResource(R.string.tv_test_connection), {
             scope.launch { message = tvRequest { vm.testService(prior.serviceId) }.error?.message ?: ok }
         })
-        message?.let { TvText(it) }
         TvButton(stringResource(R.string.tv_save), {
             vm.service(buildJsonObject {
                 put("serviceId", prior?.serviceId ?: kind); put("serviceKind", kind)
@@ -350,6 +441,14 @@ private fun TvServiceDialog(kind: String, prior: ServiceConfig?, vm: SettingsVie
             })
             close()
         })
+    }) {
+        TvInput(stringResource(R.string.tv_address), url, { url = it }, Modifier.fillMaxWidth(), showLabel = true)
+        TvInput(stringResource(R.string.tv_user), user, { user = it }, Modifier.fillMaxWidth(), showLabel = true)
+        TvInput(stringResource(R.string.tv_service_key), secret, { secret = it }, Modifier.fillMaxWidth(),
+            password = true, showLabel = true)
+        CompositionLocalProvider(LocalSettingsFocus provides null) {
+            TvBooleanSetting(stringResource(R.string.tv_enable_service), "service-enabled", enabled, change = { enabled = it })
+        }
     }
 }
 
@@ -368,13 +467,21 @@ internal fun TvPreferenceChoice(label: String, id: String, value: String, items:
                                 active: Boolean = true, enabled: (String) -> Boolean = { true }, change: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
     val current = items.firstOrNull { it.first == value }?.second ?: value
-    TvButton("$label · $current", { open = true }, Modifier.fillMaxWidth().heightIn(min = 58.dp).tvEdges(true),
-        id, enabled = active)
+    val settingsPane = LocalSettingsFocus.current != null
+    TvSettingControl(label, id, current, enabled = active) { open = true }
     if (open) TvDialog(label, { open = false }) {
+        val selected = remember { FocusRequester() }
+        val initial = items.firstOrNull { it.first == value && enabled(it.first) }?.first
         items.forEach { (key, name) ->
+            val modifier = if (settingsPane && key == initial) Modifier.focusRequester(selected) else Modifier
             TvButton(if (enabled(key)) name else "$name · ${stringResource(R.string.tv_unsupported)}", {
-                change(key); open = false
-            }, Modifier.fillMaxWidth(), "option:$id:$key", selected = value == key, enabled = enabled(key))
+                change(key)
+                open = false
+            }, modifier.fillMaxWidth(), "option:$id:$key", selected = value == key, enabled = enabled(key))
+        }
+        if (settingsPane && initial != null) LaunchedEffect(initial) {
+            repeat(2) { withFrameNanos { } }
+            selected.tryFocus()
         }
     }
 }
@@ -382,6 +489,5 @@ internal fun TvPreferenceChoice(label: String, id: String, value: String, items:
 @Composable
 internal fun TvBooleanSetting(label: String, id: String, value: Boolean, enabled: Boolean = true, change: (Boolean) -> Unit) {
     val status = stringResource(if (value) R.string.tv_on else R.string.tv_off)
-    TvButton("$label · $status", { change(!value) }, Modifier.fillMaxWidth().heightIn(min = 58.dp).tvEdges(true),
-        id, selected = value, enabled = enabled)
+    TvSettingControl(label, id, status, selected = value, enabled = enabled) { change(!value) }
 }

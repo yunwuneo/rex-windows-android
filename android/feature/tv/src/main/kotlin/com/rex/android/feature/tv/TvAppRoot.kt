@@ -19,7 +19,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.*
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.testTag
@@ -27,12 +27,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
-import androidx.tv.material3.DrawerValue
 import androidx.tv.material3.Icon
-import androidx.tv.material3.ModalNavigationDrawer
 import androidx.tv.material3.darkColorScheme
 import androidx.tv.material3.lightColorScheme
-import androidx.tv.material3.rememberDrawerState
 import androidx.tv.material3.MaterialTheme as TvMaterialTheme
 import com.rex.android.core.designsystem.*
 import com.rex.android.core.model.*
@@ -43,9 +40,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal enum class TvDestination(val label: Int, val icon: ImageVector) {
-    HOME(R.string.tv_home, RexIcons.Home), DISCOVER(R.string.tv_discover, RexIcons.Discover),
-    SEARCH(R.string.tv_search, RexIcons.Search), WATCH(R.string.tv_watch, RexIcons.Play),
-    LIBRARY(R.string.tv_libraries, RexIcons.Library), SETTINGS(R.string.tv_settings, RexIcons.Settings)
+    SEARCH(R.string.tv_search, RexIcons.Search), HOME(R.string.tv_home, RexIcons.Home),
+    WATCH(R.string.tv_watch, RexIcons.Play), LIBRARY(R.string.tv_libraries, RexIcons.Library),
+    DISCOVER(R.string.tv_discover, RexIcons.Discover), SETTINGS(R.string.tv_settings, RexIcons.Settings)
 }
 
 internal sealed interface TvRoute {
@@ -98,6 +95,8 @@ class TvWorkspace(context: Context, internal val core: RexCoreRepository) : View
     internal var environmentId by mutableStateOf<String?>(null)
     internal var watching by mutableStateOf(WatchingPage.RESUME)
     internal var notice by mutableStateOf<TvNoticeMessage?>(null)
+    internal var showBoardOptions by mutableStateOf(false)
+    internal var homeFeedKey: TvHomeFeedKey? = null
     internal var openShareForm by mutableStateOf(false)
     internal var recentSearch by mutableStateOf<TvSearchRequest?>(null)
     internal val discarded = mutableStateListOf<Int>()
@@ -122,6 +121,8 @@ class TvWorkspace(context: Context, internal val core: RexCoreRepository) : View
     internal fun switchEnvironment(id: String) {
         environmentId = id
         notice = null
+        showBoardOptions = false
+        homeFeedKey = null
         focus.clear()
         discarded.addAll(main.values.map { it.token })
         main.clear()
@@ -206,38 +207,30 @@ private fun TvShell(workspace: TvWorkspace, session: UiState<AppSessionState>, c
     val environment = session.data?.active
     val navFocus = remember { FocusRequester() }
     val pageFocus = remember(entry.token) { FocusRequester() }
-    val drawer = rememberDrawerState(DrawerValue.Closed)
+    val undoFocus = remember { FocusRequester() }
+    var undoFocused by remember { mutableStateOf(false) }
+    val showRail = entry.route is TvRoute.Main
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
     var drawerFocused by remember { mutableStateOf(false) }
     var pageFocused by remember(entry.token) { mutableStateOf(false) }
     var environmentPicker by remember { mutableStateOf(false) }
     var exitAt by remember { mutableLongStateOf(0L) }
-    var restoring by remember(entry.token) { mutableStateOf(true) }
     var focusGeneration by remember { mutableIntStateOf(0) }
     val targets = remember(entry.token) { TvFocusTargets { workspace.focus.record(entry.token, it) } }
+    var enteringPage by remember(entry.token) { mutableStateOf(true) }
     fun restorePage() {
-        restoring = true
+        enteringPage = true
         focusGeneration++
     }
-    LaunchedEffect(entry.token, focusGeneration) {
-        val target = workspace.focus.target(entry.token)
-        // Wait for the saved lazy viewport to place its focus target.
-        repeat(4) {
-            withFrameNanos { }
-            if (targets.request(target)) {
-                restoring = false
-                return@LaunchedEffect
-            }
-        }
-        if (!drawerFocused || restoring) {
-            if (!pageFocus.tryFocus()) navFocus.tryFocus()
-        }
-        restoring = false
-    }
-    LaunchedEffect(pageFocused, drawerFocused) {
-        if (!pageFocused && !drawerFocused && !restoring) {
-            withFrameNanos { }
-            if (!pageFocused && !drawerFocused) restorePage()
-        }
+    // A loading screen may have no focusable children. Wait for registration rather
+    // than guessing how many frames the lazy viewport or a data request will take.
+    LaunchedEffect(entry.token, focusGeneration, windowFocused, targets.hasTargets, pageFocused, drawerFocused, undoFocused) {
+        if (!windowFocused || environmentPicker || undoFocused || !targets.hasTargets) return@LaunchedEffect
+        if (!enteringPage && (drawerFocused || pageFocused)) return@LaunchedEffect
+        val saved = workspace.focus.target(entry.token)
+        withFrameNanos { }
+        if (!targets.request(saved)) pageFocus.tryFocus()
+        enteringPage = false
     }
     val exitText = stringResource(R.string.tv_exit_rex)
     val pickerText = stringResource(R.string.tv_no_documents)
@@ -247,16 +240,27 @@ private fun TvShell(workspace: TvWorkspace, session: UiState<AppSessionState>, c
             consumeMessage()
         }
     }
-    LaunchedEffect(exitAt) { if (exitAt != 0L) { delay(2000); exitAt = 0 } }
+    LaunchedEffect(exitAt, drawerFocused) {
+        if (exitAt == 0L) return@LaunchedEffect
+        if (drawerFocused) delay(2000)
+        exitAt = 0
+        if (workspace.notice?.text == exitText) workspace.notice = null
+    }
     fun handleBack() {
+        if (undoFocused) {
+            workspace.notice = null
+            restorePage()
+            return
+        }
         val now = SystemClock.elapsedRealtime()
         when (tvShellBack(environmentPicker, workspace.nested, drawerFocused,
-            workspace.destination == TvDestination.HOME, exitAt > 0 && now - exitAt < 2000,
-            atHomeRoot = true)) {
+            workspace.destination == TvDestination.HOME, exitAt > 0 && now - exitAt < 2000)) {
             TvShellBack.DISMISS -> environmentPicker = false
-            TvShellBack.COLLAPSE -> restorePage()
             TvShellBack.POP -> workspace.pop()
-            TvShellBack.HOME -> workspace.landing(TvDestination.HOME)
+            TvShellBack.HOME -> {
+                workspace.landing(TvDestination.HOME)
+                restorePage()
+            }
             TvShellBack.FOCUS_DRAWER -> { navFocus.tryFocus() }
             TvShellBack.CONFIRM -> { exitAt = now; workspace.notice = TvNoticeMessage(exitText) }
             TvShellBack.EXIT -> exit()
@@ -264,8 +268,8 @@ private fun TvShell(workspace: TvWorkspace, session: UiState<AppSessionState>, c
     }
     BackHandler { handleBack() }
     val notice = workspace.notice
-    LaunchedEffect(notice) {
-        if (notice != null) {
+    LaunchedEffect(notice, undoFocused) {
+        if (notice != null && !undoFocused) {
             delay(if (notice.undo == null) 3500 else 5500)
             if (workspace.notice === notice) workspace.notice = null
         }
@@ -278,85 +282,75 @@ private fun TvShell(workspace: TvWorkspace, session: UiState<AppSessionState>, c
             else -> null
         }
         if (immersive != null && immersive.person == null) TvBackdrop(immersive)
-        Box(Modifier.fillMaxSize().testTag(TvTags.ROOT).padding(horizontal = TvHorizontalSafe, vertical = TvVerticalSafe)) {
-            ModalNavigationDrawer(
-                modifier = Modifier.fillMaxSize(), drawerState = drawer,
-                scrimBrush = SolidColor(colors.scrim.copy(alpha = .45f)),
-                drawerContent = { value ->
-                    val expanded = value == DrawerValue.Open
-                    val reduced = LocalRexReducedMotion.current
-                    val width by animateDpAsState(if (expanded) 248.dp else 76.dp,
-                        if (reduced) snap() else tween(180), label = "Navigation width")
-                    Column(Modifier.width(width).fillMaxHeight().testTag(TvTags.DRAWER)
-                        .background(if (colors.isDark) RexColors.Dark.surface else colors.surface)
-                        .onFocusChanged { drawerFocused = it.hasFocus }.focusRestorer().focusGroup()
-                        .onPreviewKeyEvent {
-                            val event = it.nativeKeyEvent
-                            if (event.keyCode != KeyEvent.KEYCODE_DPAD_RIGHT || !drawerFocused) false else {
-                                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) restorePage()
-                                true
-                            }
-                        }
-                        .verticalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        val envLabel = environment?.name ?: stringResource(R.string.tv_environment)
-                        TvNavItem(envLabel, expanded, false, id = "environment", onClick = { environmentPicker = true }) {
-                            EnvironmentAvatar(environment?.avatarId, envLabel, Modifier.size(36.dp))
-                        }
-                        TvDestination.entries.forEach { destination ->
-                            val selected = workspace.destination == destination
-                            val label = stringResource(destination.label)
-                            TvNavItem(label, expanded, selected, Modifier.then(if (selected) Modifier.focusRequester(navFocus)
-                                else Modifier), destination.name, onClick = {
-                                workspace.landing(destination)
-                                restorePage()
-                            }) { Icon(destination.icon, label, Modifier.size(22.dp), tint = colors.text) }
+        Box(Modifier.fillMaxSize().testTag(TvTags.ROOT)) {
+            Box(Modifier.fillMaxSize().padding(
+                start = if (showRail) 104.dp else TvHorizontalSafe,
+                end = TvHorizontalSafe,
+                top = TvVerticalSafe,
+                bottom = TvVerticalSafe,
+            )
+                .focusRequester(pageFocus).onFocusChanged { pageFocused = it.hasFocus }
+                .focusProperties {
+                    this.exit = { direction ->
+                        when (direction) {
+                            FocusDirection.Left -> if (showRail) navFocus else FocusRequester.Cancel
+                            FocusDirection.Down -> if (notice?.undo != null) undoFocus else FocusRequester.Cancel
+                            FocusDirection.Up, FocusDirection.Right -> FocusRequester.Cancel
+                            else -> FocusRequester.Default
                         }
                     }
-                },
-            ) {
-                Row(Modifier.fillMaxSize()) {
-                    Spacer(Modifier.width(76.dp))
-                    Box(Modifier.weight(1f).fillMaxHeight().focusRequester(pageFocus).onFocusChanged { pageFocused = it.hasFocus }
-                        .focusRestorer().focusGroup()) {
-                        CompositionLocalProvider(LocalTvDrawer provides navFocus, LocalTvFocus provides targets) {
-                            holder.SaveableStateProvider(entry.token) {
-                                key(entry.token) {
-                                    when (val route = entry.route) {
-                                        is TvRoute.Main -> when (route.destination) {
-                                            TvDestination.HOME -> TvHome(environment, catalogs, session.error?.message)
-                                            TvDestination.DISCOVER -> TvDiscover()
-                                            TvDestination.SEARCH -> TvSearch(environment, catalogs)
-                                            TvDestination.WATCH -> TvWatching(environment)
-                                            TvDestination.LIBRARY -> TvLibraries()
-                                            TvDestination.SETTINGS -> TvSettings()
-                                        }
-                                        is TvRoute.Detail -> CompositionLocalProvider(
-                                            LocalRexColors provides if (route.card.person == null) RexColors.Dark else colors,
-                                        ) { TvDetail(route.card, targets) }
-                                        is TvRoute.SavedTitle -> CompositionLocalProvider(LocalRexColors provides RexColors.Dark) {
-                                            TvSavedTitle(route, targets)
-                                        }
-                                        is TvRoute.Collection -> TvCollection(route.title, route.cards)
-                                        is TvRoute.Module -> TvModule(route.id, environment)
-                                        is TvRoute.Catalog -> TvCatalog(route)
-                                        is TvRoute.Raw -> TvRawFiles(route)
-                                    }
+                }.focusGroup()) {
+                CompositionLocalProvider(LocalTvDrawer provides navFocus.takeIf { showRail }, LocalTvFocus provides targets) {
+                    holder.SaveableStateProvider(entry.token) {
+                        key(entry.token) {
+                            when (val route = entry.route) {
+                                is TvRoute.Main -> when (route.destination) {
+                                    TvDestination.HOME -> TvHome(environment, catalogs, session.error?.message)
+                                    TvDestination.DISCOVER -> TvDiscover()
+                                    TvDestination.SEARCH -> TvSearch(environment, catalogs)
+                                    TvDestination.WATCH -> TvWatching(environment)
+                                    TvDestination.LIBRARY -> TvLibraries()
+                                    TvDestination.SETTINGS -> TvSettings()
                                 }
+                                is TvRoute.Detail -> CompositionLocalProvider(
+                                    LocalRexColors provides if (route.card.person == null) RexColors.Dark else colors,
+                                ) { TvDetail(route.card, targets) }
+                                is TvRoute.SavedTitle -> CompositionLocalProvider(LocalRexColors provides RexColors.Dark) {
+                                    TvSavedTitle(route, targets)
+                                }
+                                is TvRoute.Collection -> TvCollection(route.title, route.cards)
+                                is TvRoute.Module -> TvModule(route.id, environment)
+                                is TvRoute.Catalog -> TvCatalog(route)
+                                is TvRoute.Raw -> TvRawFiles(route)
                             }
                         }
                     }
                 }
             }
+            if (showRail) {
+                if (drawerFocused) Box(Modifier.fillMaxSize().background(colors.scrim))
+                TvNavigation(workspace.destination, environment, navFocus, drawerFocused,
+                    onFocus = {
+                        drawerFocused = it
+                        if (it) enteringPage = false
+                    },
+                    onEnvironment = { environmentPicker = true },
+                    onSelect = { destination ->
+                        workspace.landing(destination)
+                        restorePage()
+                    })
+            }
             if (notice != null) {
-                Row(Modifier.align(Alignment.BottomCenter).rexOverlaySurface(3).padding(8.dp),
+                Row(Modifier.align(Alignment.BottomCenter).padding(bottom = TvVerticalSafe).rexOverlaySurface(3).padding(8.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     TvText(notice.text, Modifier.widthIn(max = 540.dp), lines = 2)
                     notice.undo?.let { undo ->
+                        DisposableEffect(Unit) { onDispose { undoFocused = false } }
                         TvButton(notice.actionLabel ?: stringResource(R.string.tv_undo), {
                             workspace.notice = null
                             scope.launch { tvRequest { undo() }.error?.let { workspace.notice = TvNoticeMessage(it.message) } }
-                        })
+                        }, Modifier.focusRequester(undoFocus).onFocusChanged { undoFocused = it.isFocused }
+                            .focusProperties { up = pageFocus })
                     }
                 }
             }
@@ -364,7 +358,54 @@ private fun TvShell(workspace: TvWorkspace, session: UiState<AppSessionState>, c
     }
     if (environmentPicker) TvEnvironmentPicker(session.data, catalogs) {
         environmentPicker = false
-        restorePage()
+    }
+}
+
+@Composable
+private fun TvNavigation(
+    current: TvDestination, environment: ViewingEnvironment?, navFocus: FocusRequester,
+    expanded: Boolean, onFocus: (Boolean) -> Unit, onEnvironment: () -> Unit,
+    onSelect: (TvDestination) -> Unit,
+) {
+    val colors = LocalRexColors.current
+    val width by animateDpAsState(if (expanded) 250.dp else 100.dp,
+        if (LocalRexReducedMotion.current) snap() else tween(150), label = "TV navigation")
+    var hovered by remember { mutableStateOf<TvDestination?>(null) }
+    Column(Modifier.width(width).fillMaxHeight().testTag(TvTags.DRAWER)
+        .background(if (expanded) colors.surface else colors.page)
+        .onFocusChanged { onFocus(it.hasFocus) }
+        .onPreviewKeyEvent {
+            val event = it.nativeKeyEvent
+            if (event.keyCode != KeyEvent.KEYCODE_DPAD_RIGHT) false else {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) onSelect(hovered ?: current)
+                true
+            }
+        }
+        .focusProperties {
+            left = FocusRequester.Cancel
+            up = FocusRequester.Cancel
+            down = FocusRequester.Cancel
+        }.focusGroup()
+        .verticalScroll(rememberScrollState())
+        .padding(start = 40.dp, end = 8.dp, top = TvVerticalSafe + 8.dp, bottom = TvVerticalSafe + 8.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        val envLabel = environment?.name ?: stringResource(R.string.tv_environment)
+        TvNavItem(envLabel, expanded, false, Modifier.onFocusChanged { if (it.isFocused) hovered = null },
+            id = "environment", onClick = onEnvironment) {
+            EnvironmentAvatar(environment?.avatarId, envLabel, Modifier.size(32.dp))
+        }
+        Spacer(Modifier.height(8.dp))
+        TvDestination.entries.forEach { destination ->
+            val selected = current == destination
+            val label = stringResource(destination.label)
+            if (destination == TvDestination.SETTINGS) Spacer(Modifier.height(10.dp))
+            TvNavItem(label, expanded, selected, Modifier
+                .then(if (selected) Modifier.focusRequester(navFocus) else Modifier)
+                .onFocusChanged { if (it.isFocused) hovered = destination },
+                destination.name, onClick = { onSelect(destination) }) {
+                Icon(destination.icon, label, Modifier.size(23.dp), tint = LocalRexColors.current.text)
+            }
+        }
     }
 }
 
@@ -372,9 +413,9 @@ private fun TvShell(workspace: TvWorkspace, session: UiState<AppSessionState>, c
 private fun TvNavItem(label: String, expanded: Boolean, selected: Boolean, modifier: Modifier = Modifier,
                       id: String, onClick: () -> Unit, icon: @Composable () -> Unit) {
     TvTile("nav:$id", modifier.fillMaxWidth().height(48.dp), selected, focusedScale = 1.04f,
-        corner = 10.dp, onClick = onClick) {
+        corner = 12.dp, onClick = onClick, highlight = true, flat = true) {
         if (selected) Spacer(Modifier.align(Alignment.CenterStart).size(3.dp, 20.dp).background(TvFocusBlue))
-        Row(Modifier.fillMaxSize().padding(horizontal = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxSize().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(36.dp), contentAlignment = Alignment.Center) { icon() }
             if (expanded) TvText(label, Modifier.padding(start = 10.dp), LocalRexTypography.current.bodyStrong, lines = 1)
         }
@@ -392,6 +433,11 @@ private fun TvEnvironmentPicker(state: AppSessionState?, catalogs: List<CatalogV
                 id = entry.id, selected = entry.id == active?.id)
         }
         if (active != null && home.data?.environmentId == active.id) {
+            TvButton(stringResource(R.string.tv_home_options), {
+                workspace.landing(TvDestination.HOME)
+                workspace.showBoardOptions = true
+                close()
+            }, Modifier.fillMaxWidth(), id = "home-options")
             TvTitle(stringResource(R.string.tv_pick_board))
             home.data?.boards.orEmpty().forEach { board ->
                 TvButton(board.name, { workspace.session.activateBoard(active, board.id); close() },

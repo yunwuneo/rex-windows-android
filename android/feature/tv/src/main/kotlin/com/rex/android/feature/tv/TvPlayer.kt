@@ -1,29 +1,30 @@
 package com.rex.android.feature.tv
 
-import com.rex.android.feature.shared.mpvAvailable
 import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import com.rex.android.core.designsystem.*
+import com.rex.android.core.designsystem.rexOverlaySurface
 import com.rex.android.core.player.*
 import com.rex.android.feature.shared.PlayerViewModel
-import com.rex.android.feature.shared.TrickplayPreview
+import com.rex.android.feature.shared.mpvAvailable
 import kotlinx.coroutines.delay
+
+private const val IdleFocus = "player-idle"
+private const val ErrorFocus = "player-error-main"
+private const val ErrorSourceFocus = "player-error-source"
 
 @Composable
 fun TvPlayerScreen(player: PlayerViewModel, mediaId: String, active: Boolean, locale: String,
@@ -36,12 +37,15 @@ fun TvPlayerScreen(player: PlayerViewModel, mediaId: String, active: Boolean, lo
     val error by player.error.collectAsState()
     val canMpv = mpvAvailable()
     val item = media.item
-    val itemKey = item?.id ?: media.script?.item?.id ?: mediaId
+    val script = media.script
+    val itemKey = item?.id ?: script?.item?.id ?: mediaId
     val sourceId = snapshot.mediaSourceId ?: media.sourceId
-    val trickplay = if (settings.tvBool("player.timelinePreview", true)) {
-        item?.trickplay?.get(sourceId)?.values?.maxByOrNull { it.width }
-            ?: item?.trickplay?.values?.firstOrNull()?.values?.maxByOrNull { it.width }
-    } else null
+    val trickplay = remember(item, sourceId, settings) {
+        if (settings.tvBool("player.timelinePreview", true)) {
+            item?.trickplay?.get(sourceId)?.values?.maxByOrNull { it.width }
+                ?: item?.trickplay?.values?.firstOrNull()?.values?.maxByOrNull { it.width }
+        } else null
+    }
     val timeline = PlayerTimelineModel(tick.durationMs, tick.positionMs, tick.bufferedMs, item?.chapters.orEmpty(),
         snapshot.skipSegments, trickplay, item?.catalogId, item?.id, sourceId)
     val adjustments = remember(mediaId, itemKey) { TvAdjustments() }
@@ -49,41 +53,79 @@ fun TvPlayerScreen(player: PlayerViewModel, mediaId: String, active: Boolean, lo
     var danmu by remember(danmuDefault, itemKey) { mutableStateOf(danmuDefault) }
     var osd by remember { mutableStateOf(TvOsd.HIDDEN) }
     var panel by remember { mutableStateOf<TvPanel?>(null) }
+    var lastPanel by remember { mutableStateOf(TvPanel.SOURCE) }
+    var browsePanels by remember { mutableStateOf(false) }
+    var panelEntry by remember { mutableIntStateOf(0) }
+    val panelMemory = remember(mediaId, itemKey) { TvFocusStack<TvPanel>() }
+    var drawerReturn by remember { mutableStateOf(IdleFocus) }
+    var lastAction by remember { mutableStateOf(TvPlayerControl.PLAY) }
     var preview by remember(itemKey, snapshot.generation) { mutableStateOf<TvSeek?>(null) }
-    var history by remember(itemKey, snapshot.generation) { mutableStateOf<TvSeek?>(null) }
-    var heldSeek by remember(itemKey, snapshot.generation) { mutableStateOf(false) }
-    var prompt by remember { mutableStateOf<SkipPrompt?>(null) }
+    var hardwareSeek by remember(itemKey, snapshot.generation) { mutableStateOf<TvSeek?>(null) }
+    var prompt by remember(itemKey, snapshot.generation) { mutableStateOf<SkipPrompt?>(null) }
+    val machine = remember(itemKey, snapshot.generation) { SkipOverlayStateMachine() }
     var seekEpoch by remember { mutableLongStateOf(0L) }
     var interaction by remember { mutableIntStateOf(0) }
-    var explicitFocus by remember { mutableIntStateOf(0) }
-    var target by remember { mutableStateOf("player-idle") }
-    var drawerReturn by remember { mutableStateOf("player-more") }
-    var timelineFocused by remember { mutableStateOf(false) }
+    var focusRequest by remember { mutableIntStateOf(0) }
+    var target by remember { mutableStateOf(IdleFocus) }
+    var focusId by remember { mutableStateOf(IdleFocus) }
+    val targets = remember { TvFocusTargets { focusId = it } }
+    val consumedKeys = remember { mutableSetOf<Int>() }
     var backAt by remember { mutableLongStateOf(0L) }
     var notice by remember { mutableStateOf<String?>(null) }
     var noticeSerial by remember { mutableIntStateOf(0) }
-    var focusId by remember { mutableStateOf("player-idle") }
-    val targets = remember { TvFocusTargets { focusId = it } }
-    val machine = remember { SkipOverlayStateMachine() }
     val failed = error != null || snapshot.phase == PlaybackPhase.FAILED
     val shareMissing = (error?.code ?: snapshot.errorCode).orEmpty().isMissingShare()
     val alternate = if (snapshot.engineKind == PlayerEngineKind.MEDIA3) PlayerEngineKind.LIBMPV else PlayerEngineKind.MEDIA3
     val exitText = stringResource(R.string.tv_exit_player)
     val noEpisode = stringResource(R.string.tv_no_episode)
+    val skipVisible = prompt != null && preview == null
+    val episodeIndex = if (script != null) script.episodes.indexOfFirst { it.id == script.item.id }
+        else media.episodes.indexOfFirst { it.id == item?.id }
+    val episodeCount = script?.episodes?.size ?: media.episodes.size
+    val canGoPrevious = episodeIndex > 0
+    val canGoNext = episodeIndex >= 0 && episodeIndex < episodeCount - 1
+    val actions = tvPlayerActions.filter {
+        when (it) {
+            TvPlayerControl.PREVIOUS -> canGoPrevious
+            TvPlayerControl.NEXT -> canGoNext
+            else -> true
+        }
+    }
 
-    fun focus(id: String) { target = id; explicitFocus++ }
-    fun announce(text: String) { notice = text; noticeSerial++ }
-    fun show(mode: TvOsd, id: String) {
-        osd = mode
+    fun focus(id: String) {
+        target = id
+        focusRequest++
+    }
+
+    fun announce(text: String) {
+        notice = text
+        noticeSerial++
+    }
+
+    fun showControls(control: TvPlayerControl) {
+        osd = TvOsd.CONTROLS
         interaction++
-        focus(id)
+        focus(control.focusId)
     }
+
+    fun hideControls() {
+        osd = TvOsd.HIDDEN
+        focus(IdleFocus)
+    }
+
     fun seek(ms: Long) {
+        hardwareSeek = null
         seekEpoch++
-        player.coordinator.seek(ms.coerceIn(0L, tick.durationMs.coerceAtLeast(0)), snapshot.generation)
+        val duration = tick.durationMs
+        player.coordinator.seek(if (duration > 0) ms.coerceIn(0L, duration) else ms.coerceAtLeast(0L), snapshot.generation)
     }
+
     fun advanceSkip(action: SkipAction, elapsed: Long = 0) {
-        if (!snapshot.firstFrameRendered) { prompt = null; return }
+        if (!snapshot.firstFrameRendered || failed) {
+            prompt = null
+            return
+        }
+        if (preview != null && action == SkipAction.TICK) return
         val noticeMode = when (settings.tvString("player.skipAutoNotice")) {
             "none" -> SkipNotice.NONE
             "after" -> SkipNotice.AFTER
@@ -96,84 +138,119 @@ fun TvPlayerScreen(player: PlayerViewModel, mediaId: String, active: Boolean, lo
                     "credits", "outro" -> "player.skipCreditsMode"
                     else -> "player.skipClipsMode"
                 }
-                when (settings.tvString(key)) { "auto" -> SkipMode.AUTO; "manual" -> SkipMode.MANUAL; else -> SkipMode.OFF }
-            }, noticeMode, elapsed, snapshot.paused, seeking = preview != null,
+                when (settings.tvString(key)) {
+                    "auto" -> SkipMode.AUTO
+                    "manual" -> SkipMode.MANUAL
+                    else -> SkipMode.OFF
+                }
+            }, noticeMode, elapsed, snapshot.paused,
             keepManual = settings.tvBool("player.skipKeepManualAfterCancel", true), action = action)
         if (position != null) seek(position)
         prompt = machine.prompt
+        if (action != SkipAction.TICK) interaction++
     }
-    fun commit() {
+
+    fun activateSkip() {
+        val current = prompt ?: return
+        advanceSkip(if (current is SkipPrompt.Undo) SkipAction.UNDO else SkipAction.JUMP)
+    }
+
+    fun commitPreview() {
         val pending = preview ?: return
         preview = null
-        history = pending
-        seek(pending.position)
+        if (tick.durationMs > 0L) seek(pending.position)
         interaction++
     }
-    fun step(direction: Int) {
+
+    fun stepPreview(direction: Int) {
         if (tick.durationMs <= 0L) return
         val now = SystemClock.elapsedRealtime()
-        val previous = preview ?: history?.takeIf { it.direction == direction && now - it.lastAt in 0..800 }
-        preview = TvSeek.step(previous, direction, now, tick.positionMs, tick.durationMs)
-        if (osd == TvOsd.HIDDEN || osd == TvOsd.TOP) show(TvOsd.TIMELINE, "player-timeline")
-        else if (!timelineFocused) focus("player-timeline")
+        val base = preview?.takeIf { it.isRecent(now) }?.position ?: tick.positionMs
+        preview = TvSeek.step(preview, direction, now, base, tick.durationMs)
+        if (osd == TvOsd.HIDDEN || focusId != TvPlayerControl.TIMELINE.focusId) {
+            showControls(TvPlayerControl.TIMELINE)
+        } else interaction++
     }
-    fun seekKey(event: KeyEvent, direction: Int) {
-        if (event.action == KeyEvent.ACTION_DOWN) {
-            heldSeek = event.repeatCount > 0
-            step(direction)
-        } else if (event.action == KeyEvent.ACTION_UP && heldSeek) {
-            heldSeek = false
-            commit()
-        }
-    }
-    fun openPanel(next: TvPanel) {
-        if (panel == null) drawerReturn = focusId.takeIf { it.startsWith("player-control:") } ?: "player-more"
+
+    fun stepHardware(direction: Int) {
+        if (tick.durationMs <= 0L) return
+        val now = SystemClock.elapsedRealtime()
+        val recent = hardwareSeek?.takeIf { it.isRecent(now) }
+        val base = recent?.position ?: tick.positionMs
+        val next = TvSeek.step(recent, direction, now, base, tick.durationMs)
         preview = null
-        history = null
-        panel = next
-        focus("player-panel:$next")
+        seek(next.position)
+        hardwareSeek = next
+        if (panel == null && osd == TvOsd.HIDDEN) showControls(TvPlayerControl.TIMELINE)
     }
+
+    fun openPanel(next: TvPanel, browse: Boolean = false, origin: String = focusId) {
+        if (panel == null) drawerReturn = origin
+        preview = null
+        lastPanel = next
+        panel = next
+        browsePanels = browse
+        panelEntry++
+    }
+
     fun closePanel() {
         panel = null
-        if (failed) focus("player-error-main") else show(TvOsd.CONTROLS, drawerReturn)
-    }
-    fun adjacent(offset: Int) {
-        val script = media.script
-        if (script != null) {
-            val index = script.episodes.indexOfFirst { it.id == script.item.id }
-            script.episodes.getOrNull(index + offset)?.takeIf { index >= 0 }?.let {
-                player.openScriptEpisode(it)
-                return
-            }
-        } else {
-            val index = media.episodes.indexOfFirst { it.id == item?.id }
-            media.episodes.getOrNull(index + offset)?.takeIf { index >= 0 }?.let {
-                player.openCatalog(it, episodes = media.episodes)
-                return
+        when {
+            failed -> focus(if (drawerReturn == ErrorSourceFocus) ErrorSourceFocus else ErrorFocus)
+            drawerReturn == IdleFocus -> hideControls()
+            else -> {
+                val control = TvPlayerControl.entries.firstOrNull { it.focusId == drawerReturn }
+                showControls(
+                    when {
+                        (control != null && control in actions) || control == TvPlayerControl.BACK -> control
+                        control == TvPlayerControl.SKIP && skipVisible -> TvPlayerControl.SKIP
+                        control == TvPlayerControl.TIMELINE || control == TvPlayerControl.SKIP -> TvPlayerControl.TIMELINE
+                        else -> TvPlayerControl.PLAY
+                    },
+                )
             }
         }
-        announce(noEpisode)
     }
+
+    fun adjacent(offset: Int) {
+        val next = episodeIndex + offset
+        if (episodeIndex >= 0 && next in 0 until episodeCount) {
+            preview = null
+            hardwareSeek = null
+            if (script != null) player.openScriptEpisode(script.episodes[next])
+            else player.openCatalog(media.episodes[next], episodes = media.episodes)
+        } else announce(noEpisode)
+    }
+
     fun back() {
         val now = SystemClock.elapsedRealtime()
         when (tvPlayerBack(panel != null, preview != null, osd, prompt, backAt > 0 && now - backAt < 2000)) {
             TvPlayerBack.CLOSE_DRAWER -> closePanel()
-            TvPlayerBack.CANCEL_SEEK -> { preview = null; history = null; interaction++ }
-            TvPlayerBack.HIDE_OSD -> show(TvOsd.HIDDEN, "player-idle")
+            TvPlayerBack.CANCEL_SEEK -> {
+                preview = null
+                interaction++
+            }
+            TvPlayerBack.HIDE_OSD -> hideControls()
             TvPlayerBack.CANCEL_SKIP -> advanceSkip(SkipAction.CANCEL)
             TvPlayerBack.CONFIRM -> {
                 if (failed) onClose()
-                else { backAt = now; announce(exitText) }
+                else {
+                    backAt = now
+                    announce(exitText)
+                }
             }
             TvPlayerBack.EXIT -> onClose()
         }
     }
 
     fun remote(event: KeyEvent): Boolean {
+        if (!active) return false
         val key = tvRemote(event.keyCode) ?: return false
         if (key == TvRemote.BACK) return false
         val down = event.action == KeyEvent.ACTION_DOWN
         val first = down && event.repeatCount == 0
+        if (first) consumedKeys.remove(event.keyCode)
+        if (event.action == KeyEvent.ACTION_UP && consumedKeys.remove(event.keyCode)) return true
         if (down) {
             interaction++
             backAt = 0L
@@ -186,72 +263,78 @@ fun TvPlayerScreen(player: PlayerViewModel, mediaId: String, active: Boolean, lo
                         TvRemote.PAUSE -> player.coordinator.pause()
                         else -> player.toggle()
                     }
-                    if (osd == TvOsd.HIDDEN && panel == null && !failed) show(TvOsd.CONTROLS, "player-play")
+                    if (osd == TvOsd.HIDDEN && panel == null && !failed) showControls(TvPlayerControl.PLAY)
                 }
                 return true
             }
             TvRemote.MENU, TvRemote.CAPTIONS, TvRemote.NEXT, TvRemote.PREVIOUS -> {
                 if (first) when (key) {
-                    TvRemote.MENU -> if (panel != null) closePanel() else {
-                        openPanel(TvPanel.INFO)
-                        if (snapshot.firstFrameRendered && (canMpv || alternate == PlayerEngineKind.MEDIA3)) focus("engine-switch")
-                    }
+                    TvRemote.MENU -> if (panel != null) closePanel() else openPanel(TvPanel.INFO)
                     TvRemote.CAPTIONS -> openPanel(TvPanel.SUBTITLES)
                     TvRemote.NEXT -> adjacent(1)
                     TvRemote.PREVIOUS -> adjacent(-1)
-                    else -> Unit
                 }
                 return true
             }
             TvRemote.REWIND, TvRemote.FORWARD -> {
-                if (panel == null && !failed) seekKey(event, if (key == TvRemote.REWIND) -1 else 1)
+                if (down && !failed) stepHardware(if (key == TvRemote.REWIND) -1 else 1)
                 return true
             }
             else -> Unit
         }
         if (panel != null || failed) return false
-        return when (key) {
-            TvRemote.OK -> when {
-                preview != null -> { if (first) commit(); true }
-                osd == TvOsd.HIDDEN -> {
-                    if (first) {
+        val current = TvPlayerControl.entries.firstOrNull { it.focusId == focusId } ?: TvPlayerControl.PLAY
+        when (key) {
+            TvRemote.OK -> {
+                if (osd != TvOsd.HIDDEN && preview == null && event.keyCode !in consumedKeys) return false
+                if (first) {
+                    consumedKeys += event.keyCode
+                    if (preview != null) commitPreview()
+                    else {
                         val skip = tvSkipShortcut(key, osd, panel, false, prompt)
-                        if (skip != null) advanceSkip(skip) else {
-                            player.toggle()
-                            show(TvOsd.CONTROLS, "player-play")
-                        }
+                            if (skip == null) {
+                                player.toggle()
+                                showControls(TvPlayerControl.PLAY)
+                            } else advanceSkip(skip)
                     }
-                    true
                 }
-                else -> false
             }
-            TvRemote.LEFT, TvRemote.RIGHT -> {
-                if (osd == TvOsd.HIDDEN || osd == TvOsd.TIMELINE || timelineFocused) {
-                    seekKey(event, if (key == TvRemote.LEFT) -1 else 1)
-                    true
-                } else false
-            }
-            TvRemote.UP, TvRemote.DOWN -> {
-                if (osd == TvOsd.HIDDEN || osd == TvOsd.TIMELINE || osd == TvOsd.TOP && key == TvRemote.DOWN) {
-                    if (first) {
-                        commit()
-                        if (key == TvRemote.UP) show(TvOsd.TOP, "player-top")
-                        else if (osd == TvOsd.TOP) show(TvOsd.CONTROLS, "player-timeline")
-                        else show(TvOsd.CONTROLS, "player-control:${TvPanel.EPISODES}")
+            TvRemote.UP, TvRemote.DOWN, TvRemote.LEFT, TvRemote.RIGHT -> {
+                if (down) consumedKeys += event.keyCode
+                if (key == TvRemote.LEFT || key == TvRemote.RIGHT) {
+                    val scrubbing = osd == TvOsd.HIDDEN || current == TvPlayerControl.TIMELINE || preview != null
+                    if (scrubbing && (first || down && preview != null)) {
+                        if (osd == TvOsd.HIDDEN && tick.durationMs <= 0L) showControls(TvPlayerControl.TIMELINE)
+                        else stepPreview(if (key == TvRemote.LEFT) -1 else 1)
+                    } else if (first && osd == TvOsd.CONTROLS) {
+                        tvPlayerControlAfter(current, key, actions, lastAction, skipVisible)?.let { focus(it.focusId) }
                     }
-                    true
-                } else false
+                } else if (first) {
+                    if (osd == TvOsd.HIDDEN) {
+                        showControls(if (key == TvRemote.UP) TvPlayerControl.TIMELINE else TvPlayerControl.PLAY)
+                    } else {
+                        preview = null
+                        tvPlayerControlAfter(if (current == TvPlayerControl.SKIP && !skipVisible) TvPlayerControl.TIMELINE else current,
+                            key, actions, lastAction, skipVisible)?.let { focus(it.focusId) }
+                    }
+                }
             }
-            else -> false
         }
+        return true
     }
 
     val updatedRemote by rememberUpdatedState<(KeyEvent) -> Boolean>(::remote)
-    DisposableEffect(Unit) { bindKeys { updatedRemote(it) }; onDispose { bindKeys(null) } }
-    BackHandler { back() }
+    DisposableEffect(Unit) {
+        bindKeys { updatedRemote(it) }
+        onDispose { bindKeys(null) }
+    }
+    BackHandler(enabled = active) { back() }
     val skipTick by rememberUpdatedState<(Long) -> Unit>({ advanceSkip(SkipAction.TICK, it) })
     LaunchedEffect(snapshot.generation, itemKey, active) {
-        if (!active) return@LaunchedEffect
+        if (!active) {
+            consumedKeys.clear()
+            return@LaunchedEffect
+        }
         var last = SystemClock.elapsedRealtime()
         while (true) {
             delay(100)
@@ -260,162 +343,107 @@ fun TvPlayerScreen(player: PlayerViewModel, mediaId: String, active: Boolean, lo
             last = now
         }
     }
-    LaunchedEffect(preview) {
-        if (preview != null) { delay(800); commit() }
-    }
-    LaunchedEffect(osd, interaction, snapshot.paused, panel, failed, preview) {
-        if (osd != TvOsd.HIDDEN && panel == null && !failed && preview == null) {
-            delay(if (osd == TvOsd.TIMELINE) 1300 else 3500)
-            show(TvOsd.HIDDEN, "player-idle")
+    LaunchedEffect(active, osd, interaction, snapshot.phase, snapshot.paused, panel, failed, preview) {
+        if (active && osd == TvOsd.CONTROLS && panel == null && !failed && preview == null &&
+            snapshot.phase == PlaybackPhase.PLAYING && !snapshot.paused) {
+            delay(5_000)
+            hideControls()
         }
     }
     LaunchedEffect(noticeSerial) { if (notice != null) { delay(2500); notice = null } }
     LaunchedEffect(snapshot.generation) { adjustments.resetTracks() }
-    LaunchedEffect(failed, canMpv, shareMissing) {
-        if (failed && panel == null) {
+    LaunchedEffect(failed) {
+        if (failed) {
+            preview = null
             osd = TvOsd.HIDDEN
-            focus("player-error-main")
+            if (panel == null) focus(ErrorFocus)
+        } else if (panel == null && focusId.startsWith("player-error-")) showControls(TvPlayerControl.PLAY)
+    }
+    LaunchedEffect(itemKey, snapshot.generation) {
+        if (panel == null && !failed && osd == TvOsd.CONTROLS) showControls(TvPlayerControl.PLAY)
+    }
+    LaunchedEffect(focusId, actions, skipVisible, osd, panel) {
+        if (panel != null || osd != TvOsd.CONTROLS) return@LaunchedEffect
+        val control = TvPlayerControl.entries.firstOrNull { it.focusId == focusId }
+        when {
+            control != null && control in actions -> lastAction = control
+            control == TvPlayerControl.SKIP && !skipVisible -> focus(TvPlayerControl.TIMELINE.focusId)
+            control != null && control in tvPlayerActions -> focus(TvPlayerControl.PLAY.focusId)
         }
     }
-    LaunchedEffect(target, explicitFocus) {
-        repeat(4) {
+    LaunchedEffect(target, focusRequest, active, panel) {
+        if (!active || panel != null) return@LaunchedEffect
+        repeat(3) {
             withFrameNanos { }
             if (targets.request(target)) return@LaunchedEffect
         }
+        val fallback = when {
+            failed -> ErrorFocus
+            osd == TvOsd.HIDDEN -> IdleFocus
+            else -> TvPlayerControl.PLAY.focusId
+        }
+        targets.request(fallback)
     }
     CompositionLocalProvider(LocalTvFocus provides targets, LocalTvDrawer provides null) {
         Box(Modifier.fillMaxSize().background(Color.Black).onPreviewKeyEvent { remote(it.nativeKeyEvent) }) {
             if (active) RexPlayerSurfaceHost(player.coordinator, snapshot, Modifier.fillMaxSize())
-            Box(Modifier.size(1.dp).align(Alignment.TopStart).tvTarget("player-idle").focusable(panel == null && !failed))
+            if (panel == null && !failed && osd == TvOsd.HIDDEN) {
+                Box(Modifier.size(1.dp).tvTarget(IdleFocus).focusable())
+            }
             DanmuCanvas(comments, tick.positionMs, snapshot.paused, seekEpoch, danmu,
-                Modifier.fillMaxSize().padding(bottom = if (osd == TvOsd.CONTROLS) 54.dp else 0.dp))
+                Modifier.fillMaxSize().padding(bottom = if (osd == TvOsd.CONTROLS && panel == null) 152.dp else 0.dp))
             PixelDinoLoader(snapshot, settings.tvBool("player.startupLoadingAnimation", true), Modifier.align(Alignment.Center))
             StartupSpecHud(snapshot, Modifier.align(Alignment.TopStart).padding(start = TvHorizontalSafe,
-                top = TvVerticalSafe + if (osd == TvOsd.TOP) 70.dp else 0.dp),
-                enabled = osd in setOf(TvOsd.TOP, TvOsd.HIDDEN) && settings.tvBool("player.showStartupSpecHud", true))
-            if (media.title.isNotBlank() && snapshot.phase == PlaybackPhase.BUFFERING && panel == null) {
-                TvCaption(stringResource(R.string.tv_buffering),
-                    Modifier.align(Alignment.TopEnd).padding(top = TvVerticalSafe, end = TvHorizontalSafe)
-                        .rexOverlaySurface(1).padding(10.dp))
-            }
+                top = TvVerticalSafe + if (osd == TvOsd.CONTROLS) 56.dp else 0.dp),
+                enabled = panel == null && !failed && settings.tvBool("player.showStartupSpecHud", true))
             if (panel == null && !failed) {
-                if (osd == TvOsd.TOP || osd == TvOsd.CONTROLS) {
-                    Row(Modifier.align(Alignment.TopStart).padding(start = TvHorizontalSafe, top = TvVerticalSafe)
-                        .rexOverlaySurface(2).padding(8.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        TvButton(stringResource(R.string.tv_back), onClose, id = "player-top")
-                        TvText(media.title, Modifier.widthIn(max = 440.dp), LocalRexTypography.current.section, lines = 1)
-                        TvCaption(snapshot.tvEngineLabel, Modifier.testTag("player_engine_badge"))
-                    }
-                }
-                if (osd == TvOsd.TIMELINE || osd == TvOsd.CONTROLS) {
-                    Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                        .padding(horizontal = TvHorizontalSafe, vertical = TvVerticalSafe + 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TvPlayerTimeline(timeline, preview, Modifier.onFocusChanged { timelineFocused = it.isFocused }, ::commit)
-                        if (osd == TvOsd.CONTROLS) {
-                            TvPlayerActions(snapshot.paused, player::toggle, ::openPanel)
-                        }
+                if (osd == TvOsd.CONTROLS) {
+                    TvPlayerChrome(media.title, snapshot, timeline, preview, focusId, prompt.takeIf { skipVisible },
+                        episodeIndex >= 0 && episodeCount > 1, canGoPrevious, canGoNext, onClose, player::toggle,
+                        ::adjacent, { next, from -> openPanel(next, origin = from.focusId) },
+                        { openPanel(lastPanel, browse = true, origin = TvPlayerControl.MORE.focusId) },
+                        ::commitPreview, { ms -> preview = null; seek(ms); interaction++ }, ::activateSkip)
+                } else {
+                    if (snapshot.phase == PlaybackPhase.BUFFERING) TvCaption(stringResource(R.string.tv_buffering),
+                        Modifier.align(Alignment.TopEnd).padding(top = TvVerticalSafe, end = TvHorizontalSafe)
+                            .rexOverlaySurface(1).padding(10.dp))
+                    prompt?.let {
+                        TvPlayerSkipPrompt(it, Modifier.align(Alignment.BottomEnd)
+                            .padding(end = TvHorizontalSafe, bottom = TvVerticalSafe), remoteShortcut = true, ::activateSkip)
                     }
                 }
             }
             if (failed && panel == null) {
-                Column(Modifier.align(Alignment.Center).widthIn(max = 440.dp).fillMaxWidth().rexOverlaySurface(3).padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val canSwitch = alternate == PlayerEngineKind.LIBMPV && canMpv && snapshot.phase == PlaybackPhase.FAILED
+                Column(Modifier.align(Alignment.Center).padding(horizontal = TvHorizontalSafe, vertical = TvVerticalSafe)
+                    .widthIn(max = 460.dp).fillMaxWidth().rexOverlaySurface(3).verticalScroll(rememberScrollState()).padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     TvTitle(stringResource(R.string.tv_failed))
                     TvText(error?.message ?: snapshot.localizedPlaybackError().orEmpty(), lines = 4)
-                    if (shareMissing) TvButton(stringResource(R.string.tv_bind_smb), bindSmb, id = "player-error-main")
-                    else if (alternate == PlayerEngineKind.LIBMPV && canMpv && snapshot.phase == PlaybackPhase.FAILED) {
-                        TvButton(stringResource(R.string.tv_switch_engine, alternate.tvLabel), { player.switchEngine(alternate) },
-                            Modifier.testTag(TvTags.ENGINE), "player-error-main")
-                    }
-                    TvButton(stringResource(R.string.tv_retry), player::retry,
-                        id = if (shareMissing || alternate == PlayerEngineKind.LIBMPV && canMpv && snapshot.phase == PlaybackPhase.FAILED)
-                            "player-error-retry" else "player-error-main")
-                    TvButton(stringResource(R.string.tv_sources), { openPanel(TvPanel.SOURCE) }, id = "player-error-source")
-                    TvButton(stringResource(R.string.tv_back), onClose, id = "player-error-back")
+                    if (shareMissing) TvButton(stringResource(R.string.tv_bind_smb), bindSmb, Modifier.fillMaxWidth(), ErrorFocus)
+                    else if (canSwitch) TvButton(stringResource(R.string.tv_switch_engine, alternate.tvLabel),
+                        { player.switchEngine(alternate) }, Modifier.fillMaxWidth().testTag(TvTags.ENGINE), ErrorFocus)
+                    TvButton(stringResource(R.string.tv_retry), player::retry, Modifier.fillMaxWidth(),
+                        id = if (shareMissing || canSwitch) "player-error-retry" else ErrorFocus)
+                    TvButton(stringResource(R.string.tv_sources), { openPanel(TvPanel.SOURCE, origin = ErrorSourceFocus) },
+                        Modifier.fillMaxWidth(), ErrorSourceFocus)
+                    TvButton(stringResource(R.string.tv_back), onClose, Modifier.fillMaxWidth(), "player-error-back")
                 }
             }
-            prompt?.takeIf { !failed && preview == null }?.let { current ->
-                val right = if (panel != null) 376.dp else TvHorizontalSafe
-                val bottom = if (osd == TvOsd.CONTROLS && panel == null) 148.dp else 36.dp
-                TvSkipPrompt(current, Modifier.align(Alignment.BottomEnd).padding(end = right, bottom = bottom),
-                    focusable = osd == TvOsd.CONTROLS && panel == null) {
-                    advanceSkip(if (current is SkipPrompt.Undo) SkipAction.UNDO else SkipAction.JUMP)
-                }
+            panel?.let { activePanel ->
+                Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = .44f)))
+                TvPlayerDrawer(Modifier.align(Alignment.CenterEnd), activePanel, { next, stay -> openPanel(next, browse = stay) }, ::closePanel,
+                    player, snapshot, media, adjustments, danmu, { danmu = it }, settings, locale, canMpv,
+                    browsePanels, panelEntry, panelMemory, ::seek, ::announce)
             }
             val feedback = notice ?: snapshot.warning
-            if (feedback != null && !failed) TvCaption(feedback, Modifier.align(Alignment.TopEnd)
-                .padding(top = TvVerticalSafe + 44.dp, end = if (panel == null) TvHorizontalSafe else 376.dp)
-                .widthIn(max = 380.dp).rexOverlaySurface(2).padding(8.dp))
-            panel?.let { activePanel ->
-                TvPlayerDrawer(Modifier.align(Alignment.CenterEnd), activePanel, ::openPanel, ::closePanel,
-                    player, snapshot, media, adjustments, danmu, { danmu = it }, settings, locale, canMpv, focusId, ::announce)
-            }
+            if (feedback != null && (!failed || panel != null)) TvCaption(feedback,
+                Modifier.align(if (panel == null) Alignment.TopEnd else Alignment.BottomStart)
+                    .padding(start = TvHorizontalSafe, end = TvHorizontalSafe, bottom = TvVerticalSafe,
+                        top = TvVerticalSafe + if (osd == TvOsd.CONTROLS && panel == null) 58.dp else 0.dp)
+                    .widthIn(max = if (panel == null) 360.dp else 208.dp)
+                    .rexOverlaySurface(2).padding(10.dp), lines = 3)
         }
-    }
-}
-
-@Composable
-private fun TvPlayerActions(paused: Boolean, toggle: () -> Unit, open: (TvPanel) -> Unit) {
-    val panels = listOf(TvPanel.EPISODES, TvPanel.SOURCE, TvPanel.SUBTITLES, TvPanel.AUDIO, TvPanel.DANMU)
-    TvRail(panels.size + 2, Modifier.rexOverlaySurface(3)) { index, edge ->
-        when (index) {
-            0 -> TvButton(stringResource(if (paused) R.string.tv_play else R.string.tv_pause), toggle, edge, "player-play")
-            panels.size + 1 -> TvButton(stringResource(R.string.tv_more), { open(TvPanel.INFO) }, edge, "player-more")
-            else -> {
-                val panel = panels[index - 1]
-                TvButton(stringResource(panel.shortLabel), { open(panel) }, edge, "player-control:$panel")
-            }
-        }
-    }
-}
-
-@Composable
-private fun TvPlayerTimeline(model: PlayerTimelineModel, preview: TvSeek?, modifier: Modifier, commit: () -> Unit) {
-    val current = preview?.position ?: model.positionMs
-    val label = stringResource(R.string.tv_timeline)
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val width = maxWidth
-        TvTile("player-timeline", modifier.fillMaxWidth().testTag(TvTags.TIMELINE)
-            .semantics { contentDescription = label }, focusedScale = 1f, onClick = commit) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TvCaption(formatPlaybackTime(current), lines = 1)
-                PlayerTimeline(model.copy(positionMs = current), {}, Modifier.weight(1f))
-                TvCaption("-${formatPlaybackTime((model.durationMs - current).coerceAtLeast(0))}", lines = 1)
-            }
-        }
-        if (preview != null) {
-            val previewWidth = 192.dp.coerceAtMost(width)
-            val offset = (width * model.fraction(current) - previewWidth / 2).coerceIn(0.dp, (width - previewWidth).coerceAtLeast(0.dp))
-            val tile = model.trickplayAt(current)
-            Column(Modifier.offset(x = offset, y = if (tile == null) (-48).dp else (-144).dp)
-                .width(previewWidth).rexOverlaySurface(2), horizontalAlignment = Alignment.CenterHorizontally) {
-                tile?.let { Box(Modifier.size(previewWidth, 108.dp), contentAlignment = Alignment.Center) { TrickplayPreview(it) } }
-                TvText(listOfNotNull(formatPlaybackTime(current), model.chapterAt(current)?.name).joinToString(" · "),
-                    Modifier.padding(5.dp), lines = 1)
-            }
-        }
-    }
-}
-
-@Composable
-private fun TvSkipPrompt(prompt: SkipPrompt, modifier: Modifier, focusable: Boolean, click: () -> Unit) {
-    val remaining = when (prompt) {
-        is SkipPrompt.Countdown -> " · ${(prompt.remainingMs + 999) / 1000}s"
-        is SkipPrompt.Manual -> " · ${formatPlaybackTime(((prompt.segment.end - prompt.segment.start) * 1000).toLong())}"
-        is SkipPrompt.Undo -> ""
-    }
-    val label = if (prompt is SkipPrompt.Undo) stringResource(R.string.tv_skip_undo)
-        else stringResource(R.string.tv_skip_segment, stringResource(prompt.segment.kind.tvSegmentLabel))
-    val cancel = if (prompt is SkipPrompt.Countdown) " · ${stringResource(R.string.tv_skip_cancel)}" else ""
-    Row(modifier.testTag(TvTags.SKIP).rexOverlaySurface(2).padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        TvCaption("OK", Modifier.background(TvFocusBlue, LocalRexShapes.current.control).padding(horizontal = 8.dp, vertical = 5.dp),
-            color = RexColors.Dark.onAccent)
-        if (focusable) TvButton(label + remaining + cancel, click, id = "player-skip")
-        else TvText(label + remaining + cancel, Modifier.padding(vertical = 8.dp), lines = 1)
     }
 }
 

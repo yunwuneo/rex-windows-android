@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tv_player_previous">上一集</string>
+    <string name="tv_player_next">下一集</string>
+    <string name="tv_player_more">更多</string>
+    <string name="tv_player_seek_hint">← / → 调整进度</string>
+    <string name="tv_player_seek_confirm">确认跳转 · 返回取消</string>
+    <string name="tv_player_seek_unavailable">当前无法调整进度</string>
+    <string name="tv_player_skip_countdown">%1$d 秒</string>
+    <string name="tv_player_ok">确认</string>
+    <string name="tv_player_settings">播放选项</string>
+    <string name="tv_player_adjust_hint">← / → 调整</string>
+</resources>

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tv_watch_continue_filter">Continue</string>
+    <string name="tv_watch_resume_options_hint">Hold OK for playback options.</string>
+    <string name="tv_watch_reminders_heading">Episode reminders</string>
+    <string name="tv_watch_dismiss_reminder">Dismiss reminder</string>
+    <string name="tv_watch_remove_subscription">Remove subscription</string>
+    <string name="tv_watch_remove_download">Remove download</string>
+    <string name="tv_library_add_source">Add source</string>
+    <string name="tv_library_edit_share">Edit SMB share</string>
+    <string name="tv_library_use_credentials">Sign in to this share</string>
+    <string name="tv_library_manage_entry">Manage %1$s</string>
+    <string name="tv_browse_folders">Folders</string>
+    <string name="tv_browse_titles">Titles</string>
+    <string name="tv_browse_files">Files</string>
+    <string name="tv_browse_folder">Folder</string>
+    <string name="tv_browse_page">Page %1$d</string>
+    <string name="tv_browse_up">Parent folder</string>
+    <string name="tv_browse_location">Location</string>
+    <string name="tv_browse_list_view">List view</string>
+    <string name="tv_browse_grid_view">Grid view</string>
+    <string name="tv_browse_unplayable">Unsupported file</string>
+    <string name="tv_browse_sort_value">Sort · %1$s</string>
+    <string name="tv_settings_subtitles_danmu">Subtitles and danmu</string>
+</resources>

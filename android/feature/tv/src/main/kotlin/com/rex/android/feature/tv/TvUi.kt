@@ -30,7 +30,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -41,6 +41,8 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -70,7 +72,8 @@ internal val LocalTvDrawer = compositionLocalOf<FocusRequester?> { null }
 internal val LocalTvFocus = compositionLocalOf<TvFocusTargets?> { null }
 
 internal class TvFocusTargets(private val onFocus: (String) -> Unit) {
-    private val targets = mutableMapOf<String, FocusRequester>()
+    private val targets = mutableStateMapOf<String, FocusRequester>()
+    val hasTargets get() = targets.isNotEmpty()
     private var focused: String? = null
     fun attach(id: String, target: FocusRequester) { targets[id] = target }
     fun detach(id: String, target: FocusRequester) { if (targets[id] == target) targets.remove(id) }
@@ -101,7 +104,10 @@ internal fun Modifier.tvTarget(id: String): Modifier {
 
 private val TvPivot = object : BringIntoViewSpec {
     override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
-        val anchor = (containerSize * .32f).coerceAtMost((containerSize - size).coerceAtLeast(0f))
+        // Keep the frame still while moving across a fully visible row.
+        val margin = (size * .04f).coerceAtMost(((containerSize - size) / 2f).coerceAtLeast(0f))
+        if (offset >= margin && offset + size <= containerSize - margin) return 0f
+        val anchor = (containerSize * .32f).coerceAtMost((containerSize - size - margin).coerceAtLeast(0f))
         return offset - anchor
     }
 }
@@ -109,9 +115,9 @@ private val TvPivot = object : BringIntoViewSpec {
 @Composable
 internal fun TvPage(modifier: Modifier = Modifier, content: LazyListScope.() -> Unit) {
     CompositionLocalProvider(LocalBringIntoViewSpec provides TvPivot) {
-        LazyColumn(modifier.fillMaxSize().focusRestorer().focusGroup(),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            contentPadding = PaddingValues(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 16.dp),
+        LazyColumn(modifier.fillMaxSize().focusGroup(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(start = 8.dp, top = 6.dp, end = 8.dp, bottom = 18.dp),
             content = content)
     }
 }
@@ -134,7 +140,7 @@ internal fun TvTitle(text: String, page: Boolean = false) =
 internal fun Modifier.tvEdges(first: Boolean, last: Boolean = false): Modifier {
     val drawer = LocalTvDrawer.current
     return focusProperties {
-        if (first && drawer != null) left = drawer
+        if (first) left = drawer ?: FocusRequester.Cancel
         if (last) right = FocusRequester.Cancel
     }
 }
@@ -143,6 +149,7 @@ internal fun Modifier.tvEdges(first: Boolean, last: Boolean = false): Modifier {
 internal fun TvTile(
     id: String, modifier: Modifier = Modifier, selected: Boolean = false, enabled: Boolean = true,
     focusedScale: Float = 1.06f, corner: Dp = 14.dp, onLongClick: (() -> Unit)? = null, onClick: () -> Unit,
+    highlight: Boolean = false, flat: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val colors = LocalRexColors.current
@@ -160,29 +167,33 @@ internal fun TvTile(
             true
         }
     }
+    val filled = focused && highlight
     val background = when {
-        selected || focused && reduced -> colors.accentSoft
-        else -> if (colors.isDark) RexColors.Dark.surface else colors.surface
+        filled -> colors.accent
+        selected || focused -> colors.accentSoft
+        flat -> Color.Transparent
+        else -> colors.surface
     }
     Box(modifier.tvTarget(id).testTag(TvTags.card(id)).onFocusChanged { focused = it.isFocused }
-        .then(menu)
+        .then(menu).zIndex(if (focused) 1f else 0f)
+        .semantics { this.selected = selected }
         .graphicsLayer { scaleX = scale; scaleY = scale; alpha = if (enabled) 1f else .55f }
-        .shadow(if (focused && !reduced) 12.dp else 0.dp, shape, clip = false)
         .clip(shape).background(background)
         .combinedClickable(enabled = enabled, role = Role.Button, onClick = onClick, onLongClick = onLongClick)) {
-        content()
-        Box(Modifier.matchParentSize().border(if (focused) if (reduced) 3.dp else 2.5.dp else 1.dp,
-            if (focused) TvFocusBlue else colors.line, shape))
-        if (focused && !reduced) Box(Modifier.matchParentSize().padding(2.5.dp)
-            .border(2.dp, RexColors.Dark.page, androidx.compose.foundation.shape.RoundedCornerShape(corner - 2.dp)))
+        val foreground = if (filled) colors.copy(text = colors.onAccent, textMuted = colors.onAccent) else colors
+        CompositionLocalProvider(LocalRexColors provides foreground) { content() }
+        if (focused && !filled) {
+            Box(Modifier.matchParentSize().border(3.dp, colors.accent, shape).padding(3.dp)
+                .border(1.5.dp, colors.page, androidx.compose.foundation.shape.RoundedCornerShape(corner - 3.dp)))
+        }
     }
 }
 
 @Composable
 internal fun TvButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, id: String = text,
                       selected: Boolean = false, enabled: Boolean = true, longClick: (() -> Unit)? = null) {
-    TvTile(id, modifier.heightIn(min = 48.dp), selected, enabled, 1.04f, 10.dp, longClick, onClick) {
-        TvText(text, Modifier.align(Alignment.CenterStart).padding(horizontal = 12.dp, vertical = 8.dp),
+    TvTile(id, modifier.heightIn(min = 44.dp), selected, enabled, 1.025f, 10.dp, longClick, onClick, highlight = true) {
+        TvText(text, Modifier.align(Alignment.Center).padding(horizontal = 14.dp, vertical = 8.dp),
             LocalRexTypography.current.bodyStrong, lines = 2)
     }
 }
@@ -191,15 +202,15 @@ internal fun TvButton(text: String, onClick: () -> Unit, modifier: Modifier = Mo
 internal fun TvRail(count: Int, modifier: Modifier = Modifier, rows: Int = 1, height: Dp = Dp.Unspecified,
                     key: ((Int) -> Any)? = null, content: @Composable (Int, Modifier) -> Unit) {
     if (count == 0) return
-    val rail = modifier.fillMaxWidth().focusRestorer().focusGroup()
-    val padding = PaddingValues(horizontal = 10.dp, vertical = 14.dp)
+    val rail = modifier.fillMaxWidth().focusGroup()
+    val padding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
     if (rows == 1) {
-        LazyRow(rail, contentPadding = padding, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+        LazyRow(rail, contentPadding = padding, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             items(count, key) { index -> content(index, Modifier.tvEdges(index == 0, index == count - 1)) }
         }
     } else {
         LazyHorizontalGrid(GridCells.Fixed(rows), rail.height(height), contentPadding = padding,
-            horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             items(count, key) { index ->
                 content(index, Modifier.tvEdges(index < rows, index / rows == (count - 1) / rows))
             }
@@ -217,8 +228,8 @@ internal fun TvArtwork(url: String?, modifier: Modifier, crop: ContentScale = Co
 internal val FeedCard.focusId get() = "${item?.catalogId ?: script?.installId ?: personCatalog.orEmpty()}:$id"
 
 @Composable
-internal fun TvMediaCard(card: FeedCard, id: String, modifier: Modifier = Modifier, width: Dp = 160.dp,
-                         height: Dp = 240.dp, wide: Boolean = false, person: Boolean = false,
+internal fun TvMediaCard(card: FeedCard, id: String, modifier: Modifier = Modifier, width: Dp = 132.dp,
+                         height: Dp = 198.dp, wide: Boolean = false, person: Boolean = false,
                          progress: Boolean = false, feature: Boolean = false,
                          onLongClick: (() -> Unit)? = null, subtitle: String? = null, onClick: () -> Unit) {
     val item = card.item
@@ -262,8 +273,8 @@ internal fun TvCardRail(cards: List<FeedCard>, id: String, wide: Boolean = false
     TvRail(cards.size, key = { "${cards[it].focusId}:$it" }) { index, edge ->
         val card = cards[index]
         TvMediaCard(card, "$id:${card.focusId}:$index", edge,
-            if (person) 136.dp else if (wide || card.item?.isCollectionFolder == true) 272.dp else 160.dp,
-            if (person) 112.dp else if (wide) 153.dp else 240.dp,
+            if (person) 128.dp else if (wide || card.item?.isCollectionFolder == true) 232.dp else 132.dp,
+            if (person) 104.dp else if (wide) 131.dp else 198.dp,
             wide = wide, person = person, progress = wide && card.item?.userData != null,
             subtitle = subtitle(card)) { choose(card) }
     }
@@ -303,7 +314,7 @@ internal fun TvDialog(
                     TvTitle(title)
                     Column(Modifier.weight(1f, fill = false).fillMaxWidth().focusRequester(contentFocus)
                         .onFocusChanged { contentHasFocus = it.hasFocus }
-                        .focusRestorer().focusGroup().verticalScroll(rememberScrollState()).padding(6.dp),
+                        .focusGroup().verticalScroll(rememberScrollState()).padding(6.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)) { content() }
                     status?.let { TvCaption(it) }
                     Row(Modifier.fillMaxWidth().focusRequester(footerFocus).focusGroup()
@@ -315,7 +326,10 @@ internal fun TvDialog(
                 }
             }
             LaunchedEffect(contentFocus, footerFocus) {
-                if (!contentFocus.tryFocus() || !contentHasFocus) footerFocus.tryFocus()
+                withFrameNanos { }
+                contentFocus.tryFocus()
+                withFrameNanos { }
+                if (!contentHasFocus) footerFocus.tryFocus()
             }
         }
     }
@@ -325,40 +339,65 @@ internal fun TvDialog(
 internal fun TvInput(label: String, value: String, change: (String) -> Unit, modifier: Modifier = Modifier,
                      password: Boolean = false, ime: ImeAction = ImeAction.Done,
                      showLabel: Boolean = false, onDone: (() -> Unit)? = null) {
-    val keyboard = LocalSoftwareKeyboardController.current
-    var focused by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(false) }
+    val trigger = remember { FocusRequester() }
     val colors = LocalRexColors.current
-    BasicTextField(value, change, modifier.tvTarget("input:$label").heightIn(min = 52.dp)
-        .onFocusChanged { focused = it.isFocused }
-        .onPreviewKeyEvent {
-            val key = it.nativeKeyEvent
-            if (tvRemote(key.keyCode) == TvRemote.OK) {
-                if (key.action == KeyEvent.ACTION_DOWN && key.repeatCount == 0) keyboard?.show()
-                true
-            } else false
-        }
-        .background(colors.group, LocalRexShapes.current.control)
-        .border(if (focused) 2.5.dp else 1.dp, if (focused) TvFocusBlue else colors.line, LocalRexShapes.current.control),
-        singleLine = true, textStyle = LocalRexTypography.current.body.tabular().copy(color = colors.text),
-        cursorBrush = SolidColor(TvFocusBlue),
-        visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(keyboardType = if (password) KeyboardType.Password else KeyboardType.Text,
-            imeAction = ime),
-        keyboardActions = KeyboardActions(onDone = { keyboard?.hide(); onDone?.invoke() },
-            onSearch = { keyboard?.hide(); onDone?.invoke() }),
-        decorationBox = { field ->
-            if (showLabel) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    TvCaption(label, lines = 1)
-                    field()
-                }
-            } else {
-                Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp), contentAlignment = Alignment.CenterStart) {
-                    if (value.isEmpty()) TvCaption(label, lines = 1)
-                    field()
-                }
+    TvTile("input:$label", modifier.focusRequester(trigger).heightIn(min = 48.dp),
+        focusedScale = 1.015f, corner = 10.dp, onClick = { editing = true }) {
+        Column(Modifier.align(Alignment.CenterStart).padding(horizontal = 14.dp, vertical = 8.dp)) {
+            if (showLabel && value.isNotEmpty()) TvCaption(label, lines = 1)
+            val display = when {
+                value.isEmpty() -> label
+                password -> "•".repeat(value.length.coerceAtMost(16))
+                else -> value
             }
-        })
+            TvText(display, lines = 1, color = if (value.isEmpty()) colors.textMuted else colors.text)
+        }
+    }
+    if (!editing) return
+    // Keep the text editor outside the browsing focus tree. Cursor keys belong to
+    // the IME only while this field is explicitly being edited.
+    val editor = remember { FocusRequester() }
+    fun finish(submit: Boolean) {
+        editing = false
+        trigger.tryFocus()
+        if (submit) onDone?.invoke()
+    }
+    Dialog(onDismissRequest = { finish(false) }) {
+        val keyboard = LocalSoftwareKeyboardController.current
+        var focused by remember { mutableStateOf(false) }
+        CompositionLocalProvider(LocalTvDrawer provides null, LocalTvFocus provides null) {
+            Column(Modifier.fillMaxWidth().rexOverlaySurface(3).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                TvTitle(label)
+                BasicTextField(value, change, Modifier.fillMaxWidth().focusRequester(editor)
+                    .onFocusChanged { focused = it.isFocused }
+                    .onPreviewKeyEvent {
+                        val event = it.nativeKeyEvent
+                        if (tvRemote(event.keyCode) != TvRemote.OK) false else {
+                            if (event.action == KeyEvent.ACTION_DOWN) keyboard?.show()
+                            true
+                        }
+                    }
+                    .background(colors.group, LocalRexShapes.current.control)
+                    .border(if (focused) 3.dp else 1.dp, if (focused) colors.accent else colors.line, LocalRexShapes.current.control)
+                    .padding(14.dp),
+                    singleLine = true, textStyle = LocalRexTypography.current.body.tabular().copy(color = colors.text),
+                    cursorBrush = SolidColor(colors.accent),
+                    visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+                    keyboardOptions = KeyboardOptions(keyboardType = if (password) KeyboardType.Password else KeyboardType.Text,
+                        imeAction = ime),
+                    keyboardActions = KeyboardActions(onDone = { finish(true) }, onSearch = { finish(true) }))
+                TvButton(stringResource(if (ime == ImeAction.Search) R.string.tv_search else R.string.tv_done),
+                    { finish(true) }, Modifier.align(Alignment.End))
+            }
+        }
+        LaunchedEffect(editor) {
+            withFrameNanos { }
+            editor.tryFocus()
+            keyboard?.show()
+        }
+    }
 }
 
 internal suspend fun <T> tvRequest(block: suspend () -> T): UiState<T> = try {
