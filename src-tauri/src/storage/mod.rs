@@ -47,6 +47,9 @@ pub const PLAYER_WRITABLE_SETTING_KEYS: &[&str] = &[
 ];
 
 pub fn emit_setting_changed(app: &AppHandle, record: &SettingRecord, source_window: &str) {
+    if record.key == "telemetry.enabled" {
+        crate::observability::set_telemetry_enabled(record.value.as_bool().unwrap_or(false));
+    }
     if record.key == "proxy.enabled" {
         if let Some(registry) = app.try_state::<crate::drivemby::DrivembyRegistry>() {
             registry.invalidate_proxy_sessions(None);

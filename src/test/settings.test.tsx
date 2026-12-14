@@ -142,6 +142,21 @@ describe("About pane updates", () => {
     await userEvent.click(screen.getByRole("button", { name: t.common.retry }));
     expect(await screen.findByText(about.upToDate)).toBeInTheDocument();
   });
+
+  it("keeps diagnostic telemetry disabled by default and persists toggle changes", async () => {
+    stubCommand("settings_set", ({ request }) => ({
+      ...(request as { key: string; value: unknown }),
+      rev: 1,
+      modifiedAt: 1,
+    }));
+    renderSettingsPane("about");
+    const toggle = screen.getByRole("switch", { name: about.diagnosticTelemetry });
+    expect(toggle).not.toBeChecked();
+    await userEvent.click(toggle);
+    expect(invokeMock).toHaveBeenCalledWith("settings_set", {
+      request: { key: "telemetry.enabled", value: true },
+    });
+  });
 });
 
 describe("Phase 4 settings changes", () => {

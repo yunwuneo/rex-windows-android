@@ -801,13 +801,27 @@ impl PlayerState {
         .await;
 
         match exit_res {
-            Ok(0) => app.exit(0),
+            Ok(0) => {
+                let _ = tokio::task::spawn_blocking(|| {
+                    crate::observability::flush_observability_on_exit(Duration::from_millis(800));
+                })
+                .await;
+                app.exit(0);
+            }
             Ok(non_zero) => {
                 error!(exit_code = non_zero, "Forcing non-zero process exit (L3)");
+                let _ = tokio::task::spawn_blocking(|| {
+                    crate::observability::flush_observability_on_exit(Duration::from_millis(800));
+                })
+                .await;
                 std::process::exit(non_zero);
             }
             Err(_) => {
                 error!("Application shutdown exceeded 5s watchdog; forcing process exit(3) (L3)");
+                let _ = tokio::task::spawn_blocking(|| {
+                    crate::observability::flush_observability_on_exit(Duration::from_millis(800));
+                })
+                .await;
                 std::process::exit(3);
             }
         }

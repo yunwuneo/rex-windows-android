@@ -1671,6 +1671,7 @@ fn phase4_and_player_commands_match_their_build_invoke_and_window_partitions() {
     let companion_commands = [
         "open_settings_window",
         "focus_main_window",
+        "telemetry_log",
         "settings_get",
         "settings_get_all",
         "rexscript_search_danmu",
@@ -1698,6 +1699,7 @@ fn phase4_and_player_commands_match_their_build_invoke_and_window_partitions() {
         include_str!("watch.rs"),
         include_str!("window.rs"),
         include_str!("../lib.rs"),
+        include_str!("../observability.rs"),
         include_str!("../updater.rs"),
         include_str!("../drivemby/mod.rs"),
         include_str!("../rexscript/mod.rs"),
@@ -1780,7 +1782,7 @@ fn phase4_and_player_commands_match_their_build_invoke_and_window_partitions() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 100);
+    assert_eq!(checked, 101);
     let player = caps
         .iter()
         .find(|cap| cap["identifier"] == "player")
@@ -1806,6 +1808,7 @@ fn phase4_and_player_commands_match_their_build_invoke_and_window_partitions() {
             "core:default",
             "allow-focus-main-window",
             "allow-open-settings-window",
+            "allow-telemetry-log",
             "allow-player-attach",
             "allow-player-overlay-ready",
             "allow-player-close-window",

@@ -2,6 +2,7 @@ pub mod drivemby;
 pub mod error;
 pub mod events;
 pub mod http_client;
+pub mod observability;
 pub mod redact;
 pub mod request;
 pub mod rexscript;

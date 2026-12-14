@@ -1,6 +1,7 @@
 pub mod drivemby;
 pub mod error;
 mod events;
+pub mod observability;
 pub mod player;
 pub mod rexscript;
 pub mod skip;
@@ -11,7 +12,6 @@ pub mod workspace;
 
 use tauri::{AppHandle, Manager, WindowEvent};
 use tracing::{error, info, warn};
-use tracing_subscriber::EnvFilter;
 
 use crate::drivemby::sync::SyncOutboxWorker;
 use crate::drivemby::{DrivembyImageProxy, DrivembyRegistry};
@@ -52,15 +52,10 @@ async fn focus_main_window(app: AppHandle, window: tauri::WebviewWindow) -> AppR
     Ok(())
 }
 
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("rex_windows_lib=info,rex_core=info,libmpv=info,tauri=info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-}
-
 /// Show a native Win32 fatal error dialog when database initialization/migration fails (§1).
 fn show_fatal_startup_dialog(title: &str, message: &str) {
     error!(title, message, "Fatal startup error");
+    observability::flush_observability_best_effort(std::time::Duration::from_millis(400));
     #[cfg(target_os = "windows")]
     {
         use windows::core::PCWSTR;
@@ -132,7 +127,7 @@ fn build_error_img_response(
 pub fn run() {
     #[cfg(windows)]
     sources::smb::install_platform();
-    init_tracing();
+    observability::init_tracing();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -421,6 +416,13 @@ pub fn run() {
                 if let Err(err) = db.ensure_bootstrap_defaults().await {
                     warn!(error = %err, "Startup bootstrap defaults warning");
                 }
+                let telemetry_on = db
+                    .get_setting_raw("telemetry.enabled")
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rec| rec.value.as_bool() == Some(true));
+                observability::set_telemetry_enabled(telemetry_on);
                 if let Err(err) = rexscript_hub.startup_hydrate_and_recover().await {
                     warn!(error = %err, "RexScript startup recovery warning");
                 }
@@ -471,6 +473,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             workspace::window::open_settings_window,
             focus_main_window,
+            observability::telemetry_log,
             // Phase 0 compatible player_* commands
             player::player_attach,
             player::player_overlay_ready,

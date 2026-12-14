@@ -344,6 +344,7 @@ export interface StartPlaybackResponse {
 /** Rust `storage::db::SettingRecord` — full Phase 1–4 allowlist (`phase4-arch-review.md §2.1`) */
 export type AllowedSettingKey =
   | "updates.channel"
+  | "telemetry.enabled"
   // General · Rex PRO / Cache / Sync
   | "pro.bannerDismissed"
   | "cache.imageMaxSizeMb"

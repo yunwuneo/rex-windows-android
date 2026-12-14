@@ -889,6 +889,8 @@ export interface Phase4Dictionary {
         installing: string;
       };
       legalCard: string;
+      diagnosticTelemetry: string;
+      diagnosticTelemetryDesc: string;
       privacyPolicy: string;
       termsOfUse: string;
       openSourceLicenses: string;
@@ -1843,6 +1845,8 @@ export const phase4ZhHans: Phase4Dictionary = {
         installing: "正在启动安装程序…",
       },
       legalCard: "隐私、条款与致谢",
+      diagnosticTelemetry: "诊断与错误遥测",
+      diagnosticTelemetryDesc: "默认关闭；开启后仅上报脱敏运行日志与异常以便排查问题",
       privacyPolicy: "隐私政策",
       termsOfUse: "使用条款",
       openSourceLicenses: "开源许可致谢",
@@ -2797,6 +2801,8 @@ export const phase4En: Phase4Dictionary = {
         installing: "Launching installer…",
       },
       legalCard: "Privacy, Terms & Open Source",
+      diagnosticTelemetry: "Diagnostic Telemetry",
+      diagnosticTelemetryDesc: "Off by default. Sends redacted runtime logs and errors to help diagnose issues.",
       privacyPolicy: "Privacy Policy",
       termsOfUse: "Terms of Use",
       openSourceLicenses: "Open Source Acknowledgments",

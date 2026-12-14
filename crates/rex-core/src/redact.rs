@@ -125,6 +125,9 @@ fn sanitize_single_line(line: &str) -> String {
         "x-emby-token:",
         "x-mediabrowser-token:",
         "x-plex-token:",
+        "x-update-token:",
+        "x-auth-token:",
+        "x-access-token:",
     ]
     .into_iter()
     .filter_map(|marker| lower.find(marker).map(|pos| (pos, marker.len())))
@@ -150,6 +153,8 @@ pub fn redact_inline_tokens_and_passwords(input: &str) -> String {
     // 1. Key-equals-quoted patterns: `token="..."`, `pw="..."`, `proxy_auth="..."`, `api_key="..."`
     for needle in [
         "token=\"",
+        "secret=\"",
+        "passcode=\"",
         "pw=\"",
         "proxy_auth=\"",
         "api_key=\"",
@@ -173,6 +178,12 @@ pub fn redact_inline_tokens_and_passwords(input: &str) -> String {
 
     // 2. JSON string-key patterns: `"pw": "..."`, `"password": "..."`, etc. (matched against lowercase)
     for key in [
+        "\"token\"",
+        "\"secret\"",
+        "\"passcode\"",
+        "\"authorization\"",
+        "\"openobserve_token\"",
+        "\"x-update-token\"",
         "\"pw\"",
         "\"password\"",
         "\"proxy_auth\"",
@@ -220,6 +231,114 @@ pub fn redact_inline_tokens_and_passwords(input: &str) -> String {
         }
     }
 
+    // 3. Bare `Bearer <token>` / `Basic <base64>` credentials.
+    out = redact_bare_auth_schemes(&out);
+
+    out
+}
+
+fn redact_bare_auth_schemes(input: &str) -> String {
+    let mut out = input.to_string();
+    for scheme in ["bearer ", "basic "] {
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let lower = out[cursor..].to_ascii_lowercase();
+            let Some(rel) = lower.find(scheme) else {
+                break;
+            };
+            let abs_start = cursor + rel;
+            if abs_start > 0 {
+                let prev = out[..abs_start].chars().next_back().unwrap_or(' ');
+                if prev.is_ascii_alphanumeric() || prev == '_' {
+                    cursor = abs_start + scheme.len();
+                    continue;
+                }
+            }
+            let mut val_start = abs_start + scheme.len();
+            while val_start < out.len() && out.as_bytes()[val_start] == b' ' {
+                val_start += 1;
+            }
+            if out[val_start..].starts_with("[REDACTED]") {
+                cursor = val_start + "[REDACTED]".len();
+                continue;
+            }
+            let val_end = out[val_start..]
+                .find(|c: char| {
+                    c.is_ascii_whitespace()
+                        || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                })
+                .map(|r| val_start + r)
+                .unwrap_or(out.len());
+            let candidate = &out[val_start..val_end];
+            let looks_like_token = candidate.len() >= 8
+                && candidate.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'=' | b'~')
+                });
+            if looks_like_token {
+                out.replace_range(val_start..val_end, "[REDACTED]");
+                cursor = (val_start + "[REDACTED]".len()).min(out.len());
+            } else {
+                cursor = val_end.max(val_start + 1).min(out.len());
+            }
+        }
+    }
+    out
+}
+
+/// Mask local OS user home directory names (e.g. `C:\Users\<user>\`, `C:\\Users\\<user>\\`, `/Users/<user>/`, `/home/<user>/`).
+pub fn sanitize_user_paths(input: &str) -> String {
+    let mut out = input.to_string();
+    for marker in [":\\\\Users\\\\", ":\\Users\\", ":/Users/", "/Users/", "/home/"] {
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let lower = out[cursor..].to_ascii_lowercase();
+            let marker_lower = marker.to_ascii_lowercase();
+            let Some(rel) = lower.find(&marker_lower) else {
+                break;
+            };
+            let abs_marker = cursor + rel;
+            if marker.starts_with(":\\") || marker.starts_with(":/") {
+                let valid_drive = abs_marker >= 1
+                    && out.as_bytes()[abs_marker - 1].is_ascii_alphabetic()
+                    && (abs_marker == 1
+                        || !out[..abs_marker - 1]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphanumeric()));
+                if !valid_drive {
+                    cursor = abs_marker + marker.len();
+                    continue;
+                }
+            } else if abs_marker > 0 {
+                let prev = out[..abs_marker].chars().next_back().unwrap_or(' ');
+                if prev.is_ascii_alphanumeric() || prev == ':' {
+                    cursor = abs_marker + marker.len();
+                    continue;
+                }
+            }
+            let name_start = abs_marker + marker.len();
+            if out[name_start..].starts_with("[REDACTED]") {
+                cursor = name_start + "[REDACTED]".len();
+                continue;
+            }
+            let name_end = out[name_start..]
+                .find(|c: char| {
+                    c == '\\'
+                        || c == '/'
+                        || c.is_ascii_whitespace()
+                        || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']')
+                })
+                .map(|r| name_start + r)
+                .unwrap_or(out.len());
+            if name_end > name_start {
+                out.replace_range(name_start..name_end, "[REDACTED]");
+                cursor = (name_start + "[REDACTED]".len()).min(out.len());
+            } else {
+                cursor = name_start;
+            }
+        }
+    }
     out
 }
 
@@ -382,4 +501,29 @@ fn android_smb_lease_is_redacted() {
     let output = sanitize_log_message(&message);
     assert!(!output.contains(&token));
     assert!(output.contains("test%20movie.mkv"));
+}
+
+#[cfg(test)]
+#[test]
+fn extra_tokens_json_keys_and_user_paths_are_redacted() {
+    let raw = r#"{"token":"secret12345","passcode":"o2oi_abcd1234","ok":"keep"} X-Update-Token: topsecret Bearer abcdefgh123456 Basic dXNlcjpwYXNz"#;
+    let sanitized = sanitize_log_message(raw);
+    assert!(!sanitized.contains("secret12345"));
+    assert!(!sanitized.contains("o2oi_abcd1234"));
+    assert!(!sanitized.contains("topsecret"));
+    assert!(!sanitized.contains("abcdefgh123456"));
+    assert!(!sanitized.contains("dXNlcjpwYXNz"));
+    assert!(sanitized.contains("\"ok\":\"keep\""));
+
+    let msg_basic = sanitize_log_message("Basic auth failed");
+    assert_eq!(msg_basic, "Basic auth failed");
+
+    let path_win = sanitize_user_paths(r"Failed opening C:\Users\alice\AppData\Local\Rex\rex.db");
+    assert_eq!(path_win, r"Failed opening C:\Users\[REDACTED]\AppData\Local\Rex\rex.db");
+
+    let path_win_escaped = sanitize_user_paths(r#"Debug("C:\\Users\\alice\\rex.db")"#);
+    assert_eq!(path_win_escaped, r#"Debug("C:\\Users\\[REDACTED]\\rex.db")"#);
+
+    let path_mac = sanitize_user_paths("File /Users/bob/Movies/demo.mkv and /home/carol/.env");
+    assert_eq!(path_mac, "File /Users/[REDACTED]/Movies/demo.mkv and /home/[REDACTED]/.env");
 }

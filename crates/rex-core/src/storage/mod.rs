@@ -59,6 +59,8 @@ fn default_for_platform(key: &str, source: &str) -> AppResult<JsonValue> {
 
 pub const ALLOWED_SETTING_KEYS: &[&str] = &[
     "updates.channel",
+    // 应用 · 遥测开关（默认关闭）
+    "telemetry.enabled",
     // 首组 · Rex PRO
     "pro.bannerDismissed",
     // 首组 · 存储与缓存
@@ -653,6 +655,7 @@ pub fn validate_setting_value(key: &str, value: &JsonValue) -> AppResult<String>
         | "reminders.notifyOnAirDate"
         | "reminders.notifyOnLibraryArrival"
         | "proxy.enabled"
+        | "telemetry.enabled"
         | "onboarding.completed" => validate_bool(key, value),
 
         // Integer ranges
@@ -967,6 +970,7 @@ pub fn validate_setting_value(key: &str, value: &JsonValue) -> AppResult<String>
 pub fn default_setting_value(key: &str) -> AppResult<JsonValue> {
     let val = match key {
         "updates.channel" => JsonValue::String(crate::default_update_channel().into()),
+        "telemetry.enabled" => JsonValue::Bool(false),
         "player.androidEngine" => JsonValue::String("auto".into()),
         "player.autoFrameRate" => JsonValue::String("seamless".into()),
         "audio.passthrough" => JsonValue::Bool(false),
@@ -1174,6 +1178,7 @@ pub fn setting_keys_for_group(group: &str) -> AppResult<Vec<&'static str>> {
             .filter(|k| k.starts_with("proxy."))
             .collect(),
         "updates" => vec!["updates.channel"],
+        "telemetry" => vec!["telemetry.enabled"],
         "onboarding" => ALLOWED_SETTING_KEYS
             .iter()
             .copied()

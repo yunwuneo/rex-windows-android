@@ -6,6 +6,7 @@ fn main() {
     let app_manifest = tauri_build::AppManifest::new().commands(&[
         "open_settings_window",
         "focus_main_window",
+        "telemetry_log",
         "player_attach",
         "player_overlay_ready",
         "player_open_window",

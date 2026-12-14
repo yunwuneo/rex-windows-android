@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { create } from "zustand";
 import type { Locale } from "@/i18n";
 import { isTauriRuntime, settingsSet } from "@/lib/tauri";
+import { setFrontendTelemetryEnabled } from "@/lib/observability";
 import type { AllowedSettingKey, SettingRecord } from "@/types/phase1";
 import type { ReducedMotionMode, SettingsPaneId } from "@/types/phase4";
 
@@ -280,6 +281,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     let nextLocale = get().locale;
     let nextReducedMotion = get().reducedMotion;
     let nextReducedTransparency = get().reducedTransparency;
+    let nextTelemetryEnabled = false;
 
     for (const record of records) {
       if ((map[record.key]?.rev ?? -1) <= record.rev) map[record.key] = record;
@@ -304,8 +306,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         typeof r.value === "boolean"
       ) {
         nextReducedTransparency = r.value;
+      } else if (
+        r.key === "telemetry.enabled" &&
+        typeof r.value === "boolean"
+      ) {
+        nextTelemetryEnabled = r.value;
       }
     }
+
+    setFrontendTelemetryEnabled(nextTelemetryEnabled);
 
     try {
       window.localStorage.setItem(STORAGE_KEY_THEME, nextTheme);
@@ -390,6 +399,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       } catch {
         // ignore
       }
+    } else if (
+      key === "telemetry.enabled" &&
+      typeof value === "boolean"
+    ) {
+      setFrontendTelemetryEnabled(value);
     }
 
     set(updates);

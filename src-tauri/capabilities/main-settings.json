@@ -17,6 +17,7 @@
     "core:window:allow-set-title",
     "allow-open-settings-window",
     "allow-focus-main-window",
+    "allow-telemetry-log",
     "allow-player-open-window",
     "allow-player-close-window",
     "allow-player-toggle-pause",

@@ -10,6 +10,7 @@ import {
   type SettingsPaneProps,
 } from "@/components/settings/SettingsPaneShell";
 import { Button, SegmentedControl, SpecBadge } from "@/components/ui/Primitives";
+import { Switch } from "@/components/ui/Switch";
 import { useAboutInfo } from "@/data/hooks";
 import { dictionaries } from "@/i18n";
 import { parseAppError } from "@/lib/errors";
@@ -20,6 +21,7 @@ import { useToastStore } from "@/stores/toastStore";
 import type { AppUpdateChannel, AppUpdateCheckResult, AppUpdateProgressEvent } from "@/types/phase4";
 
 const UPDATE_CHANNEL_KEY = "updates.channel";
+const TELEMETRY_ENABLED_KEY = "telemetry.enabled";
 
 function updateChannel(value: unknown): AppUpdateChannel | undefined {
   return value === "stable" || value === "beta" ? value : undefined;
@@ -33,6 +35,8 @@ function updateChannel(value: unknown): AppUpdateChannel | undefined {
 export function AboutPane({ updateSetting, savingKey }: SettingsPaneProps) {
   const locale = useAppStore((s) => s.locale);
   const savedChannel = useAppStore((s) => s.settingsMap[UPDATE_CHANNEL_KEY]?.value);
+  const savedTelemetry = useAppStore((s) => s.settingsMap[TELEMETRY_ENABLED_KEY]?.value);
+  const telemetryEnabled = savedTelemetry === true;
   const t = dictionaries[locale];
   const ab = t.settingsPanes.about;
   const pushToast = useToastStore((s) => s.push);
@@ -275,12 +279,26 @@ export function AboutPane({ updateSetting, savingKey }: SettingsPaneProps) {
       {/* Legal & Acknowledgements */}
       <SettingsCard title={ab.legalCard}>
         <SettingsRow
+          title={ab.diagnosticTelemetry}
+          description={ab.diagnosticTelemetryDesc}
+          control={
+            <Switch
+              checked={telemetryEnabled}
+              disabled={savingKey === TELEMETRY_ENABLED_KEY}
+              onChange={(next) => {
+                void updateSetting(TELEMETRY_ENABLED_KEY, next);
+              }}
+              ariaLabel={ab.diagnosticTelemetry}
+            />
+          }
+        />
+        <SettingsRow
           title={ab.privacyPolicy}
           control={
             <span className="text-[12px] text-fg-subtle">
               {locale === "zh-Hans"
-                ? "本机优先存储，无第三方遥测"
-                : "Local-first storage, no third-party telemetry"}
+                ? "本机优先存储，遥测默认关闭"
+                : "Local-first storage, telemetry off by default"}
             </span>
           }
         />
