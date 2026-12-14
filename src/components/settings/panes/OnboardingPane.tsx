@@ -91,6 +91,12 @@ export function OnboardingPane({ updateSetting }: SettingsPaneProps) {
         ))}
       </SettingsCard>
 
+      <SettingsCard title={ob.disclaimerTitle} padded>
+        <p className="text-[14px] leading-[22px] text-fg-muted">
+          {ob.disclaimerText}
+        </p>
+      </SettingsCard>
+
       <div>
         <Button
           variant="primary"

@@ -115,6 +115,11 @@ export function OnboardingCard({
               {t.home.onboarding.smbOnlyNote}
             </p>
           )}
+          {!isLibraryEmpty && (
+            <p className="pt-1 text-[12px] leading-[18px] text-fg-subtle">
+              {t.home.onboarding.portNotice}
+            </p>
+          )}
         </div>
       </div>
 

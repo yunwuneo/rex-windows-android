@@ -852,6 +852,8 @@ export interface Phase4Dictionary {
     };
     onboarding: {
       highlightsTitle: string;
+      disclaimerTitle: string;
+      disclaimerText: string;
       step1Title: string;
       step1Desc: string;
       step2Title: string;
@@ -894,6 +896,8 @@ export interface Phase4Dictionary {
       privacyPolicy: string;
       termsOfUse: string;
       openSourceLicenses: string;
+      portDisclaimerTitle: string;
+      portDisclaimerText: string;
       tmdbDisclaimerTitle: string;
       tmdbDisclaimerText: string;
       cliAiCard: string;
@@ -1808,6 +1812,8 @@ export const phase4ZhHans: Phase4Dictionary = {
     },
     onboarding: {
       highlightsTitle: "Rex for Windows 核心亮点",
+      disclaimerTitle: "非官方移植声明",
+      disclaimerText: "原版 Rex 是一款 macOS / iOS / Apple TV 应用。本软件是独立实现的 Windows 移植版本，与原版 Rex 官方没有任何关联，也无意冒充官方版本；它只是同样连接 Drivemby 服务，并提供一致的使用链路，特此说明以避免不必要的纠纷。",
       step1Title: "云盘与局域网片库",
       step1Desc: "连接 Drivemby 挂载多网盘海报墙，或直连局域网 SMB 与本机媒体文件夹。",
       step2Title: "13 种自由画板与多环境",
@@ -1850,6 +1856,8 @@ export const phase4ZhHans: Phase4Dictionary = {
       privacyPolicy: "隐私政策",
       termsOfUse: "使用条款",
       openSourceLicenses: "开源许可致谢",
+      portDisclaimerTitle: "项目说明与非官方声明",
+      portDisclaimerText: "原版 Rex 是一款 macOS / iOS / Apple TV 应用。本项目是它的 Windows / Android 移植版本，与原版 Rex 官方没有任何关联，也无意冒充官方版本；它只是同样连接 Drivemby 服务，并提供与 Rex 一致的使用链路，在此说明以避免不必要的纠纷。",
       tmdbDisclaimerTitle: "TMDB 数据声明",
       tmdbDisclaimerText: "本产品使用 TMDB API，但未经 TMDB 认可或认证（This product uses the TMDB API but is not endorsed or certified by TMDB）。",
       cliAiCard: "命令行与 AI 控制（实验性）",
@@ -2764,6 +2772,8 @@ export const phase4En: Phase4Dictionary = {
     },
     onboarding: {
       highlightsTitle: "Rex for Windows Highlights",
+      disclaimerTitle: "Independent Port Notice",
+      disclaimerText: "Rex is originally a macOS, iOS, and Apple TV app. This software is an independent Windows port with no affiliation to the official Rex app and no intention to impersonate it. It simply connects to the same Drivemby service and provides a matching usage workflow.",
       step1Title: "Cloud & Local Libraries",
       step1Desc: "Connect Drivemby cloud libraries, LAN SMB shares, and local media folders.",
       step2Title: "13 Board Styles & Environments",
@@ -2806,6 +2816,8 @@ export const phase4En: Phase4Dictionary = {
       privacyPolicy: "Privacy Policy",
       termsOfUse: "Terms of Use",
       openSourceLicenses: "Open Source Acknowledgments",
+      portDisclaimerTitle: "Project & Non-Affiliation Notice",
+      portDisclaimerText: "Rex is originally a macOS, iOS, and Apple TV app. This project is an independent Windows and Android port with no affiliation to the official Rex app and no intention to impersonate it. It simply connects to the same Drivemby service and provides a matching Rex usage workflow to avoid unnecessary confusion.",
       tmdbDisclaimerTitle: "TMDB Attribution",
       tmdbDisclaimerText: "This product uses the TMDB API but is not endorsed or certified by TMDB.",
       cliAiCard: "CLI & AI Control (Experimental)",

@@ -143,6 +143,13 @@ export function AboutPane({ updateSetting, savingKey }: SettingsPaneProps) {
         </div>
       </SettingsCard>
 
+      {/* Independent Port & Non-Affiliation Disclaimer */}
+      <SettingsCard title={ab.portDisclaimerTitle} padded>
+        <p className="text-[14px] leading-[22px] text-fg-muted">
+          {ab.portDisclaimerText}
+        </p>
+      </SettingsCard>
+
       <SettingsCard>
         <SettingsRow
           title={ab.updateChannel}

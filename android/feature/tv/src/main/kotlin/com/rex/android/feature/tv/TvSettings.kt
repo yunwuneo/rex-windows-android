@@ -331,6 +331,8 @@ private fun TvServiceSettings(services: List<ServiceConfig>, vm: SettingsViewMod
     if (about) {
         val data by produceState(UiState<JsonObject>(loading = true)) { value = tvRequest { vm.about() } }
         TvDialog(stringResource(R.string.tv_about), { about = false }) {
+            TvTitle(stringResource(SharedR.string.port_notice_title))
+            TvCaption(stringResource(SharedR.string.port_notice_body), lines = Int.MAX_VALUE)
             data.data?.forEach { (key, value) -> if (value is JsonPrimitive) TvText("$key · ${value.content}") }
             data.error?.let { TvText(it.message) }
             if (data.loading) TvCaption(stringResource(R.string.tv_loading))

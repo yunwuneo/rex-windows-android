@@ -40,4 +40,6 @@
     <string name="update_error_package">The APK is for a different app or is not newer than the installed version.</string>
     <string name="update_error_permission_unavailable">This device does not offer an app install permission screen.</string>
     <string name="update_error_installer_unavailable">This device could not open the package installer.</string>
+    <string name="port_notice_title">Independent Port Notice</string>
+    <string name="port_notice_body">Rex is originally a macOS, iOS, and Apple TV app. This project is an independent Windows and Android port, has no affiliation with the official Rex app, and does not intend to impersonate it. It simply connects to the same Drivemby service and provides a matching usage workflow.</string>
 </resources>

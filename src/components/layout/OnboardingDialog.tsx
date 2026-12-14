@@ -79,6 +79,10 @@ export function OnboardingDialog() {
           aria-label={zh ? "引导进度" : "Tour progress"} />
         <h3 className="text-[20px] font-semibold">{steps[step][0]}</h3>
         <p className="text-[14px] leading-[22px] text-fg-muted">{steps[step][1]}</p>
+        <div className="rounded-control border border-line bg-surface px-3 py-2 text-[12px] leading-[18px] text-fg-muted">
+          <span className="font-semibold text-fg">{ob.disclaimerTitle}: </span>
+          <span>{ob.disclaimerText}</span>
+        </div>
       </div>
     </Dialog>
   );

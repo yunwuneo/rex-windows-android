@@ -1,6 +1,7 @@
 package com.rex.android.feature.mobile
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -39,6 +40,7 @@ import com.rex.android.core.designsystem.*
 import com.rex.android.core.model.*
 import com.rex.android.core.player.formatPlaybackTime
 import com.rex.android.feature.shared.*
+import com.rex.android.feature.shared.R as SharedR
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -185,9 +187,22 @@ internal fun HomeScreen(environment: ViewingEnvironment?, catalogs: List<Catalog
                 }
                 LoadFeedback(state) { environment?.let { vm.refresh(it.id) } }
                 if (draft != null) HomeEditorBar(saving, { add = true }, { if (draft?.changed == true) discard = true else vm.discard() }, vm::commit)
-                if (catalogs.isEmpty() && !state.loading) InlineNotice(stringResource(R.string.no_catalog), modifier = Modifier.clickable {
-                    workspace.landing(Destination.LIBRARY)
-                })
+                if (catalogs.isEmpty() && !state.loading) {
+                    InlineNotice(stringResource(R.string.no_catalog), modifier = Modifier.clickable {
+                        workspace.landing(Destination.LIBRARY)
+                    })
+                    Surface(
+                        Modifier.fillMaxWidth(),
+                        shape = LocalRexShapes.current.card,
+                        color = LocalRexColors.current.surface,
+                        border = BorderStroke(1.dp, LocalRexColors.current.line),
+                    ) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(stringResource(SharedR.string.port_notice_title), style = LocalRexTypography.current.bodyStrong)
+                            Secondary(stringResource(SharedR.string.port_notice_body))
+                        }
+                    }
+                }
                 board?.lastSyncError?.let { InlineNotice(it, { vm.sync(board) }) }
             }
         }

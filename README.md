@@ -1,5 +1,8 @@
 # Rex
 
+> [!IMPORTANT]
+> 原版 **Rex** 是一款 macOS / iOS / Apple TV 应用。本项目是面向 Windows 与 Android（手机、平板与 TV）的独立移植版本，**与原版 Rex 官方没有任何关联，也无意冒充官方版本**；本客户端仅同样接入 Drivemby 服务，并提供与 Rex 一致的使用链路，特此说明以避免不必要的误解或纠纷。
+
 <div align="center">
   <p><strong>在 Windows、Android 手机和平板、Android TV 上浏览媒体库、追剧与播放。</strong></p>
   <p>Windows 使用 Tauri 2、React 和 libmpv，Android 使用 Compose、Media3 和 libmpv，三端共享 Rust 核心。</p>
@@ -133,6 +136,8 @@ cargo test --workspace
 ## 第三方许可与声明
 
 本产品使用 TMDB API，但未经 TMDB 认可或认证（This product uses the TMDB API but is not endorsed or certified by TMDB）。
+
+本项目为独立的 Windows 与 Android 移植版本，与原版 macOS / iOS / Apple TV 端 Rex 应用及官方团队无任何关联，亦无意冒充官方版本，仅以兼容方式连接 Drivemby 服务并提供一致的使用链路。
 
 - [libmpv](./src-tauri/resources/libmpv.LICENSE.txt)
 - [Cheerio](./src-tauri/resources/cheerio.LICENSE.txt)

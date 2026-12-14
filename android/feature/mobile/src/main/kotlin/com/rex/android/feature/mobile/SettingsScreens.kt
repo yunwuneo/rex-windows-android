@@ -1,6 +1,7 @@
 package com.rex.android.feature.mobile
 
 import android.content.Context
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -157,6 +158,7 @@ internal fun PreferenceScreen(page: PreferencePage) {
             PreferencePage.FEEDBACK -> FeedbackPreferences()
             PreferencePage.ONBOARDING -> {
                 Text(stringResource(R.string.empty_library))
+                PortNoticeCard()
                 Button(onClick = { workspace.landing(Destination.LIBRARY) }) { Text(stringResource(R.string.connect)) }
                 BooleanPreference(R.string.onboarding_done, "onboarding.completed", values, vm)
             }
@@ -169,8 +171,24 @@ internal fun PreferenceScreen(page: PreferencePage) {
                         data.string(key)?.takeIf { it.isNotBlank() }?.let { Secondary(it) }
                     }
                 }
+                PortNoticeCard()
                 LocalAppUpdater.current?.let { MobileAppUpdates(it) }
             }
+        }
+    }
+}
+
+@Composable
+private fun PortNoticeCard() {
+    Surface(
+        Modifier.fillMaxWidth(),
+        shape = LocalRexShapes.current.card,
+        color = LocalRexColors.current.surface,
+        border = BorderStroke(1.dp, LocalRexColors.current.line),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(stringResource(SharedR.string.port_notice_title), style = LocalRexTypography.current.bodyStrong)
+            Secondary(stringResource(SharedR.string.port_notice_body))
         }
     }
 }

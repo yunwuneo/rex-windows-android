@@ -334,6 +334,12 @@ describe("settings navigation and controls", () => {
       expect(active).toBeVisible();
       expect(active.querySelector("input, select, textarea, button:not([disabled])")).toBeInTheDocument();
       expect(active).not.toHaveTextContent(/coming soon|developer placeholder/i);
+      if (id === "onboarding") {
+        expect(active).toHaveTextContent(t.settingsPanes.onboarding.disclaimerText);
+      }
+      if (id === "about") {
+        expect(active).toHaveTextContent(t.settingsPanes.about.portDisclaimerText);
+      }
     }
   });
 

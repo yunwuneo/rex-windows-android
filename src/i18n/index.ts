@@ -527,6 +527,7 @@ export interface Dictionary extends Phase4Dictionary {
       secondary: string;
       link: string;
       smbOnlyNote: string;
+      portNotice: string;
       feature1: string;
       feature1Desc: string;
       feature2: string;
@@ -1129,6 +1130,8 @@ export const dictionaries: Record<Locale, Dictionary> = {
         secondary: "添加本机共享",
         link: "什么是 Drivemby？",
         smbOnlyNote: "SMB 共享的影片需要通过 Drivemby 整理后才会出现在首页",
+        portNotice:
+          "说明：原版 Rex 为 macOS / iOS / Apple TV 应用。本软件为独立 Windows 移植版本，与原版 Rex 官方没有任何关联，也无意冒充官方版本；仅同样接入 Drivemby 服务并提供一致的使用链路，以避免不必要的纠纷。",
         feature1: "云盘片库",
         feature1Desc: "海报墙、剧集分季、合集",
         feature2: "本机直读",
@@ -1805,6 +1808,8 @@ export const dictionaries: Record<Locale, Dictionary> = {
         link: "What is Drivemby?",
         smbOnlyNote:
           "Titles on SMB shares appear here after Drivemby organizes them",
+        portNotice:
+          "Notice: Rex is originally a macOS, iOS, and Apple TV app. This is an independent Windows port with no affiliation to the official Rex app and no intention to impersonate it; it simply connects to the same Drivemby service with a matching workflow.",
         feature1: "Cloud libraries",
         feature1Desc: "Posters, seasons and collections",
         feature2: "Local playback",

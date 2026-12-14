@@ -6,6 +6,7 @@ import { BoardSection } from "@/components/board/BoardSection";
 import { AddSectionDialog } from "@/components/board/AddSectionDialog";
 import { AddToHomeQuickDialog } from "@/components/board/HomeConfigDialogs";
 import { DrivembyConnectDialog } from "@/components/library/DrivembyConnectDialog";
+import { OnboardingCard } from "@/components/watch/OnboardingCard";
 import { Dialog } from "@/components/ui/Dialog";
 import { Select } from "@/components/ui/Select";
 import { useAppEventBridge } from "@/data/eventBridge";
@@ -191,6 +192,7 @@ describe("Phase 4 main-window fixes", () => {
     expect(screen.queryByRole("dialog", { name: /Welcome to Rex/ })).not.toBeInTheDocument();
     const user = userEvent.setup();
     act(() => useAppStore.getState().applySettingEvent("onboarding.completed", false, 1));
+    expect(screen.getByRole("dialog", { name: /Welcome to Rex/ })).toHaveTextContent(t.settingsPanes.onboarding.disclaimerText);
     for (let step = 1; step <= 4; step++) {
       expect(screen.getByRole("progressbar")).toHaveAttribute("value", String(step));
       await user.click(screen.getByRole("button", { name: step < 4 ? "Next" : "Finish" }));
@@ -200,6 +202,8 @@ describe("Phase 4 main-window fixes", () => {
     await user.click(screen.getByRole("button", { name: "Skip tour" }));
     expect(screen.queryByRole("dialog", { name: /Welcome to Rex/ })).not.toBeInTheDocument();
     expect(set).toHaveBeenCalledTimes(2);
+    renderWithQueries(<OnboardingCard onConnectDrivemby={vi.fn()} />);
+    expect(screen.getByText(t.home.onboarding.portNotice)).toBeInTheDocument();
   });
 
   it("renders all Drivemby genre views and browses only the selected folder", async () => {

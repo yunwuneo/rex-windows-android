@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import com.rex.android.core.designsystem.*
 import com.rex.android.core.model.*
 import com.rex.android.feature.shared.*
+import com.rex.android.feature.shared.R as SharedR
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -93,6 +94,9 @@ internal fun TvHome(environment: ViewingEnvironment?, catalogs: List<CatalogView
                         verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         TvTitle(board?.name ?: stringResource(R.string.tv_home), page = true)
                         TvText(stringResource(if (catalogs.isEmpty()) R.string.tv_empty_libraries else R.string.tv_empty))
+                        if (catalogs.isEmpty()) {
+                            TvCaption(stringResource(SharedR.string.port_notice_body), lines = Int.MAX_VALUE)
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             TvButton(stringResource(R.string.tv_libraries), { workspace.landing(TvDestination.LIBRARY) },
                                 Modifier.tvEdges(true), "home-library")
