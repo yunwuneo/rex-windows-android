@@ -54,6 +54,9 @@ pub fn emit_setting_changed(app: &AppHandle, record: &SettingRecord, source_wind
         if let Some(registry) = app.try_state::<crate::drivemby::DrivembyRegistry>() {
             registry.invalidate_proxy_sessions(None);
         }
+        if let Some(hub) = app.try_state::<crate::rexscript::manager::ScriptEngineHub>() {
+            hub.net().invalidate_external_proxy();
+        }
     }
     if let Some(player) = app.try_state::<crate::player::PlayerState>() {
         player.apply_runtime_setting(record.clone(), source_window == "player");

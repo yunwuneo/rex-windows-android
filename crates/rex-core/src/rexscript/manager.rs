@@ -263,7 +263,7 @@ struct HubInner {
 
 impl ScriptEngineHub {
     pub fn new(db: Db, secrets: SecretStore) -> AppResult<Self> {
-        let net = Arc::new(RexNetService::new()?);
+        let net = Arc::new(RexNetService::with_store(db.clone(), secrets.clone())?);
         Self::with_net(db, secrets, net, VmBudgets::default())
     }
 

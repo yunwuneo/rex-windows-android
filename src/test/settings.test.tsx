@@ -247,7 +247,82 @@ describe("Phase 4 settings changes", () => {
     await userEvent.click(dialog.getByRole("button", { name: t.common.save }));
     expect(invokeMock).toHaveBeenCalledWith("service_config_upsert", expect.objectContaining({
       serviceKind: "reverse_proxy", expectedRev: 4, secretAction: "keep",
-      config: { name: "Test Proxy", proxyUrl: "https://new.example.com", boundCatalogIds: [catalog.id], enabled: true },
+      config: {
+        name: "Test Proxy",
+        proxyUrl: "https://new.example.com",
+        boundCatalogIds: [catalog.id],
+        enabled: true,
+        applyToExternal: false,
+      },
+    }));
+  });
+
+  it("saves applyToExternal, displays the external badge, and renders updated security scope notice", async () => {
+    let proxies = [{
+      serviceId: "proxy:test", serviceKind: "reverse_proxy", rev: 1, hasSecret: false,
+      config: { name: "Local SOCKS", proxyUrl: "socks5h://127.0.0.1:7890", enabled: true, applyToExternal: false },
+    }];
+    stubCommand("drivemby_catalog_list", () => []);
+    stubCommand("service_config_list", () => proxies);
+    stubCommand("service_config_upsert", ({ config }) => {
+      proxies = [{ ...proxies[0], rev: 2, config: config as typeof proxies[0]["config"] }];
+      return proxies[0];
+    });
+    renderSettingsPane("reverse-proxy");
+    const rp = t.settingsPanes.reverseProxy;
+    expect(screen.getByText(rp.securityBanner)).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("button", { name: t.common.edit }));
+    const dialog = within(screen.getByRole("dialog"));
+    const externalSwitch = dialog.getByRole("switch", { name: rp.applyToExternalLabel });
+    expect(externalSwitch).not.toBeChecked();
+    await userEvent.click(externalSwitch);
+    await userEvent.click(dialog.getByRole("button", { name: t.common.save }));
+    expect(invokeMock).toHaveBeenCalledWith("service_config_upsert", expect.objectContaining({
+      serviceId: "proxy:test",
+      serviceKind: "reverse_proxy",
+      expectedRev: 1,
+      config: expect.objectContaining({
+        proxyUrl: "socks5h://127.0.0.1:7890",
+        applyToExternal: true,
+        boundCatalogIds: [],
+      }),
+    }));
+    expect(await screen.findByText(rp.externalBadge)).toBeInTheDocument();
+  });
+
+  it("preserves applyToExternal when modifying boundCatalogIds", async () => {
+    stubCommand("drivemby_catalog_list", () => [catalog]);
+    stubCommand("service_config_list", () => [{
+      serviceId: "proxy:ext", serviceKind: "reverse_proxy", rev: 7, hasSecret: false,
+      config: {
+        name: "External Proxy",
+        proxyUrl: "http://127.0.0.1:7890",
+        enabled: true,
+        applyToExternal: true,
+        boundCatalogIds: [],
+      },
+    }]);
+    stubCommand("service_config_upsert", () => null);
+    renderSettingsPane("reverse-proxy", [{ key: "proxy.enabled", value: true, rev: 1, modifiedAt: 1 }]);
+    const rp = t.settingsPanes.reverseProxy;
+    expect(await screen.findByText(rp.externalBadge)).toBeInTheDocument();
+    const selector = screen.getByRole("combobox");
+    await waitFor(() => expect(selector).toBeEnabled());
+    await userEvent.click(selector);
+    await userEvent.click(within(screen.getByRole("listbox")).getByRole("option", { name: "External Proxy" }));
+    expect(invokeMock).toHaveBeenCalledWith("service_config_upsert", expect.objectContaining({
+      serviceId: "proxy:ext",
+      serviceKind: "reverse_proxy",
+      expectedRev: 7,
+      secretAction: "keep",
+      config: {
+        name: "External Proxy",
+        proxyUrl: "http://127.0.0.1:7890",
+        username: undefined,
+        enabled: true,
+        applyToExternal: true,
+        boundCatalogIds: [catalog.id],
+      },
     }));
   });
 

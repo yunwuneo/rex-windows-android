@@ -155,6 +155,7 @@ export interface ReverseProxyConfig {
   proxyUrl?: string;
   username?: string;
   enabled?: boolean;
+  applyToExternal?: boolean;
   boundCatalogIds?: string[];
 }
 

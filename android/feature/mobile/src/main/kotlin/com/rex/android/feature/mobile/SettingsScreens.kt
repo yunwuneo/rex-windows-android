@@ -151,7 +151,8 @@ internal fun PreferenceScreen(page: PreferencePage) {
             }
             PreferencePage.PROXY -> {
                 BooleanPreference(R.string.enabled, "proxy.enabled", values, vm)
-                ServicePreferences("reverse_proxy", service.firstOrNull { it.serviceKind == "reverse_proxy" }?.serviceId ?: "proxy:mobile", service)
+                val activeProxyId = selectReverseProxyConfig(service, "proxy:mobile")?.serviceId ?: "proxy:mobile"
+                ServicePreferences("reverse_proxy", activeProxyId, service)
             }
             PreferencePage.SELF_HOSTED -> ServicePreferences("self_hosted_sub", "self_hosted_sub", service)
             PreferencePage.LICENSE -> ServicePreferences("pro_license", "pro_license", service)
@@ -466,37 +467,61 @@ private fun ServicePreferences(kind: String, id: String, services: List<ServiceC
         "ai_subtitles" -> "model"
         else -> null
     }
-    var address by remember(existing?.rev) { mutableStateOf(addressKey?.let(config::string).orEmpty()) }
-    var username by remember(existing?.rev) { mutableStateOf(userKey?.let(config::string).orEmpty()) }
-    var secret by remember { mutableStateOf("") }
-    var enabled by remember(existing?.rev) { mutableStateOf(config.flag(if (kind == "pro_license") "active" else "enabled")) }
+    var address by remember(existing?.serviceId, existing?.rev) { mutableStateOf(addressKey?.let(config::string).orEmpty()) }
+    var username by remember(existing?.serviceId, existing?.rev) { mutableStateOf(userKey?.let(config::string).orEmpty()) }
+    var secret by remember(id) { mutableStateOf("") }
+    var enabled by remember(existing?.serviceId, existing?.rev) { mutableStateOf(config.flag(if (kind == "pro_license") "active" else "enabled")) }
+    var applyToExternal by remember(existing?.serviceId, existing?.rev) {
+        mutableStateOf(if (kind == "reverse_proxy") (if (existing == null) true else config.flag("applyToExternal")) else false)
+    }
+    var saving by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val snackbar = LocalSnackbar.current
     val ok = stringResource(R.string.connection_ok)
-    if (addressKey != null) OutlinedTextField(address, { address = it }, label = { Text(stringResource(R.string.url)) }, singleLine = true)
+    val savedMessage = stringResource(R.string.service_saved)
+    if (addressKey != null) OutlinedTextField(address, { address = it }, label = { Text(stringResource(R.string.url)) },
+        placeholder = if (kind == "reverse_proxy") ({ Text(stringResource(R.string.proxy_url_placeholder)) }) else null,
+        singleLine = true)
     if (userKey != null) OutlinedTextField(username, { username = it },
         label = { Text(stringResource(if (kind == "ai_subtitles") R.string.model else R.string.username)) }, singleLine = true)
     OutlinedTextField(secret, { secret = it }, label = { Text(stringResource(R.string.secret)) },
         placeholder = { if (existing?.hasSecret == true) Text(existing.maskedHint ?: "••••••") },
         visualTransformation = PasswordVisualTransformation(), singleLine = true)
     SettingSwitch(stringResource(R.string.enabled), enabled) { enabled = it }
+    if (kind == "reverse_proxy") {
+        SettingSwitch(stringResource(R.string.proxy_apply_to_external), applyToExternal) { applyToExternal = it }
+        Secondary(stringResource(R.string.proxy_scope_hint))
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Button(onClick = {
-            vm.service(buildJsonObject {
-                put("serviceId", id); put("serviceKind", kind)
-                existing?.let { put("expectedRev", it.rev) }
-                put("config", buildJsonObject {
-                    config.forEach { (key, value) -> put(key, value) }
-                    addressKey?.let { put(it, address.trim()) }
-                    userKey?.let { put(it, username.trim()) }
-                    put(if (kind == "pro_license") "active" else "enabled", enabled)
-                })
-                put("secretAction", if (secret.isBlank()) "keep" else "set")
-                if (secret.isNotBlank()) put("secretValue", secret)
-            })
-            secret = ""
+        Button(enabled = !saving, onClick = {
+            scope.launch {
+                saving = true
+                try {
+                    val request = buildServiceSaveRequest(
+                        serviceId = id,
+                        serviceKind = kind,
+                        existing = existing,
+                        addressKey = addressKey,
+                        address = address,
+                        userKey = userKey,
+                        username = username,
+                        secret = secret,
+                        enabled = enabled,
+                        applyToExternal = applyToExternal,
+                    )
+                    val error = viewRequest { vm.saveService(request) }.error
+                    if (error != null) {
+                        snackbar.showSnackbar(error.message)
+                    } else {
+                        secret = ""
+                        snackbar.showSnackbar(savedMessage)
+                    }
+                } finally {
+                    saving = false
+                }
+            }
         }) { Text(stringResource(R.string.save)) }
-        if (existing != null && kind != "pro_license") OutlinedButton(onClick = { scope.launch {
+        if (existing != null && kind != "pro_license") OutlinedButton(enabled = !saving, onClick = { scope.launch {
             val result = viewRequest { vm.testService(id) }
             snackbar.showSnackbar(result.error?.message ?: result.data.asObject().string("message") ?: ok)
         } }) { Text(stringResource(R.string.test_connection)) }

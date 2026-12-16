@@ -19,12 +19,10 @@ use crate::error::{now_unix_ms, AppError, AppResult};
 use crate::sources::raw_files::emit_library_source_changed;
 use crate::storage::db::{CatalogRow, Db};
 use crate::storage::secrets::SecretStore;
-use crate::workspace::service_config::{
-    list_service_configs_db, parse_proxy_url, ReverseProxyConfig,
-};
+use crate::workspace::service_config::{resolve_catalog_proxy, resolve_external_proxy};
 use media_client::{
-    build_api_client, build_http_clients, normalize_base_url, probe_server, DrivembySession,
-    ProbeResult,
+    build_anon_client, build_api_client, build_http_clients, normalize_base_url, probe_server,
+    DrivembySession, ProbeResult,
 };
 use models::{
     CatalogView, GenreListDto, ItemDto, ItemListDto, ItemsQueryParams, MediaSourceDto,
@@ -78,11 +76,14 @@ impl DrivembyRegistry {
         })
     }
 
-    fn anon_client_for(&self, allow_http: bool) -> Client {
-        if allow_http {
-            self.anon_http_client.clone()
-        } else {
-            self.anon_https_client.clone()
+    async fn anon_client_for(&self, allow_http: bool) -> AppResult<Client> {
+        match resolve_external_proxy(&self.db, &self.secrets).await? {
+            Some(resolved) => build_anon_client(Some(resolved)),
+            None => Ok(if allow_http {
+                self.anon_http_client.clone()
+            } else {
+                self.anon_https_client.clone()
+            }),
         }
     }
 
@@ -146,50 +147,20 @@ impl DrivembyRegistry {
     }
 
     async fn api_client_for(&self, catalog_id: &str) -> AppResult<Client> {
-        let enabled = self
-            .db
-            .get_setting_raw("proxy.enabled")
-            .await?
-            .is_some_and(|record| record.value.as_bool() == Some(true));
-        if !enabled {
-            return Ok(self.api_client.clone());
+        match resolve_catalog_proxy(&self.db, &self.secrets, catalog_id).await? {
+            Some(resolved) => build_api_client(Some(resolved.proxy)),
+            None => Ok(self.api_client.clone()),
         }
-        for row in list_service_configs_db(&self.db, Some("reverse_proxy".into())).await? {
-            let Ok(config) = serde_json::from_value::<ReverseProxyConfig>(row.config) else {
-                continue;
-            };
-            if config.enabled != Some(true)
-                || !config
-                    .bound_catalog_ids
-                    .is_some_and(|ids| ids.iter().any(|id| id == catalog_id))
-            {
-                continue;
-            }
-            let url = parse_proxy_url(config.proxy_url.as_deref().unwrap_or_default())?;
-            let mut proxy = reqwest::Proxy::all(url)
-                .map_err(|_| {
-                    AppError::non_retryable("service.proxyInvalidUrl", "Invalid catalog proxy URL")
-                })?
-                .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.0/8,::1"));
-            if let Some(reference) = row.secret_ref {
-                let password = self.secrets.get(&reference).await?;
-                proxy = proxy.basic_auth(
-                    config.username.as_deref().unwrap_or_default(),
-                    password.as_str(),
-                );
-            }
-            return build_api_client(Some(proxy));
-        }
-        Ok(self.api_client.clone())
     }
 
     async fn build_ephemeral_session(&self, row: &CatalogRow) -> AppResult<Arc<DrivembySession>> {
         let client = self.api_client_for(&row.id).await?;
+        let anon_client = self.anon_client_for(row.allow_http).await?;
         Ok(Arc::new(
             DrivembySession::from_catalog_with_identity(
                 row,
                 client,
-                self.anon_client_for(row.allow_http),
+                anon_client,
                 self.db.clone(),
                 self.secrets.clone(),
                 self.app_handle.clone(),
@@ -774,5 +745,203 @@ pub mod api {
         session
             .get_genres(parent_id.as_deref(), start_index, limit)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::secrets::SecretKind;
+    use crate::workspace::service_config::{
+        upsert_service_config_core, SecretAction, ServiceConfigUpsertRequest,
+    };
+    use http_body_util::Full;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static CTR: AtomicUsize = AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "rex-drivemby-reg-{label}-{}-{}",
+                std::process::id(),
+                CTR.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn spawn_proxy_server(
+        expected_auth: &'static str,
+        mode: &'static str,
+    ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_conn = hits_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let hits_req = hits_conn.clone();
+                        async move {
+                            hits_req.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(req.headers()["proxy-authorization"], expected_auth);
+                            let resp = match mode {
+                                "api" => hyper::Response::builder()
+                                    .status(302)
+                                    .header("location", "http://cdn.example.invalid/poster.png")
+                                    .body(Full::new(bytes::Bytes::new()))
+                                    .unwrap(),
+                                _ => hyper::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "image/png")
+                                    .body(Full::new(bytes::Bytes::from_static(
+                                        b"\x89PNG\r\n\x1a\n",
+                                    )))
+                                    .unwrap(),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (port, hits, handle)
+    }
+
+    #[tokio::test]
+    async fn registry_routes_api_and_anon_clients_orthogonally_and_fails_closed() {
+        let dir = TempDir::new("ortho");
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let secrets = SecretStore::new_with_test_prefix(
+            db.clone(),
+            format!("RexTest-RegOrtho-{}/v1/", Uuid::new_v4().simple()),
+        );
+        let tok_ref = secrets
+            .put(
+                SecretKind::DrivembyToken,
+                "cat-1",
+                Zeroizing::new("emby-tok".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+        db.insert_catalog(CatalogRow {
+            id: "cat-1".into(),
+            kind: "drivemby".into(),
+            name: "Cat 1".into(),
+            server_url: "http://emby.example.invalid/emby".into(),
+            latest_server_url: "http://emby.example.invalid/emby".into(),
+            backup_urls: Vec::new(),
+            allow_http: true,
+            user_name: "u@test.com".into(),
+            user_id: "u1".into(),
+            server_id: "srv-1".into(),
+            device_id: "dev-1".into(),
+            password_ref: None,
+            token_ref: Some(tok_ref.clone()),
+            auth_state: "ok".into(),
+            prefer_original_strm: false,
+            rev: 1,
+            created_at: now_unix_ms(),
+            modified_at: now_unix_ms(),
+            deleted_at: None,
+        })
+        .await
+        .unwrap();
+
+        let (api_proxy_port, api_hits, api_srv) =
+            spawn_proxy_server("Basic Y2F0OnAx", "api").await;
+        let (ext_proxy_port, ext_hits, ext_srv) =
+            spawn_proxy_server("Basic ZXh0OnAy", "cdn").await;
+
+        db.set_setting_raw("proxy.enabled".into(), "true".into(), None)
+            .await
+            .unwrap();
+        upsert_service_config_core(
+            &db,
+            &secrets,
+            ServiceConfigUpsertRequest {
+                service_id: "proxy:cat".into(),
+                service_kind: "reverse_proxy".into(),
+                config: serde_json::json!({
+                    "proxyUrl": format!("http://127.0.0.1:{api_proxy_port}"),
+                    "username": "cat",
+                    "enabled": true,
+                    "boundCatalogIds": ["cat-1"],
+                    "applyToExternal": false
+                }),
+                secret_action: SecretAction::Set,
+                secret_value: Some("p1".into()),
+                secondary_secret_action: None,
+                secondary_secret_value: None,
+                expected_rev: None,
+            },
+        )
+        .await
+        .unwrap();
+        upsert_service_config_core(
+            &db,
+            &secrets,
+            ServiceConfigUpsertRequest {
+                service_id: "proxy:ext".into(),
+                service_kind: "reverse_proxy".into(),
+                config: serde_json::json!({
+                    "proxyUrl": format!("http://127.0.0.1:{ext_proxy_port}"),
+                    "username": "ext",
+                    "enabled": true,
+                    "applyToExternal": true
+                }),
+                secret_action: SecretAction::Set,
+                secret_value: Some("p2".into()),
+                secondary_secret_action: None,
+                secondary_secret_value: None,
+                expected_rev: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let registry = DrivembyRegistry::new(db.clone(), secrets.clone(), None).unwrap();
+        let session = registry.require_session("cat-1").await.unwrap();
+        let (bytes, ct) = session
+            .fetch_image_bytes("item-1", "Primary", 0, None)
+            .await
+            .unwrap();
+        assert_eq!(ct, "image/png");
+        assert!(bytes.starts_with(b"\x89PNG"));
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ext_hits.load(Ordering::SeqCst), 1);
+
+        // Fail-closed: delete external proxy secret and invalidate -> require_session must error.
+        let ext_row = crate::workspace::service_config::get_service_config_db(&db, "proxy:ext")
+            .await
+            .unwrap()
+            .unwrap();
+        secrets.delete(&ext_row.secret_ref.unwrap()).await.unwrap();
+        registry.invalidate_proxy_sessions(None);
+        assert!(registry.require_session("cat-1").await.is_err());
+
+        let _ = secrets.delete(&tok_ref).await;
+        api_srv.abort();
+        ext_srv.abort();
+        db.close().await;
     }
 }

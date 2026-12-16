@@ -355,4 +355,8 @@
     <string name="line_count">最大行数</string>
     <string name="segment_ready">在播放过程中设置片段的起点和终点。</string>
     <string name="hardware_decoding">硬件解码</string>
+    <string name="service_saved">服务配置已保存</string>
+    <string name="proxy_apply_to_external">用于图片、TMDB 等外网请求</string>
+    <string name="proxy_scope_hint">推荐使用 http:// 或 socks5h://（如 http://192.168.1.10:7890）。开启后将代理图片、TMDB、跳过源与插件常规外网请求；视频流与 App 更新始终保持直连隔离。</string>
+    <string name="proxy_url_placeholder">http://192.168.1.10:7890</string>
 </resources>

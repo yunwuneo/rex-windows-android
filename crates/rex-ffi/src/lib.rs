@@ -254,6 +254,11 @@ impl RexCoreHandle {
 }
 
 impl CoreState {
+    pub(crate) fn invalidate_all_proxies(&self) {
+        self.registry.invalidate_proxy_sessions(None);
+        self.hub.net().invalidate_external_proxy();
+    }
+
     async fn close(&self) {
         self.sync_worker.stop();
         self.sync_worker

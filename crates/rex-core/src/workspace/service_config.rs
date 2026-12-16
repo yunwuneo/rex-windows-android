@@ -273,6 +273,7 @@ pub struct ReverseProxyConfig {
     pub username: Option<String>,
     pub enabled: Option<bool>,
     pub bound_catalog_ids: Option<Vec<String>>,
+    pub apply_to_external: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,17 +384,28 @@ fn reject_plaintext_credentials(config: &JsonValue) -> AppResult<()> {
 }
 
 pub fn parse_proxy_url(raw_url: &str) -> AppResult<Url> {
-    let parsed = Url::parse(raw_url.trim()).map_err(|_| {
+    if raw_url.chars().any(char::is_control) {
+        return Err(AppError::non_retryable(
+            "service.proxyInvalidUrl",
+            "Proxy URL must not contain control characters",
+        ));
+    }
+    let trimmed = raw_url.trim();
+    let parsed = Url::parse(trimmed).map_err(|_| {
         AppError::non_retryable("service.proxyInvalidUrl", "Invalid reverse proxy URL")
     })?;
     if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port() == Some(0)
+        || parsed.port_or_known_default().is_none()
     {
         return Err(AppError::non_retryable(
             "service.proxyInvalidUrl",
-            "Proxy URL must use HTTP(S) or SOCKS5 with a valid host and no embedded credentials",
+            "Proxy URL must use HTTP(S) or SOCKS5 with a valid host, explicit/known non-zero port, and no embedded credentials, query, or fragment",
         ));
     }
     Ok(parsed)
@@ -424,11 +436,20 @@ pub fn validate_service_config_payload(service_kind: &str, config: &JsonValue) -
     match service_kind {
         "reverse_proxy" => {
             let config: ReverseProxyConfig = parse_config(config)?;
-            if let Some(url) = config.proxy_url.as_deref() {
-                parse_proxy_url(url)?;
+            let raw_proxy_url = config.proxy_url.as_deref();
+            if raw_proxy_url.is_some_and(|url| url.chars().any(char::is_control)) {
+                return Err(AppError::non_retryable(
+                    "service.proxyInvalidUrl",
+                    "Proxy URL must not contain control characters",
+                ));
             }
-            if config.enabled == Some(true) && config.proxy_url.is_none() {
-                return Err(invalid_config("An enabled proxy needs a proxyUrl"));
+            let proxy_url = raw_proxy_url.filter(|url| !url.trim().is_empty());
+            if config.enabled == Some(true) {
+                let url =
+                    proxy_url.ok_or_else(|| invalid_config("An enabled proxy needs a proxyUrl"))?;
+                parse_proxy_url(url)?;
+            } else if let Some(url) = proxy_url {
+                parse_proxy_url(url)?;
             }
             if config.bound_catalog_ids.is_some_and(|ids| {
                 ids.len() > 100
@@ -482,6 +503,137 @@ fn allows_masked_hint(kind: &str, config: &JsonValue) -> bool {
 
 pub fn service_is_active(config: &JsonValue, has_secret: bool) -> bool {
     has_secret && config.get("enabled").and_then(JsonValue::as_bool) == Some(true)
+}
+
+pub fn service_is_active_for_kind(
+    service_kind: &str,
+    config: &JsonValue,
+    has_secret: bool,
+) -> bool {
+    let enabled = config.get("enabled").and_then(JsonValue::as_bool) == Some(true);
+    if service_kind == "reverse_proxy" {
+        enabled
+            && config
+                .get("proxyUrl")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|url| !url.trim().is_empty())
+    } else {
+        has_secret && enabled
+    }
+}
+
+pub struct ResolvedProxy {
+    pub proxy: reqwest::Proxy,
+    pub proxy_host: String,
+}
+
+impl std::fmt::Debug for ResolvedProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedProxy")
+            .field("proxy_host", &self.proxy_host)
+            .finish_non_exhaustive()
+    }
+}
+
+async fn resolve_proxy_from_row(
+    secrets: &SecretStore,
+    row: ServiceConfigRow,
+    config: ReverseProxyConfig,
+) -> AppResult<ResolvedProxy> {
+    let url = parse_proxy_url(config.proxy_url.as_deref().unwrap_or_default())?;
+    let proxy_host = url.host_str().unwrap_or_default().to_string();
+    let mut proxy = reqwest::Proxy::all(url)
+        .map_err(|_| AppError::non_retryable("service.proxyInvalidUrl", "Invalid reverse proxy URL"))?
+        .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.0/8,::1"));
+    if let Some(reference) = row.secret_ref {
+        let password: Zeroizing<String> = secrets.get(&reference).await?;
+        proxy = proxy.basic_auth(
+            config.username.as_deref().unwrap_or_default(),
+            password.as_str(),
+        );
+    }
+    Ok(ResolvedProxy { proxy, proxy_host })
+}
+
+async fn is_global_proxy_enabled(db: &Db) -> AppResult<bool> {
+    Ok(db
+        .get_setting_raw("proxy.enabled")
+        .await?
+        .is_some_and(|record| record.value.as_bool() == Some(true)))
+}
+
+pub async fn resolve_catalog_proxy(
+    db: &Db,
+    secrets: &SecretStore,
+    catalog_id: &str,
+) -> AppResult<Option<ResolvedProxy>> {
+    if !is_global_proxy_enabled(db).await? {
+        return Ok(None);
+    }
+    for row in list_service_configs_db(db, Some("reverse_proxy".into())).await? {
+        match serde_json::from_value::<ReverseProxyConfig>(row.config.clone()) {
+            Ok(config) => {
+                if config.enabled == Some(true)
+                    && config
+                        .bound_catalog_ids
+                        .as_ref()
+                        .is_some_and(|ids| ids.iter().any(|id| id == catalog_id))
+                {
+                    return Ok(Some(resolve_proxy_from_row(secrets, row, config).await?));
+                }
+            }
+            Err(_) => {
+                if row.config.get("enabled").and_then(JsonValue::as_bool) == Some(true)
+                    && proxy_bindings(&row.config).any(|id| id == catalog_id)
+                {
+                    return Err(invalid_config(
+                        "Matched catalog reverse proxy config is malformed",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub async fn resolve_external_proxy(
+    db: &Db,
+    secrets: &SecretStore,
+) -> AppResult<Option<ResolvedProxy>> {
+    if !is_global_proxy_enabled(db).await? {
+        return Ok(None);
+    }
+    let rows = list_service_configs_db(db, Some("reverse_proxy".into())).await?;
+    let mut matches = Vec::new();
+    for row in rows {
+        match serde_json::from_value::<ReverseProxyConfig>(row.config.clone()) {
+            Ok(config) => {
+                if config.enabled == Some(true) && config.apply_to_external == Some(true) {
+                    matches.push((row, config));
+                }
+            }
+            Err(_) => {
+                if row.config.get("enabled").and_then(JsonValue::as_bool) == Some(true)
+                    && is_apply_to_external(&row.config)
+                {
+                    return Err(invalid_config(
+                        "Matched external reverse proxy config is malformed",
+                    ));
+                }
+            }
+        }
+    }
+    if matches.len() > 1 {
+        tracing::warn!(
+            count = matches.len(),
+            selected_service_id = %matches[0].0.service_id,
+            "Multiple enabled external reverse_proxy configs found; selecting earliest"
+        );
+    }
+    let Some((row, config)) = matches.into_iter().next() else {
+        return Ok(None);
+    };
+    Ok(Some(resolve_proxy_from_row(secrets, row, config).await?))
 }
 
 fn normalize_stored_config(kind: &str, config: &mut JsonValue) {
@@ -609,8 +761,15 @@ fn proxy_bindings(config: &JsonValue) -> impl Iterator<Item = String> + '_ {
         .filter_map(|id| id.as_str().map(str::to_owned))
 }
 
-fn invalidate_proxy_bindings(app: &dyn EventSink, ids: &HashSet<String>) {
-    app.emit(CoreEvent::ProxyBindingsChanged(ids.clone()));
+fn is_apply_to_external(config: &JsonValue) -> bool {
+    config.get("applyToExternal").and_then(JsonValue::as_bool) == Some(true)
+}
+
+struct UpsertServiceOutcome {
+    view: ServiceConfigView,
+    affected_catalogs: HashSet<String>,
+    external_changed: bool,
+    cleared_views: Vec<ServiceConfigView>,
 }
 
 pub async fn upsert_service_config_core(
@@ -618,6 +777,15 @@ pub async fn upsert_service_config_core(
     secrets: &SecretStore,
     request: ServiceConfigUpsertRequest,
 ) -> AppResult<(ServiceConfigView, HashSet<String>)> {
+    let outcome = upsert_service_config_detailed(db, secrets, request).await?;
+    Ok((outcome.view, outcome.affected_catalogs))
+}
+
+async fn upsert_service_config_detailed(
+    db: &Db,
+    secrets: &SecretStore,
+    request: ServiceConfigUpsertRequest,
+) -> AppResult<UpsertServiceOutcome> {
     let secret_val = request.secret_value.map(Zeroizing::new);
     let secondary_val = request.secondary_secret_value.map(Zeroizing::new);
 
@@ -762,6 +930,10 @@ pub async fn upsert_service_config_core(
     let sref2 = next_secondary_ref.clone();
     let hint = next_masked_hint.filter(|_| allows_masked_hint(&service_kind, &request.config));
     let cfg_val = request.config.clone();
+    let new_external = skind == "reverse_proxy" && is_apply_to_external(&cfg_val);
+    let old_external = existing
+        .as_ref()
+        .is_some_and(|row| row.service_kind == "reverse_proxy" && is_apply_to_external(&row.config));
 
     let commit_res = db
         .write(move |tx| {
@@ -806,7 +978,48 @@ pub async fn upsert_service_config_core(
                 }
             };
 
-            Ok(ServiceConfigRow {
+            let mut cleared_views = Vec::new();
+            if new_external {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT service_id, service_kind, config_json, secret_ref, secondary_secret_ref,
+                                masked_hint, rev, created_at, modified_at
+                         FROM service_configs
+                         WHERE service_kind = 'reverse_proxy' AND service_id != ?1
+                         ORDER BY created_at ASC, service_id ASC",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let candidates: Vec<ServiceConfigRow> = stmt
+                    .query_map([&sid], map_service_config_row)
+                    .map_err(map_sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sqlite_err)?;
+                drop(stmt);
+
+                for mut other in candidates {
+                    if !is_apply_to_external(&other.config) {
+                        continue;
+                    }
+                    if let Some(obj) = other.config.as_object_mut() {
+                        obj.insert("applyToExternal".to_string(), JsonValue::Bool(false));
+                    }
+                    let cleared_json = serde_json::to_string(&other.config).map_err(|e| {
+                        AppError::internal(format!("Failed serializing cleared proxy config: {e}"))
+                    })?;
+                    tx.execute(
+                        "UPDATE service_configs
+                         SET config_json = ?1, rev = rev + 1, modified_at = ?2
+                         WHERE service_id = ?3 AND rev = ?4",
+                        rusqlite::params![cleared_json, now, other.service_id, other.rev],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    other.rev += 1;
+                    other.modified_at = now;
+                    cleared_views.push(ServiceConfigView::from(other));
+                }
+            }
+
+            let saved = ServiceConfigRow {
                 service_id: sid,
                 service_kind: skind,
                 config: cfg_val,
@@ -816,16 +1029,23 @@ pub async fn upsert_service_config_core(
                 rev: new_rev,
                 created_at,
                 modified_at: now,
-            })
+            };
+            Ok((saved, cleared_views))
         })
         .await;
 
     match commit_res {
-        Ok(saved) => {
+        Ok((saved, cleared_views)) => {
             for old_ref in old_refs_to_delete {
                 let _ = secrets.delete(&old_ref).await;
             }
-            Ok((ServiceConfigView::from(saved), affected_catalogs))
+            let external_changed = old_external || new_external || !cleared_views.is_empty();
+            Ok(UpsertServiceOutcome {
+                view: ServiceConfigView::from(saved),
+                affected_catalogs,
+                external_changed,
+                cleared_views,
+            })
         }
         Err(err) => {
             // Rollback newly written secrets on DB failure / CAS conflict!
@@ -879,7 +1099,7 @@ impl ServiceConfigChangedEvent {
             service_id: view.service_id.clone(),
             service_kind: view.service_kind.clone(),
             has_secret: view.has_secret,
-            active: service_is_active(&view.config, view.has_secret),
+            active: service_is_active_for_kind(&view.service_kind, &view.config, view.has_secret),
             rev: view.rev,
         }
     }
@@ -981,12 +1201,23 @@ pub mod api {
             secondary_secret_value,
             expected_rev,
         };
-        let (view, affected) = upsert_service_config_core(&db, &secrets, request).await?;
-        if view.service_kind == "reverse_proxy" {
-            invalidate_proxy_bindings(app, &affected);
+        let outcome = upsert_service_config_detailed(db, secrets, request).await?;
+        if outcome.view.service_kind == "reverse_proxy" {
+            let catalog_ids = if outcome.external_changed {
+                None
+            } else {
+                Some(outcome.affected_catalogs)
+            };
+            app.emit(CoreEvent::ProxyConfigChanged {
+                catalog_ids,
+                external_changed: outcome.external_changed,
+            });
+            for cleared in &outcome.cleared_views {
+                emit_service_config_changed(app, ServiceConfigChangedEvent::from_view(cleared));
+            }
         }
-        emit_service_config_changed(app, ServiceConfigChangedEvent::from_view(&view));
-        Ok(view)
+        emit_service_config_changed(app, ServiceConfigChangedEvent::from_view(&outcome.view));
+        Ok(outcome.view)
     }
 
     pub async fn service_config_delete(
@@ -995,9 +1226,18 @@ pub mod api {
         secrets: &SecretStore,
         service_id: String,
     ) -> AppResult<()> {
-        if let Some(deleted) = delete_service_config_core(&db, &secrets, &service_id).await? {
+        if let Some(deleted) = delete_service_config_core(db, secrets, &service_id).await? {
             if deleted.service_kind == "reverse_proxy" {
-                invalidate_proxy_bindings(app, &proxy_bindings(&deleted.config).collect());
+                let external_changed = is_apply_to_external(&deleted.config);
+                let catalog_ids = if external_changed {
+                    None
+                } else {
+                    Some(proxy_bindings(&deleted.config).collect())
+                };
+                app.emit(CoreEvent::ProxyConfigChanged {
+                    catalog_ids,
+                    external_changed,
+                });
             }
             emit_service_config_changed(
                 app,
@@ -1145,5 +1385,291 @@ pub mod api {
                 "Unsupported service kind",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static CTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "rex-svccfg-{label}-{}-{}",
+                std::process::id(),
+                CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSink(Arc<Mutex<Vec<CoreEvent>>>);
+    impl EventSink for RecordingSink {
+        fn emit(&self, event: CoreEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn reverse_proxy_config_backward_compat_and_url_validation() {
+        let legacy: ReverseProxyConfig = serde_json::from_value(serde_json::json!({
+            "name": "legacy",
+            "proxyUrl": "http://127.0.0.1:7890",
+            "enabled": true,
+            "boundCatalogIds": ["cat-1"]
+        }))
+        .unwrap();
+        assert_eq!(legacy.apply_to_external, None);
+
+        let modern: ReverseProxyConfig = serde_json::from_value(serde_json::json!({
+            "proxyUrl": "socks5h://[::1]:1080",
+            "enabled": true,
+            "applyToExternal": true
+        }))
+        .unwrap();
+        assert_eq!(modern.apply_to_external, Some(true));
+        assert!(serde_json::from_value::<ReverseProxyConfig>(serde_json::json!({
+            "unknownField": 1
+        }))
+        .is_err());
+
+        for ok in [
+            "http://127.0.0.1:7890",
+            "https://192.168.1.2:8443",
+            "socks5://localhost:1080",
+            "socks5h://[::1]:1080",
+        ] {
+            assert!(parse_proxy_url(ok).is_ok(), "Expected ok for {ok}");
+        }
+        for bad in [
+            "http://user:pass@127.0.0.1:7890",
+            "http://user@127.0.0.1:7890",
+            "http://127.0.0.1:7890?foo=bar",
+            "http://127.0.0.1:7890#frag",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:7890\n",
+            "http://127.0.0.1:7890\t",
+            "socks5://127.0.0.1",
+            "socks5h://127.0.0.1",
+            "ftp://127.0.0.1:21",
+        ] {
+            let err = parse_proxy_url(bad).unwrap_err();
+            assert_eq!(err.code, "service.proxyInvalidUrl", "bad={bad}");
+        }
+
+        // Disabled proxy with blank proxyUrl is tolerated; control characters and enabled blank/missing URL are rejected.
+        validate_service_config_payload(
+            "reverse_proxy",
+            &serde_json::json!({ "enabled": false, "proxyUrl": "   " }),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_service_config_payload(
+                "reverse_proxy",
+                &serde_json::json!({ "enabled": true, "proxyUrl": "http://127.0.0.1:7890\n" }),
+            )
+            .unwrap_err()
+            .code,
+            "service.proxyInvalidUrl"
+        );
+        assert_eq!(
+            validate_service_config_payload(
+                "reverse_proxy",
+                &serde_json::json!({ "enabled": false, "proxyUrl": "\n" }),
+            )
+            .unwrap_err()
+            .code,
+            "service.proxyInvalidUrl"
+        );
+        assert!(validate_service_config_payload(
+            "reverse_proxy",
+            &serde_json::json!({ "enabled": true, "proxyUrl": "   " }),
+        )
+        .is_err());
+        assert!(validate_service_config_payload(
+            "reverse_proxy",
+            &serde_json::json!({ "enabled": true }),
+        )
+        .is_err());
+
+        // Passwordless reverse_proxy is active when enabled with valid URL.
+        assert!(service_is_active_for_kind(
+            "reverse_proxy",
+            &serde_json::json!({ "enabled": true, "proxyUrl": "http://127.0.0.1:7890" }),
+            false,
+        ));
+        assert!(!service_is_active_for_kind(
+            "reverse_proxy",
+            &serde_json::json!({ "enabled": false, "proxyUrl": "http://127.0.0.1:7890" }),
+            true,
+        ));
+    }
+
+    #[tokio::test]
+    async fn mutual_exclusion_events_resolution_and_fail_closed() {
+        let dir = TempDir::new("mutex");
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let secrets = SecretStore::new_with_test_prefix(
+            db.clone(),
+            format!("RexTest-SvcCfg-{}/v1/", Uuid::new_v4().simple()),
+        );
+        let sink = RecordingSink::default();
+
+        // 1. Create proxy:a with applyToExternal=true (passwordless).
+        let view_a = api::service_config_upsert(
+            &sink,
+            &db,
+            &secrets,
+            "proxy:a".into(),
+            "reverse_proxy".into(),
+            serde_json::json!({
+                "name": "A",
+                "proxyUrl": "http://127.0.0.1:7890",
+                "enabled": true,
+                "applyToExternal": true
+            }),
+            SecretAction::Keep,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(view_a.rev, 1);
+
+        // 2. Create proxy:b with applyToExternal=true and secret -> must clear proxy:a atomically.
+        sink.0.lock().unwrap().clear();
+        let view_b = api::service_config_upsert(
+            &sink,
+            &db,
+            &secrets,
+            "proxy:b".into(),
+            "reverse_proxy".into(),
+            serde_json::json!({
+                "name": "B",
+                "proxyUrl": "http://127.0.0.1:7891",
+                "username": "alice",
+                "enabled": true,
+                "applyToExternal": true,
+                "boundCatalogIds": ["cat-1"]
+            }),
+            SecretAction::Set,
+            Some("super-secret-password".into()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(view_b.rev, 1);
+
+        let row_a = get_service_config_db(&db, "proxy:a").await.unwrap().unwrap();
+        assert_eq!(row_a.rev, 2);
+        assert_eq!(row_a.config["applyToExternal"], serde_json::json!(false));
+
+        let events = sink.0.lock().unwrap().clone();
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            CoreEvent::ProxyConfigChanged {
+                catalog_ids: None,
+                external_changed: true
+            }
+        )));
+        let changed_ids: Vec<_> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                CoreEvent::ToWindows {
+                    name: "service-config://changed",
+                    payload,
+                    ..
+                } => Some((
+                    payload["serviceId"].as_str().unwrap().to_string(),
+                    payload["active"].as_bool().unwrap(),
+                    payload["rev"].as_i64().unwrap(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert!(changed_ids.contains(&("proxy:a".into(), true, 2)));
+        assert!(changed_ids.contains(&("proxy:b".into(), true, 1)));
+
+        // 3. Global proxy.enabled=false -> resolve_external_proxy returns None.
+        assert!(resolve_external_proxy(&db, &secrets).await.unwrap().is_none());
+
+        // 4. Global proxy.enabled=true -> resolves proxy:b with redacted Debug.
+        db.set_setting_raw("proxy.enabled".into(), "true".into(), None)
+            .await
+            .unwrap();
+        let resolved = resolve_external_proxy(&db, &secrets)
+            .await
+            .unwrap()
+            .expect("external proxy must resolve");
+        assert_eq!(resolved.proxy_host, "127.0.0.1");
+        let dbg = format!("{resolved:?}");
+        assert!(dbg.contains("127.0.0.1"));
+        assert!(!dbg.contains("super-secret-password"));
+        assert!(!dbg.contains("alice"));
+
+        // 5. Catalog-only proxy emits targeted catalog_ids with external_changed=false.
+        sink.0.lock().unwrap().clear();
+        api::service_config_upsert(
+            &sink,
+            &db,
+            &secrets,
+            "proxy:c".into(),
+            "reverse_proxy".into(),
+            serde_json::json!({
+                "proxyUrl": "http://127.0.0.1:7892",
+                "enabled": true,
+                "boundCatalogIds": ["cat-2"]
+            }),
+            SecretAction::Keep,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(sink.0.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            CoreEvent::ProxyConfigChanged {
+                catalog_ids: Some(ids),
+                external_changed: false
+            } if ids.contains("cat-2")
+        )));
+
+        // 6. Fail-closed when SecretStore entry for matched proxy is missing.
+        let b_row = get_service_config_db(&db, "proxy:b").await.unwrap().unwrap();
+        let b_ref = b_row.secret_ref.unwrap();
+        secrets.delete(&b_ref).await.unwrap();
+        assert!(resolve_external_proxy(&db, &secrets).await.is_err());
+        assert!(resolve_catalog_proxy(&db, &secrets, "cat-1").await.is_err());
+
+        // 7. Deleting an applyToExternal=true proxy emits external_changed=true, catalog_ids=None.
+        sink.0.lock().unwrap().clear();
+        api::service_config_delete(&sink, &db, &secrets, "proxy:b".into())
+            .await
+            .unwrap();
+        assert!(sink.0.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            CoreEvent::ProxyConfigChanged {
+                catalog_ids: None,
+                external_changed: true
+            }
+        )));
+
+        db.close().await;
     }
 }

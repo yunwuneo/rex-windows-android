@@ -84,7 +84,7 @@ Windows 桌面端集成 `libmpv` 与 Web UI 的最大难点在于 Win32 窗口�
 - **同步桥保真**：`Widget.callSync`、`Widget.storage.*`、`Widget.sharedCache.*`、`Widget.i18n`、`Widget.html.load`（内嵌 Cheerio）在 JS 调用栈内严格保持同步语义。
 - **异步网络与 TMDB 桥**：
   - `Widget.http.{get,post,put,delete,request}` 严格复刻 Rex 行为细节（便捷方法 `decodable || true`、超时默认 20s 钳位 3–40s、Cookie Jar、重定向控制、GB18030 解码回退、zlib 解压、base64）。
-  - `Widget.tmdb.get` 由 Rust 提供（支持用户配置 TMDB API Key 与可选反代域名）。
+  - `Widget.tmdb.get` 由 Rust 提供（支持用户配置 TMDB API Key 与可选外网反向代理出口）。
 - **完整功能面**：首页/分类列表、搜索、详情（`loadDetail`）、流媒体（`loadResource`）、字幕（`loadSubtitle` + `resolveSubtitleArchive`）、弹幕（`searchDanmu` / `getDetail` / `getComments`，保留跨来源 `__REX_DANMU_SERVER__` ID 绑定）。
 - **离线验收基线**：以 `rex-tmdb`、`bangumi`、`danmu`、`nlsearch` 四类官方模块契约为自动化测试夹具。
 
@@ -100,6 +100,19 @@ Windows 桌面端集成 `libmpv` 与 Web UI 的最大难点在于 Win32 窗口�
   - 全部 **13 种 `BoardWidgetStyle`** 首页画板布局 + 可视化首页编辑器（增删、拖排、样式切换、显隐、导入导出）。
   - 影视详情页 Hero 动态取色 + **待看票根（Watchlist Ticket-Stub）** 弹出动效与撤销反馈。
   - 播放器 **左上角起播规格 HUD**（4K / DV / HDR10+ / Atmos / 编码徽标，单代次去重，仅在 `file-loaded` + `vo-configured` + `playback-restart` 首帧触发一次）、**像素恐龙起播缓冲动画**（Canvas 分层帧动画 + 可开关回退）、时间轴缩略图预览与片段跳过（片头/片尾自动与手动模式）、弹幕高帧率渲染层、可录制快捷键系统。
+
+### 2.5 统一 App 内外网代理作用域与安全隔离边界
+
+三端（Windows / Android Mobile / Android TV）共用 Rust 核心 `service_configs`（`service_kind = "reverse_proxy"`、`service_id = "proxy:<id>"`）与全局总开关 `proxy.enabled`，协议支持 `http://`、`https://`、`socks5://`、`socks5h://`（禁止内嵌凭据、query、fragment 与端口 `0`，推荐 `http://` 或 `socks5h://`；支持本机 `127.0.0.1` 与局域网代理）。
+
+1. **双作用域划分（`boundCatalogIds` vs `applyToExternal`）**：
+   - **`boundCatalogIds`（同源媒体库代理）**：仅作用于显式绑定的 Drivemby / Emby 实例 API 会话（`DrivembyRegistry` 为绑定目录构建独立代理客户端）。
+   - **`applyToExternal`（全局唯一外网代理出口）**：当任意 `reverse_proxy` 保存 `applyToExternal: true` 时，后端在同一事务内自动将其他 `reverse_proxy` 的 `applyToExternal` 置为 `false` 并递增其 `rev`。在 `proxy.enabled = true` 且存在启用中的 `applyToExternal` 节点时，外网出口统一覆盖：外部图片（`rex-img://localhost/ext`）、Drivemby 图片 `302` 跳转、TMDB API、第三方片段跳过源（TheIntroDB / IntroDB / PublicMetaDB）及 RexScript 插件常规外网请求（`Widget.http.*` / `Widget.tmdb.get`）。
+2. **严格直连隔离（永不接入用户代理）**：
+   - 媒体直连 CDN / 视频流播放（Windows `libmpv`、Android `Media3` / `libmpv`）、RexScript 插件大流量视频流、`127.0.0.1` 本地 SMB 回环代理、App 自动更新器（FaynoSync / OSS）与匿名遥测始终保持直连隔离，确保高带宽媒体流与基础更新链路不受代理影响。
+3. **`ProxyHostExemptDnsResolver` 与 Fail-Closed 安全原则**：
+   - 启用代理时，仅对配置解析出的代理宿主地址通过 `ProxyHostExemptDnsResolver` 豁免本机/局域网连通限制，所有目标请求 URL 仍受严格 SSRF 与本机网卡枚举校验约束（Windows `GetAdaptersAddresses` / Android `libc::getifaddrs` 枚举失败即 Fail-Closed 拒绝）。
+   - 当 `proxy.enabled` 与 `applyToExternal` 开启但代理 URL 无效、缺失或客户端构造失败时，执行 **Fail-Closed** 策略拒绝请求而不静默降级为直连；代理凭据仅存 `SecretStore` 恒不回显，跨源重定向严格剥离认证请求头。
 
 ---
 

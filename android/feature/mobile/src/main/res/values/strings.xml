@@ -355,4 +355,8 @@
     <string name="line_count">Maximum lines</string>
     <string name="segment_ready">Set a start and end while the video is playing.</string>
     <string name="hardware_decoding">Hardware decoding</string>
+    <string name="service_saved">Service settings saved</string>
+    <string name="proxy_apply_to_external">Apply to external requests</string>
+    <string name="proxy_scope_hint">Recommended: http:// or socks5h:// (e.g. http://192.168.1.10:7890). Covers external images, TMDB, skip sources, and RexScript general requests while keeping media video streams and app updates direct.</string>
+    <string name="proxy_url_placeholder">http://192.168.1.10:7890</string>
 </resources>

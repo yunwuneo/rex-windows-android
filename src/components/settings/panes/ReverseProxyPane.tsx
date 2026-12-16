@@ -56,6 +56,7 @@ export function ReverseProxyPane({
   const [url, setUrl] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [applyToExternal, setApplyToExternal] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const openAddDialog = () => {
@@ -64,6 +65,7 @@ export function ReverseProxyPane({
     setUrl("");
     setUsername("");
     setPassword("");
+    setApplyToExternal(false);
     setDialogOpen(true);
   };
 
@@ -73,6 +75,7 @@ export function ReverseProxyPane({
     setUrl(String(item.config.proxyUrl ?? ""));
     setUsername(String(item.config.username ?? ""));
     setPassword("");
+    setApplyToExternal(Boolean(item.config.applyToExternal));
     setDialogOpen(true);
   };
 
@@ -89,6 +92,7 @@ export function ReverseProxyPane({
           name: name.trim(),
           proxyUrl: url.trim(),
           enabled: editing?.config.enabled ?? true,
+          applyToExternal,
           username: username.trim() || undefined,
           boundCatalogIds: existingCatalogIds,
         },
@@ -176,6 +180,7 @@ export function ReverseProxyPane({
             proxyUrl: p.config.proxyUrl,
             username: p.config.username,
             enabled: p.config.enabled,
+            applyToExternal: p.config.applyToExternal,
             boundCatalogIds: updatedIds,
           },
           secretAction: "keep",
@@ -242,6 +247,9 @@ export function ReverseProxyPane({
                   <span className="truncate text-[14px] font-semibold text-fg">
                     {String(p.config.name ?? p.serviceId)}
                   </span>
+                  {p.config.applyToExternal && (
+                    <SpecBadge tone="accent">{rp.externalBadge}</SpecBadge>
+                  )}
                   {p.hasSecret && <SpecBadge>{common.secretSaved}</SpecBadge>}
                 </div>
                 <div className="font-mono-code truncate text-[12px] text-fg-muted">
@@ -350,7 +358,7 @@ export function ReverseProxyPane({
             label={rp.urlLabel}
             value={url}
             onChange={(e) => setUrl(e.target.value)}
-            placeholder="https://proxy.example.com"
+            placeholder={rp.urlPlaceholder}
           />
           <TextField
             label={rp.usernameLabel}
@@ -367,6 +375,12 @@ export function ReverseProxyPane({
                 ? common.secretSaved
                 : common.secretPlaceholder
             }
+          />
+          <Switch
+            checked={applyToExternal}
+            onChange={setApplyToExternal}
+            label={rp.applyToExternalLabel}
+            description={rp.applyToExternalDesc}
           />
         </div>
       </Dialog>

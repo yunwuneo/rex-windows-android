@@ -124,40 +124,6 @@ impl ClientIdentity {
     }
 }
 
-fn is_ipv6_unicast_link_local(ip: std::net::Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xffc0) == 0xfe80
-}
-
-fn is_disallowed_redirect_host(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified() || ip.is_link_local(),
-        Some(url::Host::Ipv6(ip)) => {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || is_ipv6_unicast_link_local(ip)
-                || ip
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified() || v4.is_link_local())
-        }
-        Some(url::Host::Domain(d)) => {
-            let lower = d.trim_end_matches('.').to_ascii_lowercase();
-            lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost")
-        }
-        None => true,
-    }
-}
-
-/// Validate a redirect target URL for the token-free `anon_client` (M1):
-/// - Only allows `https` (or `http` when `allow_http` is enabled for the catalog);
-/// - Rejects loopback, unspecified, and link-local (`169.254.0.0/16`, `fe80::/10`, and IPv4-mapped IPv6).
-pub(crate) fn is_allowed_anon_redirect_url(url: &Url, allow_http: bool) -> bool {
-    let scheme_ok = url.scheme() == "https" || (allow_http && url.scheme() == "http");
-    if !scheme_ok {
-        return false;
-    }
-    !is_disallowed_redirect_host(url)
-}
-
 /// Validate an Emby/Drivemby URL path segment (`item_id`, `series_id`, `history_id`, `catalog_id`, `user_id`) (M2).
 /// Rejects empty values, `/`, `\`, `..`, `?`, `#`, encoded path separators, and control characters.
 pub fn validate_emby_path_segment<'a>(label: &str, value: &'a str) -> AppResult<&'a str> {
@@ -186,32 +152,36 @@ pub fn validate_emby_path_segment<'a>(label: &str, value: &'a str) -> AppResult<
     Ok(value)
 }
 
-fn build_anon_client(allow_http: bool) -> AppResult<Client> {
-    let redirect_policy = Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("too many redirects");
-        }
-        if !is_allowed_anon_redirect_url(attempt.url(), allow_http) {
-            return attempt.error("disallowed redirect target");
-        }
-        attempt.follow()
-    });
-    crate::http_client::builder()
+pub(super) fn build_anon_client(
+    proxy: Option<crate::workspace::service_config::ResolvedProxy>,
+) -> AppResult<Client> {
+    let mut builder = crate::http_client::builder()
+        .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(DEFAULT_REQUEST_TIMEOUT)
-        .redirect(redirect_policy)
+        .redirect(Policy::none());
+    if let Some(resolved) = proxy {
+        builder = builder
+            .proxy(resolved.proxy)
+            .dns_resolver(Arc::new(
+                crate::rexscript::net::ProxyHostExemptDnsResolver::new(&resolved.proxy_host),
+            ));
+    } else {
+        builder = builder.dns_resolver(Arc::new(crate::rexscript::net::ValidatedDnsResolver));
+    }
+    builder
         .build()
         .map_err(|e| AppError::internal(format!("Failed creating anonymous HTTP client: {e}")))
 }
 
 /// Build the reqwest clients per B7 & M1:
 /// 1) `api_client`: same-origin redirects ONLY (never leaks `X-Emby-Token` / `X-Emby-Authorization` cross-origin).
-/// 2) `anon_https_client`: token-free client for HTTPS-only CDN/image redirects (blocks loopback/link-local/HTTP downgrade).
-/// 3) `anon_http_client`: token-free client for catalogs with `allow_http=true` (blocks loopback/link-local).
+/// 2) `anon_https_client`: token-free client for HTTPS-only CDN/image redirects (direct with `ValidatedDnsResolver` and `Policy::none()`).
+/// 3) `anon_http_client`: token-free client for catalogs with `allow_http=true` (direct with `ValidatedDnsResolver` and `Policy::none()`).
 pub fn build_http_clients() -> AppResult<(Client, Client, Client)> {
     let api_client = build_api_client(None)?;
-    let anon_https_client = build_anon_client(false)?;
-    let anon_http_client = build_anon_client(true)?;
+    let anon_https_client = build_anon_client(None)?;
+    let anon_http_client = build_anon_client(None)?;
 
     Ok((api_client, anon_https_client, anon_http_client))
 }
@@ -2405,71 +2375,154 @@ impl DrivembySession {
         path: &str,
         query: &[(String, String)],
     ) -> AppResult<(Vec<u8>, String)> {
-        let resp = self
-            .send_authed(Method::GET, path, query, None, None)
-            .await?;
+        const MAX_IMAGE_RETRIES: usize = 2;
+        let cancel = crate::request::token();
+        for attempt in 0..=MAX_IMAGE_RETRIES {
+            match self.fetch_raster_once(path, query, &cancel).await {
+                Ok(ok) => return Ok(ok),
+                Err(RasterAttemptError::Cancelled) => {
+                    return Err(AppError::non_retryable(
+                        "drivemby.imageCancelled",
+                        "Image fetch cancelled",
+                    ));
+                }
+                Err(RasterAttemptError::Fatal(err)) => return Err(err),
+                Err(RasterAttemptError::Retryable { err, retry_after }) => {
+                    if attempt >= MAX_IMAGE_RETRIES {
+                        return Err(err);
+                    }
+                    let backoff = retry_after.unwrap_or_else(|| match attempt {
+                        0 => Duration::from_millis(250),
+                        _ => Duration::from_millis(750),
+                    });
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Err(AppError::non_retryable(
+                                "drivemby.imageCancelled",
+                                "Image fetch cancelled",
+                            ));
+                        }
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                }
+            }
+        }
+        unreachable!("fetch_raster retry loop always returns")
+    }
 
-        let mut final_resp = if resp.status().is_redirection() {
+    async fn fetch_raster_once(
+        &self,
+        path: &str,
+        query: &[(String, String)],
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(Vec<u8>, String), RasterAttemptError> {
+        if cancel.is_cancelled() {
+            return Err(RasterAttemptError::Cancelled);
+        }
+        let mut resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(RasterAttemptError::Cancelled),
+            res = self.send_authed(Method::GET, path, query, None, None) => {
+                match res {
+                    Ok(r) => r,
+                    Err(err) if err.retryable => {
+                        let sanitized = if err.code == "drivemby.networkError" {
+                            AppError::retryable(
+                                "drivemby.networkError",
+                                "Drivemby image request failed due to network error",
+                            )
+                        } else {
+                            err
+                        };
+                        return Err(RasterAttemptError::Retryable {
+                            err: sanitized,
+                            retry_after: None,
+                        });
+                    }
+                    Err(err) => return Err(RasterAttemptError::Fatal(err)),
+                }
+            }
+        };
+
+        let mut current_url = resp.url().clone();
+        let mut hop = 0usize;
+        while resp.status().is_redirection() {
+            if hop >= 5 {
+                return Err(RasterAttemptError::Fatal(AppError::non_retryable(
+                    "drivemby.imageRedirectBlocked",
+                    "Too many image redirects",
+                )));
+            }
             let location = resp
                 .headers()
                 .get(LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| {
-                    AppError::non_retryable(
+                    RasterAttemptError::Fatal(AppError::non_retryable(
                         "drivemby.imageRedirectMissing",
                         "Image 3xx response missing Location header",
-                    )
-                })?
-                .to_string();
-            let base = Url::parse(&self.active_base_url())
-                .map_err(|e| AppError::internal(e.to_string()))?;
-            let target = Url::parse(&location)
-                .or_else(|_| base.join(&location))
-                .map_err(|e| AppError::invalid_arg(format!("Invalid redirect URL: {e}")))?;
-
-            let scheme_ok =
-                target.scheme() == "https" || (self.allow_http && target.scheme() == "http");
-            if !scheme_ok {
-                return Err(AppError::non_retryable(
+                    ))
+                })?;
+            let next_url = current_url.join(location).map_err(|_| {
+                RasterAttemptError::Fatal(AppError::non_retryable(
                     "drivemby.imageRedirectBlocked",
-                    format!("Disallowed image redirect scheme '{}'", target.scheme()),
-                ));
-            }
+                    "Invalid image redirect URL",
+                ))
+            })?;
 
-            // Block SSRF targets (loopback / unspecified / link-local) on hop 1 too (M1).
-            // Only unit tests hosting both mock origin and mock CDN on 127.0.0.1 bypass the loopback check on hop 1.
+            // Block SSRF targets on every hop. Only unit tests hosting both mock origin
+            // and mock CDN on 127.0.0.1 bypass the loopback check on hop 0.
             let allow_test_loopback = cfg!(test)
+                && hop == 0
                 && self.allow_http
-                && matches!(base.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
-                && matches!(target.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback());
-            if !allow_test_loopback && !is_allowed_anon_redirect_url(&target, self.allow_http) {
-                return Err(AppError::non_retryable(
-                    "drivemby.imageRedirectBlocked",
-                    "Disallowed image redirect target host",
-                ));
+                && matches!(current_url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+                && matches!(next_url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+                && matches!(next_url.scheme(), "http" | "https")
+                && next_url.username().is_empty()
+                && next_url.password().is_none();
+
+            if !allow_test_loopback {
+                crate::rexscript::net::validate_egress_url(next_url.as_str(), !self.allow_http)
+                    .map_err(|err| {
+                        RasterAttemptError::Fatal(AppError::non_retryable(
+                            "drivemby.imageRedirectBlocked",
+                            err.message,
+                        ))
+                    })?;
             }
 
-            // Follow cross-origin CDN redirect using the token-free `anon_client`!
-            self.anon_client.get(target).send().await.map_err(|e| {
-                AppError::retryable(
-                    "drivemby.imageNetworkError",
-                    format!("Failed fetching redirected image: {e}"),
-                )
-            })?
-        } else {
-            resp
-        };
+            current_url = next_url.clone();
+            hop += 1;
 
-        if !final_resp.status().is_success() {
-            return Err(AppError::new(
-                "drivemby.imageHttpError",
-                format!("Image fetch returned HTTP {}", final_resp.status().as_u16()),
-                final_resp.status().is_server_error(),
-                Some(serde_json::json!({ "status": final_resp.status().as_u16() })),
-            ));
+            // Follow cross-origin CDN redirects using the token-free `anon_client`.
+            resp = tokio::select! {
+                _ = cancel.cancelled() => return Err(RasterAttemptError::Cancelled),
+                res = self.anon_client.get(next_url).send() => {
+                    res.map_err(map_raster_reqwest_err)?
+                }
+            };
         }
 
-        let content_type = final_resp
+        let status = resp.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let retry_after = if status == StatusCode::TOO_MANY_REQUESTS {
+                parse_retry_after_capped(resp.headers())
+            } else {
+                None
+            };
+            let err = AppError::new(
+                "drivemby.imageHttpError",
+                format!("Image fetch returned HTTP {code}"),
+                status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
+                Some(serde_json::json!({ "status": code })),
+            );
+            if matches!(code, 429 | 502 | 503 | 504) {
+                return Err(RasterAttemptError::Retryable { err, retry_after });
+            }
+            return Err(RasterAttemptError::Fatal(err));
+        }
+
+        let content_type = resp
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -2477,19 +2530,72 @@ impl DrivembySession {
             .unwrap_or_else(|| "image/jpeg".to_string());
 
         let mut bytes = Vec::new();
-        while let Some(chunk) = final_resp.chunk().await.map_err(|_| {
-            AppError::retryable("drivemby.imageReadError", "Could not read image data")
-        })? {
+        loop {
+            let next_chunk = tokio::select! {
+                _ = cancel.cancelled() => return Err(RasterAttemptError::Cancelled),
+                chunk = resp.chunk() => {
+                    chunk.map_err(|_| RasterAttemptError::Retryable {
+                        err: AppError::retryable("drivemby.imageReadError", "Could not read image data"),
+                        retry_after: None,
+                    })?
+                }
+            };
+            let Some(chunk) = next_chunk else { break };
             if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-                return Err(AppError::non_retryable(
+                return Err(RasterAttemptError::Fatal(AppError::non_retryable(
                     "drivemby.imageTooLarge",
                     "Image exceeds 16 MiB maximum size",
-                ));
+                )));
             }
             bytes.extend_from_slice(&chunk);
         }
 
         Ok((bytes, content_type))
+    }
+}
+
+enum RasterAttemptError {
+    Cancelled,
+    Fatal(AppError),
+    Retryable {
+        err: AppError,
+        retry_after: Option<Duration>,
+    },
+}
+
+fn parse_retry_after_capped(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs).min(Duration::from_secs(3)))
+}
+
+fn map_raster_reqwest_err(err: reqwest::Error) -> RasterAttemptError {
+    if crate::rexscript::net::is_blocked_dns_error(&err) {
+        return RasterAttemptError::Fatal(AppError::non_retryable(
+            "drivemby.imageRedirectBlocked",
+            "Image request blocked by DNS egress policy",
+        ));
+    }
+    if err.is_timeout() {
+        return RasterAttemptError::Retryable {
+            err: AppError::retryable("drivemby.imageTimeout", "Image request timed out"),
+            retry_after: None,
+        };
+    }
+    if err.is_connect() {
+        return RasterAttemptError::Retryable {
+            err: AppError::retryable(
+                "drivemby.imageNetworkError",
+                "Failed connecting to image host",
+            ),
+            retry_after: None,
+        };
+    }
+    RasterAttemptError::Retryable {
+        err: AppError::retryable("drivemby.imageNetworkError", "Image network request failed"),
+        retry_after: None,
     }
 }
 
@@ -3940,37 +4046,43 @@ mod tests {
 
     #[test]
     fn anon_redirect_policy_blocks_http_downgrade_and_ssrf_hosts() {
-        assert!(is_allowed_anon_redirect_url(
-            &Url::parse("https://cdn.example.com/poster.jpg").unwrap(),
-            false
-        ));
-        assert!(!is_allowed_anon_redirect_url(
-            &Url::parse("http://cdn.example.com/poster.jpg").unwrap(),
-            false
-        ));
-        assert!(is_allowed_anon_redirect_url(
-            &Url::parse("http://cdn.example.com/poster.jpg").unwrap(),
-            true
-        ));
+        assert!(
+            crate::rexscript::net::validate_egress_url("https://cdn.example.com/poster.jpg", true)
+                .is_ok()
+        );
+        assert!(
+            crate::rexscript::net::validate_egress_url("http://cdn.example.com/poster.jpg", true)
+                .is_err()
+        );
+        assert!(
+            crate::rexscript::net::validate_egress_url("http://cdn.example.com/poster.jpg", false)
+                .is_ok()
+        );
         for blocked in [
             "https://127.0.0.1/a.jpg",
             "http://127.0.0.1:8080/a.jpg",
             "https://localhost/a.jpg",
             "https://sub.localhost/a.jpg",
             "https://0.0.0.0/a.jpg",
+            "https://10.0.0.1/a.jpg",
+            "https://192.168.1.1/a.jpg",
+            "https://100.100.100.200/latest/meta-data/",
             "https://169.254.169.254/latest/meta-data/",
             "http://169.254.169.254/latest/meta-data/",
             "https://[::1]/a.jpg",
             "https://[::]/a.jpg",
             "https://[fe80::1]/a.jpg",
+            "https://[fc00::1]/a.jpg",
             "https://[::ffff:127.0.0.1]/a.jpg",
             "https://[::ffff:169.254.169.254]/a.jpg",
             "https://[::ffff:0.0.0.0]/a.jpg",
+            "https://user:pass@cdn.example.com/a.jpg",
+            "https://foo.local/a.jpg",
+            "https://meta.internal/a.jpg",
             "ftp://cdn.example.com/a.jpg",
         ] {
-            let u = Url::parse(blocked).unwrap();
             assert!(
-                !is_allowed_anon_redirect_url(&u, true),
+                crate::rexscript::net::validate_egress_url(blocked, false).is_err(),
                 "Expected redirect target to be blocked: {blocked}"
             );
         }
@@ -4001,19 +4113,81 @@ mod tests {
         })
         .await;
 
-        let (_, _, anon_http) = build_http_clients().unwrap();
-        let res = anon_http
+        let (api_port, api_srv) = start_mock_http(move |_req| async move {
+            let loc = format!("http://127.0.0.1:{hop_port}/start");
+            http::Response::builder()
+                .status(302)
+                .header("location", loc)
+                .body(Full::new(bytes::Bytes::new()))
+                .unwrap()
+        })
+        .await;
+
+        // 1. Raw anon_client uses Policy::none() and never auto-follows redirects.
+        let (api_client, _, anon_http) = build_http_clients().unwrap();
+        let raw_resp = anon_http
             .get(format!("http://127.0.0.1:{hop_port}/start"))
             .send()
-            .await;
-        assert!(
-            res.is_err(),
-            "anon_client must block redirect hop to loopback"
-        );
+            .await
+            .unwrap();
+        assert_eq!(raw_resp.status(), 302);
         assert_eq!(hit_target.load(Ordering::SeqCst), 0);
 
+        // 2. fetch_raster enforces validate_egress_url on hop >= 1 and blocks 2nd-hop loopback.
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let secrets = SecretStore::new_with_test_prefix(
+            db.clone(),
+            format!("RexTest-Hop2-{}/v1/", uuid::Uuid::new_v4().simple()),
+        );
+        let cat_id = uuid::Uuid::new_v4().to_string();
+        let tok_ref = secrets
+            .put(
+                SecretKind::DrivembyToken,
+                &cat_id,
+                Zeroizing::new("tok".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+        let base = format!("http://127.0.0.1:{api_port}/emby");
+        let row = CatalogRow {
+            id: cat_id,
+            kind: "drivemby".into(),
+            name: "Hop2".into(),
+            server_url: base.clone(),
+            latest_server_url: base,
+            backup_urls: Vec::new(),
+            allow_http: true,
+            user_name: "u@test.com".into(),
+            user_id: "u1".into(),
+            server_id: "srv-1".into(),
+            device_id: "dev-1".into(),
+            password_ref: None,
+            token_ref: Some(tok_ref.clone()),
+            auth_state: "ok".into(),
+            prefer_original_strm: false,
+            rev: 1,
+            created_at: now_unix_ms(),
+            modified_at: now_unix_ms(),
+            deleted_at: None,
+        };
+        db.insert_catalog(row.clone()).await.unwrap();
+        let session =
+            DrivembySession::from_catalog(&row, api_client, anon_http, db.clone(), secrets.clone(), None)
+                .await;
+        let err = session
+            .fetch_image_bytes("item-1", "Primary", 0, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "drivemby.imageRedirectBlocked");
+        assert_eq!(hit_target.load(Ordering::SeqCst), 0);
+
+        let _ = secrets.delete(&tok_ref).await;
+        api_srv.abort();
         hop_srv.abort();
         target_srv.abort();
+        db.close().await;
     }
 
     #[test]
@@ -4041,5 +4215,178 @@ mod tests {
         assert!(parse_rex_img_uri("rex-img://localhost/cat-1/item-1/Primary/0?tag=t1").is_ok());
         assert!(parse_rex_img_uri("rex-img://localhost/cat-1/item..1/Primary/0").is_err());
         assert!(parse_rex_img_uri("rex-img://localhost/cat-1/item%2f1/Primary/0").is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_raster_retries_transient_errors_respects_cancel_and_redacts_urls() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = attempts.clone();
+        let (cdn_port, cdn_srv) = start_mock_http(move |req| {
+            let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match req.uri().path() {
+                    "/retry-ok" => match n {
+                        0 => http::Response::builder()
+                            .status(503)
+                            .body(Full::new(bytes::Bytes::new()))
+                            .unwrap(),
+                        1 => http::Response::builder()
+                            .status(429)
+                            .header("retry-after", "0")
+                            .body(Full::new(bytes::Bytes::new()))
+                            .unwrap(),
+                        _ => http::Response::builder()
+                            .status(200)
+                            .header("content-type", "image/png")
+                            .body(Full::new(bytes::Bytes::from_static(b"\x89PNG\r\n\x1a\n")))
+                            .unwrap(),
+                    },
+                    "/not-found" => http::Response::builder()
+                        .status(404)
+                        .body(Full::new(bytes::Bytes::new()))
+                        .unwrap(),
+                    "/slow" => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        http::Response::builder()
+                            .status(200)
+                            .body(Full::new(bytes::Bytes::from_static(b"\x89PNG\r\n\x1a\n")))
+                            .unwrap()
+                    }
+                    "/rel-ssrf" => http::Response::builder()
+                        .status(302)
+                        .header("location", "/next-hop")
+                        .body(Full::new(bytes::Bytes::new()))
+                        .unwrap(),
+                    "/next-hop" => http::Response::builder()
+                        .status(302)
+                        .header("location", "http://169.254.169.254/latest/meta-data/")
+                        .body(Full::new(bytes::Bytes::new()))
+                        .unwrap(),
+                    _ => http::Response::builder()
+                        .status(400)
+                        .body(Full::new(bytes::Bytes::new()))
+                        .unwrap(),
+                }
+            }
+        })
+        .await;
+
+        let (api_port, api_srv) = start_mock_http(move |req| async move {
+            let target = match req.uri().path() {
+                "/emby/Items/ok/Images/Primary/0" => format!("http://127.0.0.1:{cdn_port}/retry-ok"),
+                "/emby/Items/nf/Images/Primary/0" => format!("http://127.0.0.1:{cdn_port}/not-found"),
+                "/emby/Items/slow/Images/Primary/0" => format!("http://127.0.0.1:{cdn_port}/slow"),
+                "/emby/Items/relssrf/Images/Primary/0" => {
+                    format!("http://127.0.0.1:{cdn_port}/rel-ssrf")
+                }
+                _ => "https://cdn.example.invalid/signed?token=SUPER_SECRET_SIG".to_string(),
+            };
+            http::Response::builder()
+                .status(302)
+                .header("location", target)
+                .body(Full::new(bytes::Bytes::new()))
+                .unwrap()
+        })
+        .await;
+
+        let dir = TempDir::new();
+        let db = Db::open_in_dir(&dir.0).unwrap();
+        let secrets = SecretStore::new_with_test_prefix(
+            db.clone(),
+            format!("RexTest-Raster-{}/v1/", uuid::Uuid::new_v4().simple()),
+        );
+        let cat_id = uuid::Uuid::new_v4().to_string();
+        let tok_ref = secrets
+            .put(
+                SecretKind::DrivembyToken,
+                &cat_id,
+                Zeroizing::new("tok".into()),
+                "test",
+            )
+            .await
+            .unwrap();
+        let base = format!("http://127.0.0.1:{api_port}/emby");
+        let row = CatalogRow {
+            id: cat_id,
+            kind: "drivemby".into(),
+            name: "Raster".into(),
+            server_url: base.clone(),
+            latest_server_url: base,
+            backup_urls: Vec::new(),
+            allow_http: true,
+            user_name: "u@test.com".into(),
+            user_id: "u1".into(),
+            server_id: "srv-1".into(),
+            device_id: "dev-1".into(),
+            password_ref: None,
+            token_ref: Some(tok_ref.clone()),
+            auth_state: "ok".into(),
+            prefer_original_strm: false,
+            rev: 1,
+            created_at: now_unix_ms(),
+            modified_at: now_unix_ms(),
+            deleted_at: None,
+        };
+        db.insert_catalog(row.clone()).await.unwrap();
+        let (api_client, _, anon_http) = build_http_clients().unwrap();
+        let session =
+            DrivembySession::from_catalog(&row, api_client, anon_http, db.clone(), secrets.clone(), None)
+                .await;
+
+        // 1. 503 -> 429 -> 200 succeeds after 3 attempts.
+        let (bytes, ct) = session
+            .fetch_image_bytes("ok", "Primary", 0, None)
+            .await
+            .unwrap();
+        assert_eq!(ct, "image/png");
+        assert!(bytes.starts_with(b"\x89PNG"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // 2. 404 is NEVER retried (exactly 1 attempt).
+        attempts.store(0, Ordering::SeqCst);
+        let err_404 = session
+            .fetch_image_bytes("nf", "Primary", 0, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err_404.code, "drivemby.imageHttpError");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // 3. Relative redirect + SSRF on hop 2 is blocked without retrying.
+        attempts.store(0, Ordering::SeqCst);
+        let err_ssrf = session
+            .fetch_image_bytes("relssrf", "Primary", 0, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err_ssrf.code, "drivemby.imageRedirectBlocked");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1); // /rel-ssrf -> /next-hop blocked on hop 1
+
+        // 4. Network error message is sanitized (never contains signed query token).
+        let err_net = session
+            .fetch_image_bytes("leak", "Primary", 0, None)
+            .await
+            .unwrap_err();
+        assert!(!err_net.message.contains("SUPER_SECRET_SIG"));
+        assert!(!err_net.message.contains("cdn.example.invalid"));
+
+        // 5. Cancellation aborts immediately and releases ImageProxyService permit.
+        let proxy = ImageProxyService::new(db.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_trigger.cancel();
+        });
+        let started = Instant::now();
+        let cancel_err = crate::request::scope(cancel, proxy.get_or_fetch(&session, "slow", "Primary", 0, None))
+            .await
+            .unwrap_err();
+        assert_eq!(cancel_err.code, "drivemby.imageCancelled");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(proxy.fetch_permits.available_permits(), 8);
+
+        let _ = secrets.delete(&tok_ref).await;
+        api_srv.abort();
+        cdn_srv.abort();
+        db.close().await;
     }
 }

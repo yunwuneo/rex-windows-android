@@ -14,7 +14,10 @@ pub enum CoreEvent {
         name: &'static str,
         payload: Value,
     },
-    ProxyBindingsChanged(std::collections::HashSet<String>),
+    ProxyConfigChanged {
+        catalog_ids: Option<std::collections::HashSet<String>>,
+        external_changed: bool,
+    },
     SettingChanged {
         record: crate::storage::db::SettingRecord,
         source: String,

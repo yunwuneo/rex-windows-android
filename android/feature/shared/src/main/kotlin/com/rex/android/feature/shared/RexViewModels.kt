@@ -190,7 +190,48 @@ class SettingsViewModel(private val core: RexCoreRepository) : RexLoadViewModel<
     suspend fun export() = core.exportBackup().toString()
     fun import(text: String) = write({ core.importBackup(text) }, ::refresh)
     fun service(request: JsonObject) = write({ core.saveService(request) }, ::refresh)
+    suspend fun saveService(request: JsonObject): ServiceConfig = core.saveService(request).also { refresh() }
     suspend fun testService(id: String) = core.testService(id)
+}
+
+/** Picks the active external proxy first, then the platform-scoped ID, then any saved proxy. */
+fun selectReverseProxyConfig(services: List<ServiceConfig>, preferredServiceId: String): ServiceConfig? =
+    services.firstOrNull { it.serviceKind == "reverse_proxy" && it.config.asObject().flag("applyToExternal") }
+        ?: services.firstOrNull { it.serviceId == preferredServiceId }
+        ?: services.firstOrNull { it.serviceKind == "reverse_proxy" }
+
+/** Builds a `serviceConfigUpsert` payload while preserving unmanaged config keys and omitting blank fields. */
+fun buildServiceSaveRequest(
+    serviceId: String,
+    serviceKind: String,
+    existing: ServiceConfig?,
+    addressKey: String?,
+    address: String,
+    userKey: String?,
+    username: String,
+    secret: String,
+    enabled: Boolean,
+    applyToExternal: Boolean = false,
+): JsonObject = buildJsonObject {
+    val priorConfig = existing?.config.asObject()
+    put("serviceId", serviceId)
+    put("serviceKind", serviceKind)
+    existing?.let { put("expectedRev", it.rev) }
+    put("config", buildJsonObject {
+        priorConfig.forEach { (key, value) ->
+            if (key != addressKey && key != userKey) put(key, value)
+        }
+        addressKey?.let { key ->
+            address.trim().takeIf { it.isNotEmpty() }?.let { put(key, it) }
+        }
+        userKey?.let { key ->
+            username.trim().takeIf { it.isNotEmpty() }?.let { put(key, it) }
+        }
+        put(if (serviceKind == "pro_license") "active" else "enabled", enabled)
+        if (serviceKind == "reverse_proxy") put("applyToExternal", applyToExternal)
+    })
+    put("secretAction", if (secret.isBlank()) "keep" else "set")
+    if (secret.isNotBlank()) put("secretValue", secret)
 }
 
 data class PlaybackPresentation(

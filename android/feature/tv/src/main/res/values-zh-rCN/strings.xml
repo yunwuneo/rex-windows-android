@@ -253,4 +253,8 @@
     <string name="tv_catalog_edit">编辑资源库</string>
     <string name="tv_catalog_logout">退出登录</string>
     <string name="tv_share_save_and_test">保存并测试</string>
+    <string name="tv_proxy_enabled">启用反向代理</string>
+    <string name="tv_proxy_apply_to_external">用于图片、TMDB 等外网请求</string>
+    <string name="tv_proxy_url_hint">推荐 http:// 或 socks5h://（如 http://192.168.1.10:7890）。开启后覆盖外网图片、TMDB、跳过源与插件常规请求，视频流与更新保持直连。</string>
+    <string name="tv_save_failed">保存服务配置失败。</string>
 </resources>

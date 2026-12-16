@@ -482,16 +482,70 @@ pub fn validate_egress_url(raw: &str, require_https: bool) -> AppResult<Url> {
     Ok(url)
 }
 
+fn normalize_proxy_host(host: &str) -> String {
+    let trimmed = host.trim().trim_end_matches('.');
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 /// Validates every OS DNS answer before TCP connect (B4), including TUN Fake-IP answers.
 #[derive(Debug, Default)]
 pub struct ValidatedDnsResolver;
 
+/// DNS resolver for proxied egress clients: exempts the configured `proxy_host` so local/LAN
+/// proxies remain reachable, while strictly enforcing `validate_dns_addresses` on all other hosts.
+#[derive(Debug, Clone)]
+pub struct ProxyHostExemptDnsResolver {
+    proxy_host: String,
+}
+
+impl ProxyHostExemptDnsResolver {
+    pub fn new(proxy_host: &str) -> Self {
+        Self {
+            proxy_host: normalize_proxy_host(proxy_host),
+        }
+    }
+
+    pub(crate) fn validate_resolved_addrs(
+        &self,
+        host: &str,
+        resolved: impl IntoIterator<Item = SocketAddr>,
+    ) -> Result<Addrs, DnsResolutionError> {
+        if !self.proxy_host.is_empty() && normalize_proxy_host(host) == self.proxy_host {
+            let addrs: Vec<SocketAddr> = resolved.into_iter().collect();
+            if addrs.is_empty() {
+                return Err(DnsResolutionError::NoAddresses);
+            }
+            return Ok(Box::new(addrs.into_iter()));
+        }
+        validate_dns_addresses(resolved)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
-enum DnsResolutionError {
+pub(crate) enum DnsResolutionError {
     #[error("DNS resolved to an address blocked by the egress policy")]
     BlockedAddress,
     #[error("DNS returned no addresses")]
     NoAddresses,
+}
+
+pub(crate) fn is_blocked_dns_error(err: &reqwest::Error) -> bool {
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if matches!(
+            cause.downcast_ref::<DnsResolutionError>(),
+            Some(DnsResolutionError::BlockedAddress)
+        ) {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 fn validate_dns_addresses(
@@ -517,6 +571,17 @@ impl Resolve for ValidatedDnsResolver {
         Box::pin(async move {
             let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
             Ok(validate_dns_addresses(resolved)?)
+        })
+    }
+}
+
+impl Resolve for ProxyHostExemptDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let resolver = self.clone();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            Ok(resolver.validate_resolved_addrs(&host, resolved)?)
         })
     }
 }
@@ -710,6 +775,198 @@ pub trait RawHttpTransport: Send + Sync + 'static {
     }
 }
 
+fn build_reqwest_egress_client(
+    proxy: Option<crate::workspace::service_config::ResolvedProxy>,
+) -> AppResult<reqwest::Client> {
+    let mut builder = crate::http_client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .connect_timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(30));
+    if let Some(resolved) = proxy {
+        builder = builder
+            .proxy(resolved.proxy)
+            .dns_resolver(Arc::new(ProxyHostExemptDnsResolver::new(&resolved.proxy_host)));
+    } else {
+        builder = builder.dns_resolver(Arc::new(ValidatedDnsResolver));
+    }
+    builder
+        .build()
+        .map_err(|e| AppError::internal(format!("Failed constructing RexScript HTTP client: {e}")))
+}
+
+fn execute_client_hop_bounded(
+    client: reqwest::Client,
+    req: SingleHopRequest,
+    cancel: CancellationToken,
+    max_bytes: usize,
+) -> HopFuture {
+    let max_bytes = max_bytes.min(MAX_RAW_RESPONSE_BYTES);
+    Box::pin(async move {
+        let mut hmap = HeaderMap::new();
+        for (k, v) in req.headers {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(&v),
+            ) {
+                hmap.append(hn, hv);
+            }
+        }
+
+        let mut rb = client
+            .request(req.method, req.url)
+            .headers(hmap)
+            .timeout(req.timeout);
+        if let Some(body) = req.body {
+            rb = rb.body(body);
+        }
+
+        let send_fut = rb.send();
+        let mut resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(AppError::non_retryable("rexscript.http.cancelled", "HTTP request cancelled"));
+            }
+            res = send_fut => {
+                res.map_err(map_reqwest_err)?
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let headers = collect_response_headers(resp.headers())?;
+
+        let mut body = Vec::new();
+        loop {
+            let next_chunk = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(AppError::non_retryable("rexscript.http.cancelled", "HTTP response read cancelled"));
+                }
+                chunk = resp.chunk() => {
+                    chunk.map_err(map_reqwest_err)?
+                }
+            };
+            match next_chunk {
+                Some(bytes) => {
+                    if body.len().saturating_add(bytes.len()) > max_bytes {
+                        return Err(AppError::non_retryable(
+                            "rexscript.http.decodeFailed",
+                            format!("HTTP response exceeds maximum allowed size ({max_bytes} bytes)"),
+                        ));
+                    }
+                    body.extend_from_slice(&bytes);
+                }
+                None => break,
+            }
+        }
+
+        Ok(SingleHopResponse {
+            status,
+            headers,
+            body,
+        })
+    })
+}
+
+fn execute_client_hop_stream(
+    client: reqwest::Client,
+    req: SingleHopRequest,
+    cancel: CancellationToken,
+) -> StreamHopFuture {
+    Box::pin(async move {
+        let is_head = req.method == http::Method::HEAD;
+        let mut hmap = HeaderMap::new();
+        for (k, v) in req.headers {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(&v),
+            ) {
+                hmap.append(hn, hv);
+            }
+        }
+
+        // H1: Do NOT apply reqwest's total-request `.timeout(req.timeout)` to streaming media,
+        // which would abort long movies after 30s! Apply `req.timeout` ONLY to response headers,
+        // and use a per-chunk idle timeout + cancellation token while streaming the body.
+        let mut rb = client.request(req.method, req.url).headers(hmap);
+        if let Some(body) = req.body {
+            rb = rb.body(body);
+        }
+
+        let mut resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(AppError::non_retryable("rexscript.http.cancelled", "HTTP stream cancelled"));
+            }
+            res = tokio::time::timeout(req.timeout, rb.send()) => {
+                match res {
+                    Ok(inner) => inner.map_err(map_reqwest_err)?,
+                    Err(_) => {
+                        return Err(AppError::retryable(
+                            "rexscript.http.timeout",
+                            "HTTP media stream timed out waiting for response headers",
+                        ));
+                    }
+                }
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let headers = collect_response_headers(resp.headers())?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        if !is_head && !is_redirect_status(status) {
+            let chunk_idle_timeout = Duration::from_secs(60);
+            tokio::spawn(async move {
+                loop {
+                    let next_chunk = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        chunk = tokio::time::timeout(chunk_idle_timeout, resp.chunk()) => chunk,
+                    };
+                    match next_chunk {
+                        Ok(Ok(Some(bytes))) => {
+                            // H1: Also select on cancellation while waiting for channel capacity
+                            // so backpressured/stalled consumers drop upstream immediately on revoke!
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                sent = tx.send(Ok(bytes)) => {
+                                    if sent.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(err)) => {
+                            tokio::select! {
+                                _ = cancel.cancelled() => {}
+                                _ = tx.send(Err(map_reqwest_err(err))) => {}
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            tokio::select! {
+                                _ = cancel.cancelled() => {}
+                                _ = tx.send(Err(AppError::retryable(
+                                    "rexscript.http.timeout",
+                                    "HTTP media stream timed out waiting for next chunk",
+                                ))) => {}
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(StreamingHopResponse {
+            status,
+            headers,
+            body_rx: rx,
+        })
+    })
+}
+
 /// Production reqwest-backed transport using `ValidatedDnsResolver`, `.no_proxy()`,
 /// `.redirect(Policy::none())`, and disabled auto-decompression.
 pub struct ReqwestEgressTransport {
@@ -718,19 +975,7 @@ pub struct ReqwestEgressTransport {
 
 impl ReqwestEgressTransport {
     pub fn new() -> AppResult<Self> {
-        let client = crate::http_client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .dns_resolver(Arc::new(ValidatedDnsResolver))
-            .connect_timeout(Duration::from_secs(15))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| {
-                AppError::internal(format!("Failed constructing RexScript HTTP client: {e}"))
-            })?;
+        let client = build_reqwest_egress_client(None)?;
         Ok(Self { client })
     }
 }
@@ -746,69 +991,156 @@ impl RawHttpTransport for ReqwestEgressTransport {
         cancel: CancellationToken,
         max_bytes: usize,
     ) -> HopFuture {
-        let max_bytes = max_bytes.min(MAX_RAW_RESPONSE_BYTES);
-        let client = self.client.clone();
-        Box::pin(async move {
-            let mut hmap = HeaderMap::new();
-            for (k, v) in req.headers {
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(&v),
-                ) {
-                    hmap.append(hn, hv);
+        execute_client_hop_bounded(self.client.clone(), req, cancel, max_bytes)
+    }
+
+    fn execute_hop_stream(
+        &self,
+        req: SingleHopRequest,
+        cancel: CancellationToken,
+    ) -> StreamHopFuture {
+        execute_client_hop_stream(self.client.clone(), req, cancel)
+    }
+}
+
+#[derive(Default)]
+struct ProxyClientCache {
+    generation: u64,
+    loaded_generation: Option<u64>,
+    client: Option<reqwest::Client>,
+}
+
+struct DynamicEgressTransportInner {
+    direct_client: reqwest::Client,
+    store: Option<(crate::storage::db::Db, crate::storage::secrets::SecretStore)>,
+    cache: RwLock<ProxyClientCache>,
+    reload_lock: AsyncMutex<()>,
+}
+
+/// External-egress transport supporting synchronous cache invalidation and single-flight
+/// generation-checked lazy reloading of the global external reverse proxy.
+#[derive(Clone)]
+pub struct DynamicEgressTransport {
+    inner: Arc<DynamicEgressTransportInner>,
+}
+
+impl DynamicEgressTransport {
+    pub fn without_store() -> AppResult<Self> {
+        let direct_client = build_reqwest_egress_client(None)?;
+        Ok(Self {
+            inner: Arc::new(DynamicEgressTransportInner {
+                direct_client,
+                store: None,
+                cache: RwLock::new(ProxyClientCache {
+                    generation: 0,
+                    loaded_generation: Some(0),
+                    client: None,
+                }),
+                reload_lock: AsyncMutex::new(()),
+            }),
+        })
+    }
+
+    pub fn with_store(
+        db: crate::storage::db::Db,
+        secrets: crate::storage::secrets::SecretStore,
+    ) -> AppResult<Self> {
+        let direct_client = build_reqwest_egress_client(None)?;
+        Ok(Self {
+            inner: Arc::new(DynamicEgressTransportInner {
+                direct_client,
+                store: Some((db, secrets)),
+                cache: RwLock::new(ProxyClientCache::default()),
+                reload_lock: AsyncMutex::new(()),
+            }),
+        })
+    }
+
+    pub fn invalidate(&self) {
+        let mut guard = self.inner.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.loaded_generation = None;
+        guard.client = None;
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.inner
+            .cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    async fn resolve_client(&self, cancel: &CancellationToken) -> AppResult<reqwest::Client> {
+        {
+            let guard = self.inner.cache.read().unwrap_or_else(|e| e.into_inner());
+            if guard.loaded_generation == Some(guard.generation) {
+                return Ok(guard
+                    .client
+                    .clone()
+                    .unwrap_or_else(|| self.inner.direct_client.clone()));
+            }
+        }
+        let Some((ref db, ref secrets)) = self.inner.store else {
+            return Ok(self.inner.direct_client.clone());
+        };
+
+        let _reload_guard = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(AppError::non_retryable("rexscript.http.cancelled", "HTTP request cancelled"));
+            }
+            guard = self.inner.reload_lock.lock() => guard,
+        };
+
+        loop {
+            let gen = {
+                let guard = self.inner.cache.read().unwrap_or_else(|e| e.into_inner());
+                if guard.loaded_generation == Some(guard.generation) {
+                    return Ok(guard
+                        .client
+                        .clone()
+                        .unwrap_or_else(|| self.inner.direct_client.clone()));
                 }
-            }
+                guard.generation
+            };
 
-            let mut rb = client
-                .request(req.method, req.url)
-                .headers(hmap)
-                .timeout(req.timeout);
-            if let Some(body) = req.body {
-                rb = rb.body(body);
-            }
-
-            let send_fut = rb.send();
-            let mut resp = tokio::select! {
+            let resolved = tokio::select! {
                 _ = cancel.cancelled() => {
                     return Err(AppError::non_retryable("rexscript.http.cancelled", "HTTP request cancelled"));
                 }
-                res = send_fut => {
-                    res.map_err(map_reqwest_err)?
-                }
+                res = crate::workspace::service_config::resolve_external_proxy(db, secrets) => res?,
+            };
+            let client = match resolved {
+                Some(proxy) => Some(build_reqwest_egress_client(Some(proxy))?),
+                None => None,
             };
 
-            let status = resp.status().as_u16();
-            let headers = collect_response_headers(resp.headers())?;
-
-            let mut body = Vec::new();
-            loop {
-                let next_chunk = tokio::select! {
-                    _ = cancel.cancelled() => {
-                        return Err(AppError::non_retryable("rexscript.http.cancelled", "HTTP response read cancelled"));
-                    }
-                    chunk = resp.chunk() => {
-                        chunk.map_err(map_reqwest_err)?
-                    }
-                };
-                match next_chunk {
-                    Some(bytes) => {
-                        if body.len().saturating_add(bytes.len()) > max_bytes {
-                            return Err(AppError::non_retryable(
-                                "rexscript.http.decodeFailed",
-                                format!("HTTP response exceeds maximum allowed size ({max_bytes} bytes)"),
-                            ));
-                        }
-                        body.extend_from_slice(&bytes);
-                    }
-                    None => break,
-                }
+            let mut guard = self.inner.cache.write().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != gen {
+                continue;
             }
+            guard.loaded_generation = Some(gen);
+            guard.client = client.clone();
+            return Ok(client.unwrap_or_else(|| self.inner.direct_client.clone()));
+        }
+    }
+}
 
-            Ok(SingleHopResponse {
-                status,
-                headers,
-                body,
-            })
+impl RawHttpTransport for DynamicEgressTransport {
+    fn execute_hop(&self, req: SingleHopRequest, cancel: CancellationToken) -> HopFuture {
+        self.execute_hop_bounded(req, cancel, MAX_RAW_RESPONSE_BYTES)
+    }
+
+    fn execute_hop_bounded(
+        &self,
+        req: SingleHopRequest,
+        cancel: CancellationToken,
+        max_bytes: usize,
+    ) -> HopFuture {
+        let this = self.clone();
+        Box::pin(async move {
+            let client = this.resolve_client(&cancel).await?;
+            execute_client_hop_bounded(client, req, cancel, max_bytes).await
         })
     }
 
@@ -817,97 +1149,10 @@ impl RawHttpTransport for ReqwestEgressTransport {
         req: SingleHopRequest,
         cancel: CancellationToken,
     ) -> StreamHopFuture {
-        let client = self.client.clone();
+        let this = self.clone();
         Box::pin(async move {
-            let is_head = req.method == http::Method::HEAD;
-            let mut hmap = HeaderMap::new();
-            for (k, v) in req.headers {
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(&v),
-                ) {
-                    hmap.append(hn, hv);
-                }
-            }
-
-            // H1: Do NOT apply reqwest's total-request `.timeout(req.timeout)` to streaming media,
-            // which would abort long movies after 30s! Apply `req.timeout` ONLY to response headers,
-            // and use a per-chunk idle timeout + cancellation token while streaming the body.
-            let mut rb = client.request(req.method, req.url).headers(hmap);
-            if let Some(body) = req.body {
-                rb = rb.body(body);
-            }
-
-            let mut resp = tokio::select! {
-                _ = cancel.cancelled() => {
-                    return Err(AppError::non_retryable("rexscript.http.cancelled", "HTTP stream cancelled"));
-                }
-                res = tokio::time::timeout(req.timeout, rb.send()) => {
-                    match res {
-                        Ok(inner) => inner.map_err(map_reqwest_err)?,
-                        Err(_) => {
-                            return Err(AppError::retryable(
-                                "rexscript.http.timeout",
-                                "HTTP media stream timed out waiting for response headers",
-                            ));
-                        }
-                    }
-                }
-            };
-
-            let status = resp.status().as_u16();
-            let headers = collect_response_headers(resp.headers())?;
-
-            let (tx, rx) = tokio::sync::mpsc::channel(8);
-            if !is_head && !is_redirect_status(status) {
-                let chunk_idle_timeout = Duration::from_secs(60);
-                tokio::spawn(async move {
-                    loop {
-                        let next_chunk = tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            chunk = tokio::time::timeout(chunk_idle_timeout, resp.chunk()) => chunk,
-                        };
-                        match next_chunk {
-                            Ok(Ok(Some(bytes))) => {
-                                // H1: Also select on cancellation while waiting for channel capacity
-                                // so backpressured/stalled consumers drop upstream immediately on revoke!
-                                tokio::select! {
-                                    _ = cancel.cancelled() => break,
-                                    sent = tx.send(Ok(bytes)) => {
-                                        if sent.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(Ok(None)) => break,
-                            Ok(Err(err)) => {
-                                tokio::select! {
-                                    _ = cancel.cancelled() => {}
-                                    _ = tx.send(Err(map_reqwest_err(err))) => {}
-                                }
-                                break;
-                            }
-                            Err(_) => {
-                                tokio::select! {
-                                    _ = cancel.cancelled() => {}
-                                    _ = tx.send(Err(AppError::retryable(
-                                        "rexscript.http.timeout",
-                                        "HTTP media stream timed out waiting for next chunk",
-                                    ))) => {}
-                                }
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-
-            Ok(StreamingHopResponse {
-                status,
-                headers,
-                body_rx: rx,
-            })
+            let client = this.resolve_client(&cancel).await?;
+            execute_client_hop_stream(client, req, cancel).await
         })
     }
 }
@@ -1062,6 +1307,9 @@ pub struct TmdbRuntimeConfig {
 
 pub struct RexNetService {
     transport: Arc<dyn RawHttpTransport>,
+    media_transport: Arc<dyn RawHttpTransport>,
+    dynamic_transport: Option<DynamicEgressTransport>,
+    fallback_generation: AtomicU64,
     jars: Arc<CookieJarRegistry>,
     in_flight_gets: Arc<AsyncMutex<HashMap<String, Arc<InFlightGet>>>>,
     coalesce_secret: [u8; 32],
@@ -1070,19 +1318,64 @@ pub struct RexNetService {
 
 impl RexNetService {
     pub fn new() -> AppResult<Self> {
-        let transport = Arc::new(ReqwestEgressTransport::new()?);
-        Ok(Self::with_transport(transport))
+        let media_transport = Arc::new(ReqwestEgressTransport::new()?);
+        let dynamic = DynamicEgressTransport::without_store()?;
+        Ok(Self::from_transports(
+            Arc::new(dynamic.clone()),
+            media_transport,
+            Some(dynamic),
+        ))
+    }
+
+    pub fn with_store(
+        db: crate::storage::db::Db,
+        secrets: crate::storage::secrets::SecretStore,
+    ) -> AppResult<Self> {
+        let media_transport = Arc::new(ReqwestEgressTransport::new()?);
+        let dynamic = DynamicEgressTransport::with_store(db, secrets)?;
+        Ok(Self::from_transports(
+            Arc::new(dynamic.clone()),
+            media_transport,
+            Some(dynamic),
+        ))
     }
 
     pub fn with_transport(transport: Arc<dyn RawHttpTransport>) -> Self {
+        Self::from_transports(transport.clone(), transport, None)
+    }
+
+    fn from_transports(
+        transport: Arc<dyn RawHttpTransport>,
+        media_transport: Arc<dyn RawHttpTransport>,
+        dynamic_transport: Option<DynamicEgressTransport>,
+    ) -> Self {
         let mut secret = [0u8; 32];
         let _ = getrandom::fill(&mut secret);
         Self {
             transport,
+            media_transport,
+            dynamic_transport,
+            fallback_generation: AtomicU64::new(0),
             jars: Arc::new(CookieJarRegistry::new()),
             in_flight_gets: Arc::new(AsyncMutex::new(HashMap::new())),
             coalesce_secret: secret,
             tmdb_config: Arc::new(RwLock::new(TmdbRuntimeConfig::default())),
+        }
+    }
+
+    pub fn invalidate_external_proxy(&self) {
+        if let Some(ref dyn_transport) = self.dynamic_transport {
+            dyn_transport.invalidate();
+        } else {
+            self.fallback_generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn proxy_generation(&self) -> u64 {
+        if let Some(ref dyn_transport) = self.dynamic_transport {
+            dyn_transport.generation()
+        } else {
+            self.fallback_generation.load(Ordering::SeqCst)
         }
     }
 
@@ -1245,7 +1538,7 @@ impl RexNetService {
                 timeout: remaining,
             };
             let resp = self
-                .transport
+                .media_transport
                 .execute_hop_stream(hop_req, cancel.clone())
                 .await?;
             if is_redirect_status(resp.status) {
@@ -1458,6 +1751,8 @@ impl RexNetService {
         }
         hasher.update(b"\0jar:");
         hasher.update(jar_rev.to_le_bytes());
+        hasher.update(b"\0proxy:");
+        hasher.update(self.proxy_generation().to_le_bytes());
         hasher.update(b"\0opts:");
         hasher.update(timeout_secs.to_bits().to_le_bytes());
         hasher.update([
@@ -2383,5 +2678,326 @@ mod tests {
             assert_eq!(error.retryable, answer.is_none());
             assert_eq!(error.details, None);
         }
+    }
+
+    #[test]
+    fn proxy_host_exempt_dns_resolver_only_exempts_configured_proxy_host() {
+        let resolver = ProxyHostExemptDnsResolver::new("[::1]");
+        let loopback_v6: SocketAddr = "[::1]:0".parse().unwrap();
+        assert!(resolver
+            .validate_resolved_addrs("::1", [loopback_v6])
+            .is_ok());
+
+        let lan_resolver = ProxyHostExemptDnsResolver::new("Proxy.Local.");
+        let lan_addr: SocketAddr = "192.168.1.50:0".parse().unwrap();
+        assert!(lan_resolver
+            .validate_resolved_addrs("proxy.local", [lan_addr])
+            .is_ok());
+
+        for non_proxy_host in ["evil.com", "localhost", "127.0.0.1", "other.local"] {
+            for blocked_ip in [
+                "127.0.0.1:0",
+                "10.0.0.1:0",
+                "192.168.1.1:0",
+                "169.254.169.254:0",
+                "[::1]:0",
+            ] {
+                assert!(
+                    matches!(
+                        lan_resolver
+                            .validate_resolved_addrs(non_proxy_host, [blocked_ip.parse().unwrap()]),
+                        Err(DnsResolutionError::BlockedAddress)
+                    ),
+                    "host={non_proxy_host} ip={blocked_ip}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidate_external_proxy_isolates_coalesce_keys_and_in_flight_gets() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct GateTransport {
+            calls: AtomicUsize,
+            first_started: tokio::sync::Notify,
+        }
+
+        impl RawHttpTransport for GateTransport {
+            fn execute_hop(&self, _req: SingleHopRequest, cancel: CancellationToken) -> HopFuture {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    self.first_started.notify_one();
+                }
+                let raw = format!("{{\"attempt\":{n}}}");
+                Box::pin(async move {
+                    if n == 0 {
+                        // Wait until caller triggers invalidation + second flight
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                return Err(AppError::non_retryable("rexscript.http.cancelled", "cancelled"));
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+                        }
+                    }
+                    Ok(SingleHopResponse {
+                        status: 200,
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body: raw.into_bytes(),
+                    })
+                })
+            }
+        }
+
+        let transport = Arc::new(GateTransport {
+            calls: AtomicUsize::new(0),
+            first_started: tokio::sync::Notify::new(),
+        });
+        let net = Arc::new(RexNetService::with_transport(transport.clone()));
+        let key_before = net.build_coalesce_key(
+            "inst",
+            1,
+            "https://api.example.com/data",
+            &BTreeMap::new(),
+            None,
+            0,
+            20.0,
+            true,
+            true,
+            false,
+            false,
+        );
+
+        let net1 = net.clone();
+        let req = PluginHttpRequest {
+            url: "https://api.example.com/data".into(),
+            method: Some("GET".into()),
+            headers: None,
+            params: None,
+            data: None,
+            allow_redirects: Some(true),
+            decodable: Some(true),
+            base64_data: Some(false),
+            zlib_mode: Some(false),
+            timeout: None,
+        };
+        let req1 = req.clone();
+        let fut1 = tokio::spawn(async move {
+            net1.execute_plugin_http("inst", 1, req1, CancellationToken::new())
+                .await
+        });
+        transport.first_started.notified().await;
+
+        net.invalidate_external_proxy();
+        assert_eq!(net.proxy_generation(), 1);
+        let key_after = net.build_coalesce_key(
+            "inst",
+            1,
+            "https://api.example.com/data",
+            &BTreeMap::new(),
+            None,
+            0,
+            20.0,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_ne!(key_before, key_after);
+
+        let resp2 = net
+            .execute_plugin_http("inst", 1, req, CancellationToken::new())
+            .await;
+        let resp1 = fut1.await.unwrap();
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(resp1.data.unwrap()["attempt"], 0);
+        assert_eq!(resp2.data.unwrap()["attempt"], 1);
+    }
+
+    #[tokio::test]
+    async fn dynamic_egress_transport_reloads_routes_through_proxy_and_fails_closed() {
+        use crate::storage::db::Db;
+        use crate::storage::secrets::{SecretKind, SecretStore};
+        use crate::workspace::service_config::{
+            upsert_service_config_core, SecretAction, ServiceConfigUpsertRequest,
+        };
+        use http_body_util::Full;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir_path = std::env::temp_dir().join(format!(
+            "rex-net-dyn-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let db = Db::open_in_dir(&dir_path).unwrap();
+        let secrets = SecretStore::new_with_test_prefix(
+            db.clone(),
+            format!("RexTest-NetDyn-{}/v1/", uuid::Uuid::new_v4().simple()),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_conn = hits_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let hits_req = hits_conn.clone();
+                        async move {
+                            hits_req.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(req.uri().host(), Some("fixture.invalid"));
+                            assert_eq!(
+                                req.headers()["proxy-authorization"],
+                                "Basic ZGVtbzpmaXh0dXJl"
+                            );
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                                bytes::Bytes::from_static(br#"{"ok":true}"#),
+                            )))
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        db.set_setting_raw("proxy.enabled".into(), "true".into(), None)
+            .await
+            .unwrap();
+        upsert_service_config_core(
+            &db,
+            &secrets,
+            ServiceConfigUpsertRequest {
+                service_id: "proxy:ext".into(),
+                service_kind: "reverse_proxy".into(),
+                config: serde_json::json!({
+                    "proxyUrl": format!("http://127.0.0.1:{proxy_port}"),
+                    "username": "demo",
+                    "enabled": true,
+                    "applyToExternal": true
+                }),
+                secret_action: SecretAction::Set,
+                secret_value: Some("fixture".into()),
+                secondary_secret_action: None,
+                secondary_secret_value: None,
+                expected_rev: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let net = RexNetService::with_store(db.clone(), secrets.clone()).unwrap();
+        let dl = net
+            .fetch_controlled_bytes(
+                "http://fixture.invalid/hello",
+                &BTreeMap::new(),
+                Duration::from_secs(5),
+                1024 * 1024,
+                false,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl.status, 200);
+        assert_eq!(dl.body, br#"{"ok":true}"#);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Fail-closed: delete the secret, invalidate, and verify outbound fails without hitting proxy/direct.
+        let rows = crate::workspace::service_config::list_service_configs_db(
+            &db,
+            Some("reverse_proxy".into()),
+        )
+        .await
+        .unwrap();
+        let sref = rows[0].secret_ref.clone().unwrap();
+        secrets.delete(&sref).await.unwrap();
+        net.invalidate_external_proxy();
+
+        let err = net
+            .fetch_controlled_bytes(
+                "http://fixture.invalid/fail-closed",
+                &BTreeMap::new(),
+                Duration::from_secs(5),
+                1024 * 1024,
+                false,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_ne!(err.code, "rexscript.http.connect");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Media transport stays direct (does NOT consult external proxy config even when broken/enabled).
+        let media_err = net
+            .fetch_controlled_media_stream(
+                http::Method::GET,
+                "http://fixture.invalid/video.mp4",
+                &BTreeMap::new(),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        // Direct transport fails at DNS/connect, NOT at SecretStore proxy resolution!
+        assert_ne!(media_err.code, "secrets.notFound");
+
+        // Restore secret -> invalidate -> hot-reloads cleanly.
+        let _ = secrets
+            .put(
+                SecretKind::ReverseProxyPassword,
+                "restored",
+                Zeroizing::new("fixture".into()),
+                "test",
+            )
+            .await;
+        upsert_service_config_core(
+            &db,
+            &secrets,
+            ServiceConfigUpsertRequest {
+                service_id: "proxy:ext".into(),
+                service_kind: "reverse_proxy".into(),
+                config: serde_json::json!({
+                    "proxyUrl": format!("http://127.0.0.1:{proxy_port}"),
+                    "username": "demo",
+                    "enabled": true,
+                    "applyToExternal": true
+                }),
+                secret_action: SecretAction::Set,
+                secret_value: Some("fixture".into()),
+                secondary_secret_action: None,
+                secondary_secret_value: None,
+                expected_rev: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+        net.invalidate_external_proxy();
+        let dl2 = net
+            .fetch_controlled_bytes(
+                "http://fixture.invalid/after-reload",
+                &BTreeMap::new(),
+                Duration::from_secs(5),
+                1024 * 1024,
+                false,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl2.status, 200);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }

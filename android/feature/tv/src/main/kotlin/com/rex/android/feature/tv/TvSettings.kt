@@ -152,7 +152,7 @@ internal fun TvSettings() {
                             TvSettingsGroup.OVERLAYS -> TvOverlaySettings(values, vm)
                             TvSettingsGroup.INTERFACE -> TvAppearanceSettings(values, workspace)
                             TvSettingsGroup.CACHE -> TvCacheSettings(vm)
-                            TvSettingsGroup.SERVICES -> TvServiceSettings(state.data?.services.orEmpty(), vm)
+                            TvSettingsGroup.SERVICES -> TvServiceSettings(values, state.data?.services.orEmpty(), vm)
                         }
                     }
                 }
@@ -318,14 +318,23 @@ private fun tvBytes(bytes: String?): String {
 }
 
 @Composable
-private fun TvServiceSettings(services: List<ServiceConfig>, vm: SettingsViewModel) {
+private fun TvServiceSettings(values: Map<String, JsonElement>, services: List<ServiceConfig>, vm: SettingsViewModel) {
     var edit by remember { mutableStateOf<String?>(null) }
     var about by remember { mutableStateOf(false) }
+    TvBooleanSetting(
+        stringResource(R.string.tv_proxy_enabled),
+        "proxy.enabled",
+        values.tvBool("proxy.enabled"),
+    ) { vm.set("proxy.enabled", JsonPrimitive(it)) }
     TvSettingControl(stringResource(R.string.tv_proxy), "settings-proxy") { edit = "reverse_proxy" }
     TvSettingControl(stringResource(R.string.tv_self_hosted), "settings-host") { edit = "self_hosted_sub" }
     TvSettingControl(stringResource(R.string.tv_about), "settings-about") { about = true }
     edit?.let { kind ->
-        val config = services.firstOrNull { it.serviceKind == kind }
+        val config = if (kind == "reverse_proxy") {
+            selectReverseProxyConfig(services, "proxy:tv")
+        } else {
+            services.firstOrNull { it.serviceKind == kind }
+        }
         TvServiceDialog(kind, config, vm) { edit = null }
     }
     if (about) {
@@ -419,37 +428,65 @@ private fun TvServiceDialog(kind: String, prior: ServiceConfig?, vm: SettingsVie
     val title = stringResource(if (kind == "reverse_proxy") R.string.tv_proxy else R.string.tv_self_hosted)
     val config = prior?.config.asObject()
     val urlKey = if (kind == "reverse_proxy") "proxyUrl" else "serverUrl"
+    val serviceId = prior?.serviceId ?: if (kind == "reverse_proxy") "proxy:tv" else kind
     val scope = rememberCoroutineScope()
-    var url by remember { mutableStateOf(config.string(urlKey).orEmpty()) }
-    var user by remember { mutableStateOf(config.string("username").orEmpty()) }
-    var secret by remember { mutableStateOf("") }
-    var enabled by remember { mutableStateOf(config.flag("enabled")) }
-    var message by remember { mutableStateOf<String?>(null) }
+    var url by remember(prior?.serviceId, prior?.rev) { mutableStateOf(config.string(urlKey).orEmpty()) }
+    var user by remember(prior?.serviceId, prior?.rev) { mutableStateOf(config.string("username").orEmpty()) }
+    var secret by remember(serviceId) { mutableStateOf("") }
+    var enabled by remember(prior?.serviceId, prior?.rev) { mutableStateOf(config.flag("enabled")) }
+    var applyToExternal by remember(prior?.serviceId, prior?.rev) {
+        mutableStateOf(if (kind == "reverse_proxy") (if (prior == null) true else config.flag("applyToExternal")) else false)
+    }
+    var message by remember(prior?.serviceId, prior?.rev) { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
     val ok = stringResource(R.string.tv_connection_ok)
-    TvDialog(title, close, status = message, footer = {
+    val saveFailed = stringResource(R.string.tv_save_failed)
+    TvDialog(title, close, closeEnabled = !saving, status = message, footer = {
         if (prior != null) TvButton(stringResource(R.string.tv_test_connection), {
             scope.launch { message = tvRequest { vm.testService(prior.serviceId) }.error?.message ?: ok }
-        })
+        }, enabled = !saving)
         TvButton(stringResource(R.string.tv_save), {
-            vm.service(buildJsonObject {
-                put("serviceId", prior?.serviceId ?: kind); put("serviceKind", kind)
-                prior?.let { put("expectedRev", it.rev) }
-                put("config", buildJsonObject {
-                    config.forEach { (key, value) -> put(key, value) }
-                    put(urlKey, url.trim()); put("username", user.trim()); put("enabled", enabled)
-                })
-                put("secretAction", if (secret.isEmpty()) "keep" else "set")
-                if (secret.isNotEmpty()) put("secretValue", secret)
-            })
-            close()
-        })
+            scope.launch {
+                saving = true
+                message = null
+                try {
+                    val request = buildServiceSaveRequest(
+                        serviceId = serviceId,
+                        serviceKind = kind,
+                        existing = prior,
+                        addressKey = urlKey,
+                        address = url,
+                        userKey = "username",
+                        username = user,
+                        secret = secret,
+                        enabled = enabled,
+                        applyToExternal = applyToExternal,
+                    )
+                    val error = tvRequest { vm.saveService(request) }.error
+                    if (error != null) {
+                        message = error.message.ifBlank { saveFailed }
+                    } else {
+                        close()
+                    }
+                } finally {
+                    saving = false
+                }
+            }
+        }, enabled = !saving)
     }) {
         TvInput(stringResource(R.string.tv_address), url, { url = it }, Modifier.fillMaxWidth(), showLabel = true)
+        if (kind == "reverse_proxy") {
+            TvCaption(stringResource(R.string.tv_proxy_url_hint), lines = Int.MAX_VALUE)
+        }
         TvInput(stringResource(R.string.tv_user), user, { user = it }, Modifier.fillMaxWidth(), showLabel = true)
         TvInput(stringResource(R.string.tv_service_key), secret, { secret = it }, Modifier.fillMaxWidth(),
             password = true, showLabel = true)
         CompositionLocalProvider(LocalSettingsFocus provides null) {
             TvBooleanSetting(stringResource(R.string.tv_enable_service), "service-enabled", enabled, change = { enabled = it })
+            if (kind == "reverse_proxy") {
+                TvBooleanSetting(stringResource(R.string.tv_proxy_apply_to_external), "service-apply-external", applyToExternal,
+                    change = { applyToExternal = it })
+            }
         }
     }
 }

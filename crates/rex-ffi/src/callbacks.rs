@@ -179,7 +179,7 @@ impl EventSink for QueuedEvents {
                 };
                 ("settings://changed", value)
             }
-            CoreEvent::ProxyBindingsChanged(_) => return,
+            CoreEvent::ProxyConfigChanged { .. } => return,
         };
         let _ = self.send.try_send(item);
     }

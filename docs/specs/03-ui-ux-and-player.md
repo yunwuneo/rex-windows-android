@@ -118,11 +118,17 @@
 | 首组，无标题 | **Rex PRO**，计划与权益。**存储与缓存 / Cache**，图片、视频、下载、模型、资源库数据及清理。**iCloud**，同步开关、状态、手动同步、备份及恢复。**Trakt**，连接、授权状态、读取和上报范围 |
 | 播放体验 / Playback Experience | **播放 / Playback**，起播规格、起播动画、剩余时间、从头播放、缓存、详情预加载、连播预加载、精确定位、预览和片段跳过。**音画 / Picture and Sound**，画面适配、HDR、SDR 转 HDR、动态映射、画质增强、音频引擎、天空声道和首选语言。**操控 / Controls**，快退快进秒数、双击全屏、倍速、快捷键恢复。**AI 字幕 / AI Subtitles**，识别模型、语言、系统或 AI 翻译、服务商、测试、规则及用量 |
 | 使用偏好 / App Preferences | **数据与资源 / Aggregated Data**，元数据、海报和 Logo 语言、来源、聚合优先级、片源排序、服务器预处理缩略图。**模块 / Modules**，文件或链接导入、模块源、启停、排序、重复项、首页引用及功能类型。**外观与交互 / Interface**，跟随系统/深色/浅色、恢复上次栏目、减弱动画与视觉效果、封面和剧照、预告播放、图标库、资源徽标、首页锁定和侧栏配置 |
-| 服务 / Services | **剧集提醒 / Episode Reminders**，默认提醒时间、通知与入库提醒。**反向代理 / Reverse Proxy**，配置代理并绑定媒体服务器线路。**自建服务订阅 / Self-hosted Service Subscriptions**，开关、服务地址、账号密码或 API Token、OTP 测试、验证状态、同步移除 |
+| 服务 / Services | **剧集提醒 / Episode Reminders**，默认提醒时间、通知与入库提醒。**反向代理 / Reverse Proxy**，配置代理（`http://`/`https://`/`socks5://`/`socks5h://`），按 `boundCatalogIds` 绑定媒体服务器线路，并支持全局唯一 `applyToExternal` 外网代理开关。**自建服务订阅 / Self-hosted Service Subscriptions**，开关、服务地址、账号密码或 API Token、OTP 测试、验证状态、同步移除 |
 | 应用 / App | **PRO 与授权 / PRO and Licensing**，账号、设备、权益、订单。**反馈与改进 / Feedback and Improvements**，提交问题、附件、反馈记录与会话。**重新认识 Rex / Onboarding**，重新进入引导 |
 | 关于 / About | **关于 Rex / About Rex**，应用信息、隐私与条款、TMDB 声明。安装包还有「命令行与 AI 控制」页面文案和类型，具体导航位置未独立核实 |
 
 资源库管理保留连接、媒体库、线路、iCloud、高级等表单分段，具体随来源变化。播放设置的共享资源还含横屏、触控捏合和移动端背景手势。Mac 实现应按实际平台能力显示设置。 [资源库表单枚举](/Users/neo/TestReverse/rex/analysis/evidence/swift-fields.json:19038) · [播放配置文案](/Users/neo/TestReverse/rex/Rex.app/Contents/Resources/zh-Hans.lproj/SettingsPlayback.strings) · [AI 字幕文案](/Users/neo/TestReverse/rex/Rex.app/Contents/Resources/zh-Hans.lproj/SettingsSubtitle.strings)
+
+### 反向代理作用域与隔离边界（跨端实现约定）
+
+- **配置结构与互斥规则**：`service_configs` 中 `service_kind = "reverse_proxy"` 的 `serviceId` 必须匹配 `proxy:<id>`（如 `proxy:<uuid>`、`proxy:mobile`、`proxy:tv`），支持 `http://`、`https://`、`socks5://`、`socks5h://`（禁止内嵌凭据、query、fragment 与端口 `0`，推荐 `http://` 或 `socks5h://`）。`boundCatalogIds` 控制 Drivemby / Emby 同源 API 代理；`applyToExternal` 为全局互斥外网开关（任意节点保存 `applyToExternal: true` 时，后端在同一事务内自动将其余节点的 `applyToExternal` 置为 `false` 并递增 `rev`）。
+- **外网代理接入面**：当 `proxy.enabled = true` 且存在启用中的 `applyToExternal` 代理时，统一代理外部图片（`rex-img://localhost/ext`）、Drivemby 图片 `302` 跳转、TMDB API、第三方跳过源与 RexScript 插件常规外网请求。
+- **直连隔离与 Fail-Closed**：媒体直连 CDN / 视频流、RexScript 大流量视频流、`127.0.0.1` 本地 SMB 回环代理、App 自动更新与遥测保持直连隔离；外网链路通过 `ProxyHostExemptDnsResolver` 仅豁免代理宿主自身解析，目标地址仍受 SSRF 与本机网卡枚举校验约束，且在代理异常时严格 **Fail-Closed**（不静默回退直连）。
 
 ## 5. 播放器覆层
 

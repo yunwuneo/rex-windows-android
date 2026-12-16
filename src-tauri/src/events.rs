@@ -27,9 +27,19 @@ impl EventSink for TauriEventSink {
             CoreEvent::SettingChanged { record, source } => {
                 crate::storage::emit_setting_changed(&self.0, &record, &source);
             }
-            CoreEvent::ProxyBindingsChanged(ids) => {
+            CoreEvent::ProxyConfigChanged {
+                catalog_ids,
+                external_changed,
+            } => {
                 if let Some(registry) = self.0.try_state::<crate::drivemby::DrivembyRegistry>() {
-                    registry.invalidate_proxy_sessions(Some(&ids));
+                    registry.invalidate_proxy_sessions(catalog_ids.as_ref());
+                }
+                if external_changed {
+                    if let Some(hub) =
+                        self.0.try_state::<crate::rexscript::manager::ScriptEngineHub>()
+                    {
+                        hub.net().invalidate_external_proxy();
+                    }
                 }
             }
         }

@@ -794,8 +794,12 @@ export interface Phase4Dictionary {
       addProxy: string;
       nameLabel: string;
       urlLabel: string;
+      urlPlaceholder: string;
       usernameLabel: string;
       passwordLabel: string;
+      applyToExternalLabel: string;
+      applyToExternalDesc: string;
+      externalBadge: string;
       bindingsCard: string;
       directConnection: string;
       emptyProxies: string;
@@ -1749,13 +1753,17 @@ export const phase4ZhHans: Phase4Dictionary = {
     },
     reverseProxy: {
       enabledLabel: "启用媒体服务器反向代理",
-      securityBanner: "安全隔离：反向代理仅作用于你显式绑定的媒体服务器线路，绝不会注入 RexScript 插件网络出口或 127.0.0.1 本机 SMB 代理。",
+      securityBanner: "代理作用域与安全隔离：绑定的媒体服务器仅经对应代理请求；开启「用于图片、TMDB 等外网请求」后，外部图片、Drivemby 图片 302 跳转、TMDB API、第三方跳过源与 RexScript 插件常规外网请求将经该代理出口（推荐 http:// 或 socks5h://，请仅配置可信代理）。视频流直连、插件大流量视频流、127.0.0.1 本机 SMB 回环代理、App 自动更新与遥测始终保持直连隔离。",
       listCard: "代理线路列表",
       addProxy: "添加代理线路",
       nameLabel: "线路名称",
-      urlLabel: "HTTPS 代理地址",
+      urlLabel: "代理地址（HTTP / HTTPS / SOCKS5）",
+      urlPlaceholder: "http://127.0.0.1:7890 或 socks5h://192.168.1.10:7890",
       usernameLabel: "用户名（可选）",
       passwordLabel: "密码（可选，安全存储且不回显）",
+      applyToExternalLabel: "用于图片、TMDB 等外网请求",
+      applyToExternalDesc: "全局仅一条线路可开启；覆盖外部图片、TMDB、跳过源与 RexScript 常规网络请求。",
+      externalBadge: "外网代理",
       bindingsCard: "媒体服务器线路绑定",
       directConnection: "直连（不使用代理）",
       emptyProxies: "尚未添加反向代理线路。",
@@ -2709,13 +2717,17 @@ export const phase4En: Phase4Dictionary = {
     },
     reverseProxy: {
       enabledLabel: "Enable Media Server Reverse Proxy",
-      securityBanner: "Security isolation: reverse proxies apply only to explicitly bound media servers and never affect RexScript egress or the 127.0.0.1 SMB proxy.",
+      securityBanner: "Scope & security isolation: bound media servers route only through their assigned proxy. Enabling \"Apply to external requests\" routes external images, Drivemby image 302 redirects, TMDB API, third-party skip providers, and general RexScript egress through that proxy (http:// or socks5h:// recommended; use only trusted proxies). Direct video streams, plugin large media streams, the 127.0.0.1 SMB loopback proxy, app updates, and telemetry remain direct and isolated.",
       listCard: "Proxy Endpoints",
       addProxy: "Add Proxy",
       nameLabel: "Name",
-      urlLabel: "HTTPS Proxy URL",
+      urlLabel: "Proxy URL (HTTP / HTTPS / SOCKS5)",
+      urlPlaceholder: "http://127.0.0.1:7890 or socks5h://192.168.1.10:7890",
       usernameLabel: "Username (optional)",
       passwordLabel: "Password (optional, stored securely and never echoed)",
+      applyToExternalLabel: "Apply to external requests (images, TMDB, etc.)",
+      applyToExternalDesc: "Only one proxy can be active for external requests (images, TMDB, skip providers, and RexScript general requests).",
+      externalBadge: "External",
       bindingsCard: "Media Server Bindings",
       directConnection: "Direct (no proxy)",
       emptyProxies: "No reverse proxy endpoints configured.",

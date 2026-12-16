@@ -36,7 +36,7 @@ impl RexCoreHandle {
             )
             .await?;
             if response.key == "proxy.enabled" {
-                state.registry.invalidate_proxy_sessions(None);
+                state.invalidate_all_proxies();
             }
             encode(response)
         })
@@ -54,7 +54,7 @@ impl RexCoreHandle {
             )
             .await?;
             if response.iter().any(|record| record.key == "proxy.enabled") {
-                state.registry.invalidate_proxy_sessions(None);
+                state.invalidate_all_proxies();
             }
             encode(response)
         })
@@ -71,7 +71,7 @@ impl RexCoreHandle {
             )
             .await?;
             if response.iter().any(|record| record.key == "proxy.enabled") {
-                state.registry.invalidate_proxy_sessions(None);
+                state.invalidate_all_proxies();
             }
             encode(response)
         })
@@ -484,7 +484,9 @@ impl RexCoreHandle {
                 expected_rev,
             )
             .await?;
-            state.registry.invalidate_proxy_sessions(None);
+            if response.service_kind == "reverse_proxy" {
+                state.invalidate_all_proxies();
+            }
             encode(response)
         })
         .await
@@ -499,7 +501,7 @@ impl RexCoreHandle {
                 service_id,
             )
             .await?;
-            state.registry.invalidate_proxy_sessions(None);
+            state.invalidate_all_proxies();
             encode(response)
         })
         .await
@@ -712,7 +714,7 @@ impl RexCoreHandle {
                 "android",
             )
             .await?;
-            state.registry.invalidate_proxy_sessions(None);
+            state.invalidate_all_proxies();
             encode(response)
         })
         .await

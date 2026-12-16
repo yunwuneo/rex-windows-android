@@ -3,8 +3,12 @@ package com.rex.android.feature.shared
 import com.rex.android.core.model.BoardSection
 import com.rex.android.core.model.BoardWidgetStyle
 import com.rex.android.core.model.HomeBoard
+import com.rex.android.core.model.ServiceConfig
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Test
 import kotlinx.coroutines.Dispatchers
@@ -88,5 +92,52 @@ class SharedStateTest {
         } finally {
             Dispatchers.resetMain()
         }
+    }
+
+    @Test fun reverseProxySaveRequestPreservesBindingsOmitsBlanksAndPrefersExternal() {
+        val existing = ServiceConfig(
+            serviceId = "proxy:tv",
+            serviceKind = "reverse_proxy",
+            config = buildJsonObject {
+                put("name", "TV Proxy")
+                put("proxyUrl", "http://192.168.1.2:7890")
+                put("username", "old-user")
+                put("boundCatalogIds", JsonArray(listOf(JsonPrimitive("cat-1"))))
+                put("enabled", true)
+                put("applyToExternal", true)
+            },
+            hasSecret = true,
+            hasSecondarySecret = false,
+            rev = 5,
+            createdAt = 1,
+            modifiedAt = 2,
+        )
+        val request = buildServiceSaveRequest(
+            serviceId = "proxy:tv",
+            serviceKind = "reverse_proxy",
+            existing = existing,
+            addressKey = "proxyUrl",
+            address = "   ",
+            userKey = "username",
+            username = "",
+            secret = "",
+            enabled = false,
+            applyToExternal = true,
+        )
+        val cfg = request["config"].asObject()
+        assertFalse(cfg.containsKey("proxyUrl"))
+        assertFalse(cfg.containsKey("username"))
+        assertEquals("TV Proxy", cfg.string("name"))
+        assertEquals(listOf("cat-1"), (cfg["boundCatalogIds"] as JsonArray).map { (it as JsonPrimitive).content })
+        assertTrue(cfg.flag("applyToExternal"))
+        assertFalse(cfg.flag("enabled"))
+        assertEquals("keep", request.string("secretAction"))
+        assertEquals(5L, (request["expectedRev"] as JsonPrimitive).content.toLong())
+
+        val secondary = existing.copy(
+            serviceId = "proxy:other",
+            config = buildJsonObject { put("applyToExternal", false) },
+        )
+        assertEquals("proxy:tv", selectReverseProxyConfig(listOf(secondary, existing), "proxy:mobile")?.serviceId)
     }
 }

@@ -320,3 +320,66 @@ async fn android_settings_are_validated_and_windows_player_scope_is_preserved() 
     .unwrap();
     core.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn ffi_proxy_mutations_invalidate_both_drivemby_and_rexscript_net() {
+    let temp = TempDir::new().unwrap();
+    let core = handle(&temp, Arc::new(AtomicBool::new(true)));
+
+    let gen0 = core
+        .run_on_rt(|state| async move { Ok(state.hub.net().proxy_generation()) })
+        .await
+        .unwrap();
+
+    // 1. settings_set("proxy.enabled")
+    core.settings_set(r#"{"key":"proxy.enabled","value":true,"expectedRev":0}"#.into())
+        .await
+        .unwrap();
+    let gen1 = core
+        .run_on_rt(|state| async move { Ok(state.hub.net().proxy_generation()) })
+        .await
+        .unwrap();
+    assert!(gen1 > gen0);
+
+    // 2. service_config_upsert
+    core.service_config_upsert(
+        serde_json::json!({
+            "serviceId": "proxy:ext",
+            "serviceKind": "reverse_proxy",
+            "config": {
+                "proxyUrl": "http://127.0.0.1:7890",
+                "enabled": true,
+                "applyToExternal": true
+            },
+            "secretAction": "keep"
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let gen2 = core
+        .run_on_rt(|state| async move { Ok(state.hub.net().proxy_generation()) })
+        .await
+        .unwrap();
+    assert!(gen2 > gen1);
+
+    // 3. service_config_delete
+    core.service_config_delete("proxy:ext".into()).await.unwrap();
+    let gen3 = core
+        .run_on_rt(|state| async move { Ok(state.hub.net().proxy_generation()) })
+        .await
+        .unwrap();
+    assert!(gen3 > gen2);
+
+    // 4. settings_set_batch
+    core.settings_set_batch(r#"[{"key":"proxy.enabled","value":false}]"#.into())
+        .await
+        .unwrap();
+    let gen4 = core
+        .run_on_rt(|state| async move { Ok(state.hub.net().proxy_generation()) })
+        .await
+        .unwrap();
+    assert!(gen4 > gen3);
+
+    core.shutdown().await.unwrap();
+}
